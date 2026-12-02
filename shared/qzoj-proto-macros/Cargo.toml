@@ -1,0 +1,15 @@
+[package]
+name = "qzoj-proto-macros"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.80"
+license = "AGPL-3.0-or-later"
+description = "轻舟远程 · 协议派生宏"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2", features = ["derive", "parsing"] }
+quote = "1"
+proc-macro2 = "1"

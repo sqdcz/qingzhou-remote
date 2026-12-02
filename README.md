@@ -1,0 +1,162 @@
+# 轻舟远程
+
+轻量、简洁、开源可自托管的远程桌面工具。目标是覆盖 Windows / macOS / Linux / Android / iOS / Web，
+默认 P2P 直连，直连不通时走中继，界面保持简洁，安装包与内存占用尽量小。
+
+## 当前阶段
+
+**第一阶段：自托管 + 开源发布，暂不接入收费。**
+
+已交付：
+
+- [x] **服务端**：信令 + 中继 + 管理后台，x86_64 / ARM64 两种架构，systemd 一键部署
+- [x] **桌面客户端**：Rust + egui 自绘，无 WebView、单进程、单文件
+- [x] **安卓客户端**：Kotlin + Compose 界面，协议与网络复用 Rust 核心（JNI），三 ABI
+- [x] **完整远控链路**：P2P 直连优先，打不通自动切中继，全程可端到端加密
+- [x] **文件传输**：分片 + 断点续传 + 进度
+- [x] **系统托盘**：自有 Win32 消息窗口，菜单同步返回，退出必摘图标
+- [x] **客户端锁定**：与 UU 远程对齐的「总开关 + 子项」结构，无密码先引导设密码
+- [x] **开机自启**：Windows 注册表 Run 键 / Linux XDG Autostart，静默进托盘
+- [x] **无线副屏**：框选一块屏幕区域作为独立屏投送，触控可回操作，无需驱动
+- [x] **回归测试**：单元 15 项 + 托盘护栏 9 项 + Android 校验 21 项 + 端到端 3 场景 + 健壮性 11 项
+
+各平台交付件见 [deploy/output/](deploy/output/)：
+
+| 文件 | 平台 | 说明 |
+|---|---|---|
+| `轻舟远程-1.0.0-安装.exe` | Windows | 安装向导，带图标，免管理员 |
+| `诊断版.exe` | Windows | 免安装单文件 |
+| `轻舟远程-Android-1.0.0.apk` | Android 8.0+ | 手机/平板主控端 |
+| `轻舟远程-服务端-Linux.zip` | Linux x86_64 | 含一键部署脚本 |
+| `轻舟远程-服务端-Linux-ARM64.zip` | Linux ARM64 | 树莓派/鲲鹏/倚天 |
+| `轻舟远程-服务端-Windows.zip` | Windows | 服务端 + PowerShell 脚本 |
+
+上手看这三份：
+[怎么安装](deploy/output/怎么安装.md) ·
+[安卓怎么装](deploy/output/安卓怎么装.md) ·
+[服务端怎么部署](deploy/output/服务端怎么部署.md)
+
+无线副屏：[无线副屏怎么用](deploy/output/无线副屏怎么用.md)
+
+技术细节与踩坑记录见 [docs/本机验证记录.md](docs/本机验证记录.md)。
+
+## 架构
+
+```text
+                    ┌──────────────────┐
+   桌面客户端 ───────│  信令服务 :21116  │─────── 安卓客户端
+   (Rust + egui)    │  撮合 / 在线状态   │        (Kotlin + JNI)
+        │           └──────────────────┘                │
+        │                    │                          │
+        │                    ▼                          │
+        │           ┌──────────────────┐                │
+        │           │  中继服务 :21117  │                │
+        │           └──────────────────┘                │
+        │                    │                          │
+        └──────── P2P 直连 :21118（优先）────────────────┘
+```
+
+协议定义在 [shared/](shared/)（`qzoj-proto`），桌面端与安卓端共用同一份：
+帧格式、消息类型、密码摘要、端到端加密密钥派生。
+
+安卓端不把 egui 移植过去，而是让 Kotlin 做 UI、Rust 做协议与网络：
+两者的输入模型（触摸手势 vs 鼠标键盘）差别太大，硬合只会两边都别扭。
+
+## 许可证
+
+本项目以 **AGPL-3.0** 发布，见 [LICENSE](LICENSE)。
+
+本项目在协议与部分服务端实现上参考并基于以下开源项目：
+
+- [RustDesk](https://github.com/rustdesk/rustdesk)（AGPL-3.0）— 信令协议、服务端架构
+- [WebRTC](https://webrtc.googlesource.com/src)（BSD-3-Clause）— 传输层
+- [frp](https://github.com/fatedier/frp)（Apache-2.0）— 隧道实现参考
+
+根据 AGPL-3.0，修改后的服务端若以网络服务形式提供给用户，必须向用户提供对应源码。
+本项目所有改动均在 [server/](server/) 目录下公开，构建脚本见 [scripts/](scripts/)。
+
+## 客户端
+
+**原生程序，不是网页套壳。** 界面用 Rust + [egui](https://github.com/emilk/egui) 自己画，
+没有 WebView、没有浏览器内核、没有 HTML/CSS。
+
+```bash
+scripts/build.sh --run    # 编译并启动
+scripts/native-smoke.sh   # 冒烟测试：起虚拟显示、逐页截图、检查崩溃
+```
+
+| 指标 | 实测（Ubuntu + 软件渲染，无 GPU） |
+|---|---|
+| 二进制 | **4.8 MB** |
+| 冷启动到首帧 | **58 ms** |
+| 常驻内存 | 150 MB，其中 137 MB 是软件渲染栈（libLLVM 57 MB + 渲染缓冲 69 MB），真机 GPU 下预期 40–60 MB |
+
+![首页浅色 · 原生运行](docs/screens/native-home-light.png)
+
+![全部设备 · 深色](docs/screens/native-devices-dark.png)
+
+Windows / macOS 出安装包见 [docs/原生客户端.md](docs/原生客户端.md) 第四节。
+单文件二进制，打包基本就是把 exe 塞进安装器外壳。
+
+`docs/design-ref/ui/` 是早期的 HTML 设计稿，仅作为视觉参照保留，**不是交付物**。
+
+## 目录结构
+
+```
+client/native/ 原生客户端（Rust + egui，自绘界面）
+docs/design-ref/ui/  早期 HTML 设计稿（仅视觉参照）
+server/       服务端（信令 + 中继）
+relay-meter/  中继流量计量与配额逻辑
+deploy/       部署配置（systemd / docker）
+docs/         设计与验证文档
+scripts/      构建与验证脚本
+  local-server.sh  启停本机 hbbs/hbbr
+  start-b.sh       起被控端实例 B（独立 netns + 用户 + 显示）
+  xvfb.sh          管理虚拟显示
+  xclick.py        合成鼠标键盘事件（无硬件光标环境用）
+  build.sh         编译原生客户端（--debug / --run）
+  native-smoke.sh  冒烟测试（起 Xvfb、逐页截图、检查崩溃）
+  gen_icons.py     生成全套应用图标（ico / icns / png，纯标准库）
+```
+
+## 商业模型（规划，尚未上线）
+
+| 项 | 规则 |
+|---|---|
+| P2P 直连 | 永久免费，不限时 |
+| 低码率中继（≤ 2 Mbps） | 免费 |
+| 高码率中继（> 2 Mbps） | 消耗流量配额，用尽后按流量包付费 |
+| 新用户体验流量 | 一次性 5 GB，有效期 30 天 |
+| 永久会员 | 终身 P2P 与软件使用权，中继按量打折，**不含无限流量** |
+
+计量规则实现在 [relay-meter/src/lib.rs](relay-meter/src/lib.rs)，可独立运行测试：
+
+```bash
+cd relay-meter && cargo test && cargo run
+```
+
+## 构建服务端
+
+```bash
+cd server
+git submodule update --init --recursive
+cargo build --release
+./target/release/hbbs -r <中继地址>:21117 -k _
+./target/release/hbbr -k _
+```
+
+密钥生成：
+
+```bash
+./target/release/rustdesk-utils genkeypair
+```
+
+## 端口
+
+| 端口 | 协议 | 服务 |
+|---|---|---|
+| 21115 | TCP | NAT 类型测试 |
+| 21116 | TCP + UDP | 信令 / ID 注册（UDP 为打洞） |
+| 21117 | TCP | 中继 |
+| 21118 | TCP | 信令 WebSocket（Web 客户端） |
+| 21119 | TCP | 中继 WebSocket |

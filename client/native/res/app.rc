@@ -1,0 +1,34 @@
+// Windows 资源脚本：把图标和版本信息嵌进 exe。
+//
+// 之前 exe 里连 .rsrc 节都没有，所以资源管理器里显示的是白纸图标、
+// 任务栏/开始菜单也没有图标——用户说的「软件没有图标」就是这里。
+// 交叉编译时由 build.rs 调 x86_64-w64-mingw32-windres 编成 .a 再链接。
+//
+// 注意 1 ICON 这个 id 必须和 tray.rs 里 LoadImageW(inst, 1, ...) 对上，
+// 否则托盘取不到 exe 图标，只能退回程序内画的兜底图。
+1 ICON "qz.ico"
+
+1 VERSIONINFO
+FILEVERSION     1,0,0,0
+PRODUCTVERSION  1,0,0,0
+FILEOS          0x40004L
+FILETYPE        0x1L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName",      "轻舟远程"
+            VALUE "FileDescription",  "轻舟远程客户端"
+            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "InternalName",     "qingzhou-native"
+            VALUE "OriginalFilename", "qingzhou-native.exe"
+            VALUE "ProductName",      "轻舟远程"
+            VALUE "ProductVersion",   "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

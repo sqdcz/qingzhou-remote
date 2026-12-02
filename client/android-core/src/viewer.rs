@@ -1,0 +1,341 @@
+//! 主控端会话（Android 版）。
+//!
+//! 与桌面版 [`client/native`] 的 Viewer 差别只有一个，但很关键：
+//! **这里不做 JPEG 解码、不做画布合成。**
+//!
+//! 桌面版在 Rust 里解 JPEG 再拼成整屏 RGBA，因为 egui 要的是一整张纹理。
+//! Android 不一样：`BitmapFactory` 是平台 native 实现，通常还带硬件加速，
+//! 比自己写解码快得多；而差分更新本来就是"一个矩形一块 JPEG"，
+//! 直接 `canvas.drawBitmap` 贴到对应位置就行，连整屏缓冲都不用维护。
+//!
+//! 所以这里的职责收窄成三件事：
+//!
+//! 1. 收 `VideoFrame`，原样放进一个"最新帧"槽位（覆盖式，不排队）
+//! 2. 把输入事件和控制指令排队发出去
+//! 3. 维护统计（fps / kbps / rtt）
+//!
+//! 覆盖式槽位是刻意的：网络比屏幕快的时候，排队只会让画面越来越延迟。
+//! 丢掉中间帧、永远只显示最新的，才是远程桌面该有的行为。
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use qzoj_proto::*;
+
+use crate::transport::{AtomicCounter, Conn, Outbox, Path};
+
+/// 一帧原始画面数据（还没解码）
+pub struct Frame {
+    pub seq: u32,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub screen_w: u32,
+    pub screen_h: u32,
+    pub key: bool,
+    pub jpeg: Vec<u8>,
+}
+
+/// 会话共享状态。UI 线程（JNI 调用）与收包线程都碰它。
+pub struct Shared {
+    /// 最新一帧。取走即清空，避免同一帧被重复绘制
+    pub frame: Mutex<Option<Arc<Frame>>>,
+    /// 累计收到的帧数 / 关键帧数
+    pub frames: AtomicU64,
+    pub keys: AtomicU64,
+    /// fps × 10（原子变量存不了 f32，用定点）
+    pub fps10: AtomicU32,
+    pub kbps: AtomicU32,
+    pub rtt: AtomicU32,
+    /// 收包线程还在跑
+    pub alive: AtomicBool,
+    /// 最近一次已知的整屏尺寸
+    pub screen: Mutex<(u32, u32)>,
+    /// 对端发来的剪贴板（取走即清空）
+    pub clipboard: Mutex<Option<String>>,
+    /// 会话结束原因（空表示正常）
+    pub end_reason: Mutex<String>,
+    /// 链路类型
+    pub path: Mutex<String>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            frame: Mutex::new(None),
+            frames: AtomicU64::new(0),
+            keys: AtomicU64::new(0),
+            fps10: AtomicU32::new(0),
+            kbps: AtomicU32::new(0),
+            rtt: AtomicU32::new(0),
+            alive: AtomicBool::new(true),
+            screen: Mutex::new((0, 0)),
+            clipboard: Mutex::new(None),
+            end_reason: Mutex::new(String::new()),
+            path: Mutex::new(String::new()),
+        }
+    }
+}
+
+pub struct Viewer {
+    pub shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    input: Sender<InputKind>,
+    ctrl: Sender<Control>,
+    sent: Arc<AtomicCounter>,
+    recv: Arc<AtomicCounter>,
+    /// 留一份发件箱：剪贴板这类低频消息不必再开一条队列
+    out: Outbox,
+    started: Instant,
+}
+
+impl Viewer {
+    /// `conn` 已经建好（直连或中继都行）。
+    /// `e2ee` 给出「密码, 会话号」就启用端到端加密，必须与被控端一致。
+    pub fn start(conn: Conn, e2ee: Option<(String, SessionId)>) -> Viewer {
+        let shared = Arc::new(Shared::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (in_tx, in_rx) = mpsc::channel::<InputKind>();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<Control>();
+
+        let sent = conn.sent.clone();
+        let recv = conn.recv.clone();
+        let out = conn.outbox();
+        let path = conn.path;
+        *shared.path.lock().unwrap() = path.label().to_string();
+
+        // 端到端加密必须在收包线程启动前打开：
+        // 一旦有帧在途，中途换密钥会解不开。
+        if let Some((pwd, sid)) = e2ee {
+            let key = qzoj_proto::crypto::derive_key(&pwd, sid);
+            conn.enable_e2ee(&key, true);
+            crate::info("数据通道已启用端到端加密");
+        }
+
+        let rtt = Arc::new(AtomicU32::new(0));
+        let ping_at = Arc::new(AtomicU64::new(0));
+
+        // ---- 心跳 / 测延迟 ----
+        {
+            let out = out.clone();
+            let stop = stop.clone();
+            let ping_at = ping_at.clone();
+            thread::Builder::new()
+                .name("qz-a-ping".into())
+                .spawn(move || {
+                    let mut last = Instant::now();
+                    while !stop.load(Ordering::Relaxed) {
+                        if last.elapsed() >= Duration::from_secs(1) {
+                            last = Instant::now();
+                            let t = now_ms();
+                            ping_at.store(t, Ordering::Relaxed);
+                            let p = qzoj_proto::serialize(&Control::Ping(t));
+                            if out.send_raw(Kind::Control, &p).is_err() {
+                                break;
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                })
+                .ok();
+        }
+
+        // ---- 控制指令 ----
+        {
+            let out = out.clone();
+            let stop = stop.clone();
+            thread::Builder::new()
+                .name("qz-a-ctrl".into())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        match ctrl_rx.recv_timeout(Duration::from_millis(120)) {
+                            Ok(c) => {
+                                let payload = qzoj_proto::serialize(&c);
+                                if out.send_raw(Kind::Control, &payload).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        // ---- 输入事件 ----
+        {
+            let out = out.clone();
+            let stop = stop.clone();
+            thread::Builder::new()
+                .name("qz-a-input".into())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        match in_rx.recv_timeout(Duration::from_millis(120)) {
+                            Ok(ev) => {
+                                if out.send(&Msg::Input(InputEvent { kind: ev })).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        // ---- 收帧 ----
+        {
+            let shared = shared.clone();
+            let stop = stop.clone();
+            let mut conn = conn;
+            let recv_bytes = conn.recv.clone();
+            let ping_at = ping_at.clone();
+            let rtt = rtt.clone();
+            thread::Builder::new()
+                .name("qz-a-recv".into())
+                .spawn(move || {
+                    let mut got = 0u32;
+                    let mut last_stat = Instant::now();
+                    while !stop.load(Ordering::Relaxed) {
+                        if !conn.alive() {
+                            *shared.end_reason.lock().unwrap() =
+                                "对方已断开".to_string();
+                            break;
+                        }
+                        match conn.try_recv() {
+                            Some((Kind::Video, payload)) => {
+                                let Ok(vf) = decode::<VideoFrame>(&payload) else { continue };
+                                // 只做尺寸记录，不解码
+                                *shared.screen.lock().unwrap() = (vf.screen_w, vf.screen_h);
+                                if vf.key {
+                                    shared.keys.fetch_add(1, Ordering::Relaxed);
+                                }
+                                shared.frames.fetch_add(1, Ordering::Relaxed);
+                                got += 1;
+                                // 覆盖式：直接替换，不排队
+                                let f = Frame {
+                                    seq: vf.seq,
+                                    x: vf.x,
+                                    y: vf.y,
+                                    w: vf.w,
+                                    h: vf.h,
+                                    screen_w: vf.screen_w,
+                                    screen_h: vf.screen_h,
+                                    key: vf.key,
+                                    jpeg: vf.data,
+                                };
+                                *shared.frame.lock().unwrap() = Some(Arc::new(f));
+                            }
+                            Some((Kind::Bye, _)) => {
+                                *shared.end_reason.lock().unwrap() = "对方结束了会话".to_string();
+                                break;
+                            }
+                            Some((Kind::Control, payload)) => {
+                                if let Ok(Control::Pong(t)) = decode::<Control>(&payload) {
+                                    if ping_at.load(Ordering::Relaxed) == t {
+                                        let d = now_ms().saturating_sub(t);
+                                        let d = d.min(u32::MAX as u64) as u32;
+                                        rtt.store(d, Ordering::Relaxed);
+                                        shared.rtt.store(d, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            Some((Kind::Clipboard, payload)) => {
+                                if let Ok(msg) = decode::<ClipboardMsg>(&payload) {
+                                    if !msg.text.is_empty() {
+                                        *shared.clipboard.lock().unwrap() = Some(msg.text);
+                                    }
+                                }
+                            }
+                            Some(_) => {}
+                            None => thread::sleep(Duration::from_millis(2)),
+                        }
+                        let el = last_stat.elapsed();
+                        if el >= Duration::from_secs(1) {
+                            let f = got as f32 / el.as_secs_f32();
+                            shared.fps10.store((f * 10.0) as u32, Ordering::Relaxed);
+                            let bytes = recv_bytes.take();
+                            let kbps = (bytes as f64 * 8.0) / el.as_secs_f64() / 1000.0;
+                            shared.kbps.store(kbps as u32, Ordering::Relaxed);
+                            got = 0;
+                            last_stat = Instant::now();
+                        }
+                    }
+                    shared.alive.store(false, Ordering::Relaxed);
+                    stop.store(true, Ordering::Relaxed);
+                })
+                .ok();
+        }
+
+        Viewer {
+            shared,
+            stop,
+            input: in_tx,
+            ctrl: ctrl_tx,
+            sent,
+            recv,
+            out: out.clone(),
+            started: Instant::now(),
+        }
+    }
+
+    pub fn input(&self, ev: InputKind) {
+        let _ = self.input.send(ev);
+    }
+
+    pub fn control(&self, c: Control) {
+        let _ = self.ctrl.send(c);
+    }
+
+    /// 发剪贴板给对方（走 Clipboard 帧，不占控制通道）
+    pub fn send_clipboard(&self, msg: ClipboardMsg) {
+        let payload = qzoj_proto::serialize(&msg);
+        let _ = self.out.send_raw(Kind::Clipboard, &payload);
+    }
+
+    pub fn alive(&self) -> bool {
+        self.shared.alive.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed)
+    }
+
+    /// 取走最新一帧（没有新帧返回 None）
+    pub fn take_frame(&self) -> Option<Arc<Frame>> {
+        self.shared.frame.lock().ok()?.take()
+    }
+
+    pub fn take_clipboard(&self) -> Option<String> {
+        self.shared.clipboard.lock().ok()?.take()
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    pub fn totals(&self) -> (u64, u64) {
+        (self.sent.total(), self.recv.total())
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        // 礼貌告别：让被控端立刻知道人走了，不用等 TCP 超时
+        let _ = self.ctrl.send(Control::Disconnect);
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

@@ -1,0 +1,588 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>轻舟远程</title>
+<link rel="stylesheet" href="tokens.css" />
+<link rel="stylesheet" href="shell.css" />
+<link rel="stylesheet" href="components.css" />
+<link rel="stylesheet" href="session.css" />
+<link rel="stylesheet" href="devices.css" />
+<link rel="stylesheet" href="brand.css" />
+<script src="bridge.js"></script>
+</head>
+<body>
+<div class="app">
+
+  <!-- ================= 侧栏 ================= -->
+  <aside class="sidebar">
+    <div class="brand">
+      <svg class="brand-logo" viewBox="0 0 24 24" fill="none" aria-label="轻舟远程">
+        <path class="logo-hull" d="M3.5 11.6 20 8.2c-.6 4.6-4.5 7.4-9.4 7.4-3.6 0-6.4-1.4-7.1-4Z" />
+        <path class="logo-wave" d="M2.5 19.6c3.4 0 3.4-1.7 6.8-1.7s3.4 1.7 6.8 1.7" />
+      </svg>
+      <div class="brand-name">轻舟<span class="brand-accent">远程</span></div>
+      <div class="brand-ver">1.0.0</div>
+    </div>
+
+    <nav class="nav">
+      <button class="nav-item is-active" data-view="home">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5" /><path d="M5.5 9.5V20h13V9.5" /></svg>
+        远程控制
+      </button>
+      <button class="nav-item" data-view="recent">
+        <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M12 7.5V12l3.2 2" /></svg>
+        最近连接
+        <span class="nav-count" id="navRecentCount">0</span>
+      </button>
+      <button class="nav-item" data-view="devices">
+        <svg class="icon" viewBox="0 0 24 24"><rect x="3" y="5" width="12" height="9" rx="1.6" /><rect x="17" y="9" width="4.5" height="10" rx="1.3" /></svg>
+        我的设备
+        <span class="nav-count" id="navDeviceCount">0</span>
+      </button>
+
+    </nav>
+
+    <div class="sidebar-foot">
+      <button class="nav-item" data-view="transfer">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M4 8h13l-3.5-3.5" /><path d="M20 16H7l3.5 3.5" /></svg>
+        文件传输
+      </button>
+      <button class="nav-item" data-view="usage">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M4 19V9M10 19V4M16 19v-7M22 19h-18" /></svg>
+        用量与套餐
+      </button>
+      <button class="nav-item" data-view="settings">
+        <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /><path d="M12 2.5v2.6M12 18.9v2.6M21.5 12h-2.6M5.1 12H2.5M18.7 5.3l-1.8 1.8M7.1 16.9l-1.8 1.8M18.7 18.7l-1.8-1.8M7.1 7.1 5.3 5.3" /></svg>
+        设置
+      </button>
+      <div class="status-card" id="serverStatus">
+        <span class="dot is-online" id="statusDot"></span>
+        <span class="status-text" id="statusText">已连接 · 32ms</span>
+        <button class="icon-btn" id="statusRefresh" title="重新检测" style="margin-left:auto;width:22px;height:22px">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-.7 4.3" /><path d="M20 5v6h-6" /></svg>
+        </button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ================= 标题栏 ================= -->
+  <!-- 整条都是拖拽区；按钮组单独标 no-drag。alt 标签由 app.js 按平台写入 -->
+  <header class="titlebar" id="titlebar" data-alt="titlebar">
+    <div class="titlebar-inner">
+      <div class="titlebar-actions" data-alt="titlebar-actions">
+        <button class="win-btn" id="themeToggle" title="切换主题">
+          <svg class="icon" viewBox="0 0 24 24" id="themeIcon"><circle cx="12" cy="12" r="4.2" /><path d="M12 2.5v2M12 19.5v2M4.4 4.4l1.4 1.4M18.2 18.2l1.4 1.4M2.5 12h2M19.5 12h2M4.4 19.6l1.4-1.4M18.2 5.8l1.4-1.4" /></svg>
+        </button>
+        <button class="win-btn" id="winMin" title="最小化">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M5 12h14" /></svg>
+        </button>
+        <button class="win-btn" id="winMax" title="最大化">
+          <svg class="icon" viewBox="0 0 24 24"><rect x="5.5" y="5.5" width="13" height="13" rx="1.5" /></svg>
+        </button>
+        <button class="win-btn is-close" id="winClose" title="关闭">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" /></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ================= 主内容 ================= -->
+  <main class="main">
+
+    <!-- ---------- 远程控制（首页） ---------- -->
+    <section class="view is-active" id="view-home">
+      <div class="view-inner">
+      <div class="view-head">
+        <h1 class="view-title">远程控制</h1>
+        <p class="view-sub">输入对方 ID 发起连接，或把本机 ID 发给对方</p>
+      </div>
+
+      <!-- 本机身份 -->
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-head">
+          <div class="card-title">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" style="color:var(--text-tertiary)"><rect x="3" y="4" width="18" height="12" rx="2" /><path d="M8 20h8" /></svg>
+            本机
+          </div>
+          <div class="segmented" id="localSwitch">
+            <button class="is-active" data-mode="id">ID 连接</button>
+            <button data-mode="quick">临时协助</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="identity" id="identityNormal">
+            <div class="field">
+              <div class="field-label">本机 ID</div>
+              <div class="field-value">
+                <span class="big-id" id="localId">169 913 983</span>
+                <button class="icon-btn" data-copy="169913983" title="复制 ID">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V5.5A1.5 1.5 0 0 1 6.5 4H15" /></svg>
+                </button>
+              </div>
+            </div>
+            <div class="field">
+              <div class="field-label">一次性密码</div>
+              <div class="field-value">
+                <span class="big-pwd" id="localPwd">qp2mif</span>
+                <button class="icon-btn" id="pwdEye" title="显示/隐藏">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" /><circle cx="12" cy="12" r="2.8" /></svg>
+                </button>
+                <button class="icon-btn" data-copy="qp2mif" title="复制密码">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V5.5A1.5 1.5 0 0 1 6.5 4H15" /></svg>
+                </button>
+                <button class="icon-btn" id="pwdRefresh" title="刷新密码">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-.7 4.3" /><path d="M20 5v6h-6" /></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 临时协助模式：只给一个短码 -->
+          <div id="identityQuick" style="display:none">
+            <div class="quick-share">
+              <div class="field-label">临时协助码</div>
+              <div class="quick-code" id="quickCode">7K3M-9QDX</div>
+              <p class="quick-hint">把这个码发给对方，有效期 10 分钟。使用后立即失效，可重复生成。</p>
+              <div class="quick-actions">
+                <button class="btn btn-primary btn-sm" data-copy="7K3M-9QDX">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V5.5A1.5 1.5 0 0 1 6.5 4H15" /></svg>
+                  复制协助码
+                </button>
+                <button class="btn btn-ghost btn-sm" id="quickRefresh">换一个</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 连接对方 -->
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-body" style="padding-top:16px">
+          <div class="field-label" style="margin-bottom:8px">连接对方</div>
+          <div class="connect-box">
+            <div class="input-wrap">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M12 7v10M7 12h10" /></svg>
+              <input id="remoteIdInput" placeholder="输入对方 ID 或协助码" maxlength="16" autocomplete="off" spellcheck="false" />
+            </div>
+            <button class="btn btn-primary" id="connectBtn" disabled>连接</button>
+          </div>
+          <div class="hint-row">
+            <span class="hint">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" style="color:var(--success)"><path d="M20 6 9 17l-5-5" /></svg>
+              优先 P2P 直连，失败自动走中继
+            </span>
+            <button class="btn btn-quiet btn-sm" id="openRelayOpt">连接选项</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 最近 -->
+      <div class="card">
+        <div class="card-head" style="padding-bottom:6px">
+          <div class="card-title">最近连接</div>
+          <button class="btn btn-quiet btn-sm" data-goto="recent">全部</button>
+        </div>
+        <div class="card-body" style="padding-top:2px">
+          <div class="list" id="recentList"></div>
+        </div>
+      </div>
+      </div>
+    </section>
+
+    <!-- ---------- 最近连接 ---------- -->
+    <section class="view" id="view-recent">
+      <div class="view-inner">
+      <div class="view-head">
+        <h1 class="view-title">最近连接</h1>
+        <p class="view-sub">最近 30 天内连接过的设备</p>
+      </div>
+      <div class="card">
+        <div class="card-body" style="padding:6px 8px">
+          <div class="list" id="recentListFull"></div>
+        </div>
+      </div>
+      </div>
+    </section>
+
+    <!-- ---------- 我的设备 ---------- -->
+    <section class="view" id="view-devices">
+      <div class="view-inner">
+        <div class="view-head">
+          <h1 class="view-title">全部设备</h1>
+          <p class="view-sub">本机与已保存的设备，点击即可发起连接</p>
+        </div>
+
+        <div class="guide" id="guideBar">
+          <div class="guide-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round">
+              <path d="M12 7v6M12 16.5v.01" />
+            </svg>
+          </div>
+          <div class="guide-body">
+            <div class="guide-title">添加你的其他设备</div>
+            <div class="guide-desc">
+              在其他设备安装轻舟远程后，即可开始远程办公、跨设备协作与文件传输。
+              同一账号下的设备会自动出现在这里。
+            </div>
+            <button class="btn btn-ghost btn-sm" id="howToAdd">如何添加设备</button>
+          </div>
+          <button class="guide-close" id="guideClose" title="不再提示">
+            <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" /></svg>
+          </button>
+        </div>
+
+        <div id="deviceGroups"></div>
+
+        <div class="section-title">常用操作</div>
+        <div class="quick-actions">
+          <button class="qa" data-goto="home">
+            <div class="qa-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 10.5 12 3l9 7.5" /><path d="M5.5 9.5V20h13V9.5" /></svg>
+            </div>
+            <div class="qa-text">
+              <div class="qa-title">发起连接</div>
+              <div class="qa-desc">输入对方 ID</div>
+            </div>
+          </button>
+          <button class="qa" data-goto="home" data-switch-quick="1">
+            <div class="qa-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 11V8a4 4 0 0 1 8 0v3" /><rect x="5" y="11" width="14" height="9" rx="2" /></svg>
+            </div>
+            <div class="qa-text">
+              <div class="qa-title">临时协助</div>
+              <div class="qa-desc">生成一次性协助码</div>
+            </div>
+          </button>
+          <button class="qa" data-goto="transfer">
+            <div class="qa-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 8h13l-3.5-3.5" /><path d="M20 16H7l3.5 3.5" /></svg>
+            </div>
+            <div class="qa-text">
+              <div class="qa-title">传文件</div>
+              <div class="qa-desc">拖放即传</div>
+            </div>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ---------- 文件传输 ---------- -->
+    <section class="view" id="view-transfer">
+      <div class="view-inner">
+      <div class="view-head">
+        <h1 class="view-title">文件传输</h1>
+        <p class="view-sub">拖入文件即传，支持断点续传</p>
+      </div>
+      <div class="dropzone" id="dropzone">
+        <div class="dropzone-icon">
+          <svg class="icon icon-lg" viewBox="0 0 24 24"><path d="M12 16V4" /><path d="M7.5 8.5 12 4l4.5 4.5" /><path d="M4 15.5v3A2.5 2.5 0 0 0 6.5 21h11a2.5 2.5 0 0 0 2.5-2.5v-3" /></svg>
+        </div>
+        <div class="dropzone-title">把文件拖到这里</div>
+        <div class="dropzone-desc">或点击选择文件。传输走独立通道，不影响画面流畅度</div>
+        <button class="btn btn-ghost btn-sm" style="margin-top:6px">选择文件</button>
+      </div>
+      <div class="section-title">传输记录</div>
+      <div class="card">
+        <div class="card-body" style="padding:8px">
+          <div class="transfer-item">
+            <div class="transfer-icon">
+              <svg class="icon" viewBox="0 0 24 24"><path d="M13.5 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5Z" /><path d="M13.5 3v5.5H19" /></svg>
+            </div>
+            <div class="transfer-main">
+              <div class="transfer-name">季度汇报.pptx</div>
+              <div class="transfer-meta">发送至 501 203 239 · 8.4 MB</div>
+              <div class="meter" style="margin-top:6px"><div class="meter-fill" style="width:100%"></div></div>
+            </div>
+            <span class="tag is-online">已完成</span>
+          </div>
+          <div class="transfer-item">
+            <div class="transfer-icon">
+              <svg class="icon" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 9h18" /></svg>
+            </div>
+            <div class="transfer-main">
+              <div class="transfer-name">logs-2026-12-01.zip</div>
+              <div class="transfer-meta">来自 501 203 239 · 2.1 / 5.6 MB</div>
+              <div class="meter" style="margin-top:6px"><div class="meter-fill" style="width:38%"></div></div>
+            </div>
+            <span class="tag">传输中 38%</span>
+          </div>
+        </div>
+      </div>
+      </div>
+    </section>
+
+    <!-- ---------- 用量与套餐 ---------- -->
+    <section class="view" id="view-usage">
+      <div class="view-inner">
+      <div class="view-head">
+        <h1 class="view-title">用量与套餐</h1>
+        <p class="view-sub">P2P 直连不消耗任何流量，只有走中继且码率超过 2 Mbps 才计费</p>
+      </div>
+
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-body">
+          <div style="display:flex;align-items:baseline;justify-content:space-between;margin-bottom:9px">
+            <div class="card-title">体验流量</div>
+            <div style="font-size:12px;color:var(--text-secondary)">
+              <b style="font-size:15px;color:var(--text-primary);font-variant-numeric:tabular-nums">3.42</b>
+              <span style="color:var(--text-tertiary)"> / 5.00 GB</span>
+            </div>
+          </div>
+          <div class="meter"><div class="meter-fill" style="width:31.6%"></div></div>
+          <div style="font-size:11.5px;color:var(--text-tertiary);margin-top:7px">
+            剩余 1.58 GB · 有效期至 2026-12-28
+          </div>
+        </div>
+      </div>
+
+      <div class="usage-grid" style="margin-bottom:14px">
+        <div class="stat">
+          <div class="stat-label">本月 P2P 时长</div>
+          <div class="stat-value">18.6<small>小时</small></div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">本月中继流量</div>
+          <div class="stat-value">1.58<small>GB</small></div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">节省的流量</div>
+          <div class="stat-value">4.2<small>GB</small></div>
+        </div>
+      </div>
+
+      <div class="section-title">套餐</div>
+      <div class="plan-list">
+        <div class="plan is-current">
+          <div class="plan-head">
+            <div>
+              <div class="plan-name">体验版</div>
+              <div class="plan-price">免费</div>
+            </div>
+            <span class="tag is-brand">当前方案</span>
+          </div>
+          <ul class="plan-features">
+            <li>P2P 直连不限时、不限量</li>
+            <li>低码率中继（≤2 Mbps）免费</li>
+            <li>一次性 5 GB 体验流量</li>
+          </ul>
+          <div class="plan-foot">
+            <span class="plan-note">当前正在使用</span>
+          </div>
+        </div>
+        <div class="plan">
+          <div class="plan-head">
+            <div>
+              <div class="plan-name">永久会员</div>
+              <div class="plan-price">¥<b>298</b><span> 一次买断</span></div>
+            </div>
+          </div>
+          <ul class="plan-features">
+            <li>P2P 直连永久免费</li>
+            <li>中继流量 <b>7 折</b>，终身有效</li>
+            <li>优先中继线路、更高码率上限</li>
+            <li class="muted">不含流量额度，按量付费</li>
+          </ul>
+          <div class="plan-foot">
+            <button class="btn btn-primary btn-block btn-sm">了解详情</button>
+          </div>
+        </div>
+      </div>
+      </div>
+    </section>
+
+    <!-- ---------- 设置 ---------- -->
+    <section class="view" id="view-settings">
+      <div class="view-inner">
+      <div class="view-head">
+        <h1 class="view-title">设置</h1>
+        <p class="view-sub">本机偏好与安全选项</p>
+      </div>
+
+      <div class="section-title">外观</div>
+      <div class="card"><div class="card-body" style="padding:0 16px">
+        <div class="setting">
+          <div class="setting-text">
+            <div class="setting-name">主题</div>
+            <div class="setting-desc">浅色适合明亮环境，深色更护眼</div>
+          </div>
+          <div class="segmented" id="themeSeg">
+            <button data-theme-val="light" class="is-active">浅色</button>
+            <button data-theme-val="dark">深色</button>
+          </div>
+        </div>
+        <div class="setting">
+          <div class="setting-text">
+            <div class="setting-name">跟随系统</div>
+            <div class="setting-desc">系统切换深浅色时自动跟随</div>
+          </div>
+          <div class="switch" data-toggle="followSystem"></div>
+        </div>
+      </div></div>
+
+      <div class="section-title">画面</div>
+      <div class="card"><div class="card-body" style="padding:0 16px">
+        <div class="setting">
+          <div class="setting-text">
+            <div class="setting-name">画质</div>
+            <div class="setting-desc">清晰档更耗带宽，流畅档更省流量</div>
+          </div>
+          <select class="select" id="qualitySel">
+            <option value="best">清晰（高码率）</option>
+            <option value="balanced" selected>均衡（2 Mbps 免费档）</option>
+            <option value="low">流畅（省流量）</option>
+          </select>
+        </div>
+        <div class="setting">
+          <div class="setting-text">
+            <div class="setting-name">自适应码率</div>
+            <div class="setting-desc">网络变差时自动降码率，避免卡顿和流量超支</div>
+          </div>
+          <div class="switch is-on" data-toggle="adaptive"></div>
+        </div>
+        <div class="setting">
+          <div class="setting-text">
+            <div class="setting-name">硬件编解码</div>
+            <div class="setting-desc">开启后 CPU 占用更低，部分老显卡可能花屏</div>
+          </div>
+          <div class="switch is-on" data-toggle="hwcodec"></div>
+        </div>
+      </div></div>
+
+      <div class="section-title">安全</div>
+      <div class="card"><div class="card-body" style="padding:0 16px">
+        <div class="setting">
+          <div class="setting-text">
+            <div class="setting-name">连接前需要确认</div>
+            <div class="setting-desc">有人连接本机时弹窗询问，避免被静默控制</div>
+          </div>
+          <div class="switch is-on" data-toggle="confirm"></div>
+        </div>
+        <div class="setting">
+          <div class="setting-text">
+            <div class="setting-name">端到端加密</div>
+            <div class="setting-desc">密钥只在本机与对端之间协商，服务端无法解密</div>
+          </div>
+          <div class="switch is-on" data-toggle="e2ee"></div>
+        </div>
+        <div class="setting">
+          <div class="setting-text">
+            <div class="setting-name">永久密码</div>
+            <div class="setting-desc">开启后拥有一条固定密码，不需要每次核对</div>
+          </div>
+          <button class="btn btn-ghost btn-sm">设置</button>
+        </div>
+      </div></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- ================= 远程会话窗口 ================= -->
+<div class="session" id="session">
+  <div class="session-bar">
+    <div class="session-peer">
+      <span class="dot is-online" id="sessionDot"></span>
+      <span class="session-name" id="sessionName">501 203 239</span>
+      <span class="session-link" id="sessionLink">P2P 直连 · 18ms</span>
+    </div>
+    <div class="session-tools">
+      <button class="tool-btn" title="显示器"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2" /><path d="M8 20h8" /></svg></button>
+      <button class="tool-btn" title="画质"><svg class="icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h13" /></svg></button>
+      <button class="tool-btn is-on" title="键盘"><svg class="icon" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2" /><path d="M6.5 10h.01M10 10h.01M13.5 10h.01M17 10h.01M8 14h8" /></svg></button>
+      <button class="tool-btn" title="剪贴板"><svg class="icon" viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="4" rx="1.2" /><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" /></svg></button>
+      <button class="tool-btn" title="文件"><svg class="icon" viewBox="0 0 24 24"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l2 2.5h7A1.5 1.5 0 0 1 19 10v7a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 3 17Z" /></svg></button>
+      <div class="tool-sep"></div>
+      <button class="tool-btn is-danger" id="sessionClose" title="断开"><svg class="icon" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" /></svg></button>
+    </div>
+  </div>
+  <div class="session-canvas" id="sessionCanvas">
+    <div class="fake-desktop">
+      <div class="fake-term">
+        <div class="term-bar"><span></span><span></span><span></span></div>
+        <pre class="term-body" id="termBody"></pre>
+      </div>
+      <div class="fake-clock">
+        <svg viewBox="0 0 100 100">
+          <circle cx="50" cy="50" r="46" class="clock-face" />
+          <line id="clockH" x1="50" y1="50" x2="50" y2="28" class="clock-hand" />
+          <line id="clockM" x1="50" y1="50" x2="50" y2="18" class="clock-hand thin" />
+          <line id="clockS" x1="50" y1="50" x2="50" y2="14" class="clock-sec" />
+        </svg>
+      </div>
+    </div>
+  </div>
+  <div class="session-foot">
+    <span id="sessionHint">已连接 · 画面与输入已同步</span>
+    <span class="session-stat" id="sessionStat">VP8 · 1600×900 · 24 fps · 1.8 Mbps</span>
+  </div>
+</div>
+
+<!-- ================= 对话框 ================= -->
+<div class="overlay" id="pwdOverlay">
+  <div class="dialog">
+    <div class="dialog-head">
+      <div class="dialog-icon">
+        <svg class="icon" viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10" rx="2" /><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" /></svg>
+      </div>
+      <div>
+        <div class="dialog-title">需要密码</div>
+        <div class="dialog-sub" id="pwdTarget">连接到 501 203 239</div>
+      </div>
+    </div>
+    <div class="dialog-body">
+      <div class="input-wrap">
+        <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10" rx="2" /><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" /></svg>
+        <input id="pwdInput" type="password" placeholder="输入对方的一次性密码" />
+      </div>
+      <label class="check-row">
+        <input type="checkbox" id="rememberPwd" />
+        <span>记住此设备密码</span>
+      </label>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn btn-ghost btn-sm" data-close="pwdOverlay">取消</button>
+      <button class="btn btn-primary btn-sm" id="pwdOk">连接</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="relayOverlay">
+  <div class="dialog">
+    <div class="dialog-head">
+      <div class="dialog-icon">
+        <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /><path d="M12 3v3M12 18v3M3 12h3M18 12h3" /></svg>
+      </div>
+      <div>
+        <div class="dialog-title">连接选项</div>
+        <div class="dialog-sub">一般不需要修改</div>
+      </div>
+    </div>
+    <div class="dialog-body">
+      <div class="setting" style="padding-top:4px">
+        <div class="setting-text">
+          <div class="setting-name">强制走中继</div>
+          <div class="setting-desc">P2P 打洞失败时自动启用；强制开启会消耗流量</div>
+        </div>
+        <div class="switch" data-toggle="forceRelay"></div>
+      </div>
+      <div class="setting">
+        <div class="setting-text">
+          <div class="setting-name">连接后全屏</div>
+          <div class="setting-desc">进入会话窗口后立即最大化</div>
+        </div>
+        <div class="switch is-on" data-toggle="fullscreen"></div>
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn btn-primary btn-sm" data-close="relayOverlay">完成</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast-host" id="toastHost"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,313 @@
+/* ==========================================================================
+   设备列表：分组 + 本机标记 + 引导条
+   ========================================================================== */
+
+/* ---------------- 引导条 ---------------- */
+.guide {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 13px 14px;
+  border-radius: var(--radius-lg);
+  background: var(--brand-subtle);
+  border: 1px solid transparent;
+  margin-bottom: 18px;
+  position: relative;
+}
+
+[data-theme="light"] .guide {
+  border-color: #d7e4fd;
+}
+
+.guide-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--brand);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.guide-icon svg {
+  width: 11px;
+  height: 11px;
+  stroke-width: 2.6;
+}
+
+.guide-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.guide-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 2px;
+}
+
+.guide-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.6;
+  margin-bottom: 9px;
+}
+
+.guide-close {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  color: var(--text-tertiary);
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+
+.guide-close:hover {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+/* ---------------- 设备分组 ---------------- */
+.group {
+  margin-bottom: 20px;
+}
+
+.group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px 8px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.group-caret {
+  width: 14px;
+  height: 14px;
+  color: var(--text-tertiary);
+  transition: transform var(--dur) var(--ease);
+  flex-shrink: 0;
+}
+
+.group.is-collapsed .group-caret {
+  transform: rotate(-90deg);
+}
+
+.group.is-collapsed .group-body {
+  display: none;
+}
+
+.group-name {
+  font-size: 12.5px;
+  font-weight: 580;
+  color: var(--text-secondary);
+}
+
+.group-count {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* ---------------- 设备卡片 ---------------- */
+.device {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  cursor: pointer;
+  transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease),
+    background var(--dur) var(--ease);
+}
+
+.device:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+.device.is-self {
+  background: var(--bg-surface);
+}
+
+.device-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  background: var(--brand-subtle);
+  color: var(--brand);
+  flex-shrink: 0;
+}
+
+.device-icon.is-phone {
+  background: rgba(23, 166, 115, 0.12);
+  color: var(--success);
+}
+
+.device-icon.is-tv {
+  background: rgba(217, 136, 23, 0.12);
+  color: var(--warning);
+}
+
+.device-icon svg {
+  width: 17px;
+  height: 17px;
+}
+
+.device-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.device-name {
+  font-size: 12.5px;
+  font-weight: 540;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.device-meta {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.device-meta .sep {
+  opacity: 0.5;
+}
+
+.device-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.device-actions .icon-btn {
+  opacity: 0;
+  transition: opacity var(--dur) var(--ease);
+}
+
+.device:hover .device-actions .icon-btn {
+  opacity: 1;
+}
+
+.badge-self {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--brand-subtle);
+  color: var(--brand-text);
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+}
+
+/* 让设备卡片高度统一，避免本机那条因为两行内容变高 */
+.device-main {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 34px;
+}
+
+.badge-offline {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--bg-active);
+  color: var(--text-tertiary);
+}
+
+/* ---------------- 常用操作（填补空白） ---------------- */
+.quick-actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.qa {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 13px 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  text-align: left;
+  transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+}
+
+.qa:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+.qa-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+
+.qa:hover .qa-icon {
+  background: var(--brand-subtle);
+  color: var(--brand);
+}
+
+.qa-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.qa-text {
+  min-width: 0;
+}
+
+.qa-title {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.qa-desc {
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

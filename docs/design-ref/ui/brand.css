@@ -1,0 +1,59 @@
+/* ==========================================================================
+   轻舟远程 · 品牌标识
+   意象：一叶扁舟斜切过水面，舟身有体积感，水线是流动的数据。
+   全部用 currentColor，跟随主题自动变色。
+   ========================================================================== */
+
+.brand-logo {
+  width: 24px;
+  height: 24px;
+  display: block;
+  flex-shrink: 0;
+}
+
+/* 舟身：一条斜切的水滴形，靠 stroke-linejoin 撑出体积 */
+.logo-hull {
+  stroke: currentColor;
+  stroke-width: 2;
+  fill: none;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+/* 水线：一道横向波纹，透明度渐弱表示数据传输 */
+.logo-wave {
+  stroke: currentColor;
+  stroke-width: 1.7;
+  fill: none;
+  stroke-linecap: round;
+}
+
+/* 品牌字 */
+.brand-name {
+  font-size: 13.5px;
+  font-weight: 640;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.brand-name .brand-accent {
+  color: var(--brand);
+}
+
+/* 应用图标样式（关于页/启动页用） */
+.app-mark {
+  width: 56px;
+  height: 56px;
+  border-radius: 14px;
+  background: linear-gradient(150deg, #3d7bf5, #2159d8);
+  display: grid;
+  place-items: center;
+  box-shadow: 0 8px 22px rgba(44, 110, 242, 0.32);
+}
+
+.app-mark svg {
+  width: 32px;
+  height: 32px;
+  color: #fff;
+}

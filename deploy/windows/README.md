@@ -1,0 +1,126 @@
+# 轻舟远程
+
+轻量、简洁、开源可自托管的远程桌面工具。目标是覆盖 Windows / macOS / Linux / Android / iOS / Web，
+默认 P2P 直连，直连不通时走中继，界面保持简洁，安装包与内存占用尽量小。
+
+## 当前阶段
+
+**第一阶段：本机可行性验证 + 开源发布，暂不接入收费。**
+
+- [x] 信令服务（hbbs）与本机中继（hbbr）编译、启动、端口验证
+- [x] 端到端注册 / 公钥登记 / 中继建链 / 双向转发验证
+- [x] 中继流量计量与配额扣减逻辑（纯函数 + 9 项单元测试）
+- [x] **完整远控链路**：两实例互通，画面实时传输 + 鼠标 + 键盘
+- [x] **客户端界面原型**：双主题、六页面、可交互，见 [docs/客户端界面说明.md](docs/客户端界面说明.md)
+- [x] **原生客户端**：Rust + egui 自绘，无 WebView、单进程，二进制 4.8 MB、冷启动 58 ms，见 [docs/原生客户端.md](docs/原生客户端.md)
+- [ ] 内核接入真实远控（当前连接与画面是模拟的，接口位置已留好）
+- [ ] Windows 客户端首版构建（需 Windows 构建机，见 [docs/Windows首版构建方案.md](docs/Windows首版构建方案.md)）
+- [ ] 小范围内测
+
+完整远控链路的实况：被控端桌面（终端时钟每秒刷新）实时呈现在主控端窗口中，
+主控端输入的 `whoami` 在被控端 shell 中执行并回显，见
+[docs/screens/05-remote-live.png](docs/screens/05-remote-live.png)。
+
+验证过程与踩到的实现约束见 [docs/本机验证记录.md](docs/本机验证记录.md)，
+服务器选型与部署见 [docs/服务器部署清单.md](docs/服务器部署清单.md)，
+功能拆解与优先级见 [docs/功能清单.md](docs/功能清单.md)，
+命名与标识见 [docs/品牌命名.md](docs/品牌命名.md)。
+
+## 许可证
+
+本项目以 **AGPL-3.0** 发布，见 [LICENSE](LICENSE)。
+
+本项目在协议与部分服务端实现上参考并基于以下开源项目：
+
+- [RustDesk](https://github.com/rustdesk/rustdesk)（AGPL-3.0）— 信令协议、服务端架构
+- [WebRTC](https://webrtc.googlesource.com/src)（BSD-3-Clause）— 传输层
+- [frp](https://github.com/fatedier/frp)（Apache-2.0）— 隧道实现参考
+
+根据 AGPL-3.0，修改后的服务端若以网络服务形式提供给用户，必须向用户提供对应源码。
+本项目所有改动均在 [server/](server/) 目录下公开，构建脚本见 [scripts/](scripts/)。
+
+## 客户端
+
+**原生程序，不是网页套壳。** 界面用 Rust + [egui](https://github.com/emilk/egui) 自己画，
+没有 WebView、没有浏览器内核、没有 HTML/CSS。
+
+```bash
+scripts/build.sh --run    # 编译并启动
+scripts/native-smoke.sh   # 冒烟测试：起虚拟显示、逐页截图、检查崩溃
+```
+
+| 指标 | 实测（Ubuntu + 软件渲染，无 GPU） |
+|---|---|
+| 二进制 | **4.8 MB** |
+| 冷启动到首帧 | **58 ms** |
+| 常驻内存 | 150 MB，其中 137 MB 是软件渲染栈（libLLVM 57 MB + 渲染缓冲 69 MB），真机 GPU 下预期 40–60 MB |
+
+![首页浅色 · 原生运行](docs/screens/native-home-light.png)
+
+![全部设备 · 深色](docs/screens/native-devices-dark.png)
+
+Windows / macOS 出安装包见 [docs/原生客户端.md](docs/原生客户端.md) 第四节。
+单文件二进制，打包基本就是把 exe 塞进安装器外壳。
+
+`docs/design-ref/ui/` 是早期的 HTML 设计稿，仅作为视觉参照保留，**不是交付物**。
+
+## 目录结构
+
+```
+client/native/ 原生客户端（Rust + egui，自绘界面）
+docs/design-ref/ui/  早期 HTML 设计稿（仅视觉参照）
+server/       服务端（信令 + 中继）
+relay-meter/  中继流量计量与配额逻辑
+deploy/       部署配置（systemd / docker）
+docs/         设计与验证文档
+scripts/      构建与验证脚本
+  local-server.sh  启停本机 hbbs/hbbr
+  start-b.sh       起被控端实例 B（独立 netns + 用户 + 显示）
+  xvfb.sh          管理虚拟显示
+  xclick.py        合成鼠标键盘事件（无硬件光标环境用）
+  build.sh         编译原生客户端（--debug / --run）
+  native-smoke.sh  冒烟测试（起 Xvfb、逐页截图、检查崩溃）
+  gen_icons.py     生成全套应用图标（ico / icns / png，纯标准库）
+```
+
+## 商业模型（规划，尚未上线）
+
+| 项 | 规则 |
+|---|---|
+| P2P 直连 | 永久免费，不限时 |
+| 低码率中继（≤ 2 Mbps） | 免费 |
+| 高码率中继（> 2 Mbps） | 消耗流量配额，用尽后按流量包付费 |
+| 新用户体验流量 | 一次性 5 GB，有效期 30 天 |
+| 永久会员 | 终身 P2P 与软件使用权，中继按量打折，**不含无限流量** |
+
+计量规则实现在 [relay-meter/src/lib.rs](relay-meter/src/lib.rs)，可独立运行测试：
+
+```bash
+cd relay-meter && cargo test && cargo run
+```
+
+## 构建服务端
+
+```bash
+cd server
+git submodule update --init --recursive
+cargo build --release
+./target/release/hbbs -r <中继地址>:21117 -k _
+./target/release/hbbr -k _
+```
+
+密钥生成：
+
+```bash
+./target/release/rustdesk-utils genkeypair
+```
+
+## 端口
+
+| 端口 | 协议 | 服务 |
+|---|---|---|
+| 21115 | TCP | NAT 类型测试 |
+| 21116 | TCP + UDP | 信令 / ID 注册（UDP 为打洞） |
+| 21117 | TCP | 中继 |
+| 21118 | TCP | 信令 WebSocket（Web 客户端） |
+| 21119 | TCP | 中继 WebSocket |

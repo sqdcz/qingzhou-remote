@@ -1,0 +1,17 @@
+[package]
+name = "qzoj-proto"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.80"
+license = "AGPL-3.0-or-later"
+description = "轻舟远程 · 线上协议（帧格式 + 消息结构）"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+bincode = "1.3"
+sha2 = "0.10"
+chacha20poly1305 = "0.10"
+qzoj-proto-macros = { path = "qzoj-proto-macros" }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }

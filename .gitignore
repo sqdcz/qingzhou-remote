@@ -1,0 +1,36 @@
+# 构建产物
+target/
+client/native/target/
+client/android-core/target/
+client/android/.gradle/
+client/android/build/
+client/android/app/build/
+client/android/local.properties
+
+# Rust 编出来的 native 库（由 scripts/build-android.sh 生成）
+client/android/app/src/main/jniLibs/
+
+# 交付件（放在 GitHub Release，不进仓库）
+deploy/output/*.exe
+deploy/output/*.apk
+deploy/output/*.zip
+deploy/output/server-linux/qzoj-server
+deploy/output/server-linux-arm64/qzoj-server
+deploy/output/server-windows/qzoj-server.exe
+
+# 运行期数据
+*.log
+*.pid
+*.db
+*.sqlite3
+id_ed25519
+id_ed25519.pub
+data/
+client/native/data/
+
+# 系统
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+deploy/windows/*.exe

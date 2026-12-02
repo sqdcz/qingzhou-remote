@@ -1,0 +1,25 @@
+[package]
+name = "qz-android-core"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.80"
+license = "AGPL-3.0-or-later"
+description = "轻舟远程 · Android 核心（协议 + 网络 + JNI）"
+
+[lib]
+name = "qz_android_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+qzoj-proto = { path = "../../shared" }
+jni = { version = "0.21", default-features = false }
+log = "0.4"
+android_logger = "0.14"
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,29 @@
+[package]
+name = "qingzhou-native"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.80"
+# 把图标 + 版本信息嵌进 Windows exe（见 build.rs），否则资源管理器里是白纸图标
+build = "build.rs"
+license = "AGPL-3.0-or-later"
+description = "轻舟远程 · 原生客户端（egui 自绘，无 WebView）"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+egui = "0.31"
+qzoj-proto = { path = "../../shared" }
+sha2 = "0.10"
+hex = "0.4"
+# 托盘：直接用 Win32（Shell_NotifyIcon + TrackPopupMenu）。
+# 之前用 tray-icon 0.19 + muda 0.15，两个包袱：
+#   · TrackPopupMenu 是模态调用且没有 TPM_RETURNCMD，菜单期间整条线程被占住；
+#   · TrayIcon 内部 Rc<RefCell<..>>，不是 Send，拿不到 HWND，退出时无法主动摘图标。
+# 这两点直接导致「托盘点不动、退不掉」，所以改为自己实现（见 src/tray.rs）。
+# 顺带也摆脱了 muda 的 common-controls-v6 静态导入问题（会引发「无法找到入口」）。
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,38 @@
+package com.qingzhou.remote.core
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Rust 发来的事件是 JSON 数组，这里翻译成 [Event]。字段缺失一律按默认值处理。 */
+object Json {
+    fun parseEvents(s: String): List<Event> {
+        if (!s.startsWith("[")) return emptyList()
+        return try {
+            val arr = JSONArray(s)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                parse(o)
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun parse(o: JSONObject): Event? = when (o.optString("t")) {
+        "online" -> Event.Online(o.optString("server"))
+        "offline" -> Event.Offline(o.optString("reason"), o.optInt("retry"))
+        "ready" -> Event.Ready(o.optInt("rtt"), o.optString("observed"))
+        "connecting" -> Event.Connecting(o.optString("stage"))
+        "connected" -> Event.Connected(
+            o.optString("peer"), o.optString("path"), o.optInt("w"), o.optInt("h")
+        )
+        "failed" -> Event.Failed(o.optString("reason"))
+        "ended" -> Event.Ended(o.optString("reason"))
+        "stats" -> Event.Stats(
+            o.optDouble("fps", 0.0).toFloat(), o.optInt("kbps"), o.optInt("rtt")
+        )
+        "clipboard" -> Event.Clipboard(o.optString("text"))
+        "incoming_rejected" -> Event.IncomingRejected(o.optString("from"))
+        else -> null
+    }
+}

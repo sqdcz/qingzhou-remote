@@ -1,0 +1,90 @@
+//! 端到端加密：ChaCha20-Poly1305。
+//!
+//! 密钥由会话密码派生，只有通信双方知道；中继只看到明文 kind（用于计费）
+//! 和密文 payload，无法还原画面与输入。
+//!
+//! 每个方向的 nonce = 8 字节序号 + 4 字节方向标识，
+//! 序号单调递增，Same Key + Same Nonce 绝不复用（AEAD 的硬性要求）。
+
+use chacha20poly1305::{
+    aead::{Aead, KeyInit},
+    ChaCha20Poly1305, Nonce,
+};
+use sha2::{Digest, Sha256};
+
+use crate::SessionId;
+
+/// 从密码派生 32 字节密钥
+pub fn derive_key(password: &str, session: SessionId) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"qingzhou-e2ee-v1");
+    h.update(session.to_be_bytes());
+    h.update(password.trim().as_bytes());
+    let out = h.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&out);
+    key
+}
+
+/// 有状态的加密器：加密时自动编号，解密时校验编号
+pub struct Cipher {
+    enc: ChaCha20Poly1305,
+    dec: ChaCha20Poly1305,
+    /// 本方向发送序号
+    tx_seq: u64,
+    /// 期望的对端接收序号（简单严格递增；乱序帧会被丢弃）
+    rx_seq: u64,
+    /// 我是不是发起方（决定 nonce 的方向位）
+    initiator: bool,
+}
+
+impl Cipher {
+    pub fn new(key: &[u8; 32], initiator: bool) -> Self {
+        Self {
+            enc: ChaCha20Poly1305::new(key.into()),
+            dec: ChaCha20Poly1305::new(key.into()),
+            tx_seq: 0,
+            rx_seq: 0,
+            initiator,
+        }
+    }
+
+    fn nonce(&self, seq: u64, outgoing: bool) -> Nonce {
+        // 方向位：发起方发=0，发起方收=1；被控方反过来
+        let dir = if self.initiator == outgoing { 0u32 } else { 1u32 };
+        let mut n = [0u8; 12];
+        n[..8].copy_from_slice(&seq.to_be_bytes());
+        n[8..].copy_from_slice(&dir.to_be_bytes());
+        *Nonce::from_slice(&n)
+    }
+
+    /// 加密：返回 [8 字节序号][密文+tag]
+    pub fn encrypt(&mut self, plain: &[u8]) -> Vec<u8> {
+        let seq = self.tx_seq;
+        self.tx_seq = self.tx_seq.wrapping_add(1);
+        let nonce = self.nonce(seq, true);
+        let ct = self.enc.encrypt(&nonce, plain).unwrap_or_default();
+        let mut out = Vec::with_capacity(8 + ct.len());
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.extend_from_slice(&ct);
+        out
+    }
+
+    /// 解密：序号可以跳（容忍丢帧），但必须 >= 期望值且能解开
+    pub fn decrypt(&mut self, wire: &[u8]) -> Result<Vec<u8>, String> {
+        if wire.len() < 8 + 16 {
+            return Err("密文太短".into());
+        }
+        let seq = u64::from_be_bytes([wire[0], wire[1], wire[2], wire[3], wire[4], wire[5], wire[6], wire[7]]);
+        if seq < self.rx_seq {
+            return Err("重放或乱序帧".into());
+        }
+        let nonce = self.nonce(seq, false);
+        let plain = self.dec.decrypt(&nonce, &wire[8..])
+            .map_err(|_| "解密失败（密钥不符或数据被篡改）".to_string())?;
+        self.rx_seq = seq.wrapping_add(1);
+        Ok(plain)
+    }
+
+    pub fn enabled(&self) -> bool { true }
+}

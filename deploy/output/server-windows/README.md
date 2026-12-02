@@ -1,0 +1,50 @@
+# 服务端部署包（Windows）
+
+| 文件 | 说明 |
+|---|---|
+| `qzoj-server.exe` | 服务端主程序，Windows x64 控制台程序（1.7 MB） |
+| `install-server.ps1` | 一键安装脚本 |
+
+## 装法
+
+1. **右键 PowerShell → 以管理员身份运行**
+2. `cd` 到这个目录
+3. 执行：
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass -Force
+.\install-server.ps1
+```
+
+脚本会装到 `C:\qingzhou`，注册成 Windows 服务 `qingzhou-server`（开机自启、崩溃自动重启），
+放行防火墙，并打印管理后台地址和登录令牌。
+
+## 先手动试一下（不装服务）
+
+```powershell
+$env:QZOJ_PUBLIC="127.0.0.1"
+$env:QZOJ_SECRET="local-test-secret"
+$env:QZOJ_ADMIN_TOKEN="admin"
+$env:QZOJ_DB="$PWD\data\qzoj.db"
+.\qzoj-server.exe all
+```
+
+看到这三行就说明起来了：
+
+```
+信令服务监听 0.0.0.0:21116
+中继服务监听 0.0.0.0:21117
+管理后台 http://0.0.0.0:8080
+```
+
+浏览器开 `http://127.0.0.1:8080`，令牌填 `admin`。
+
+## 卸载
+
+```powershell
+Stop-Service qingzhou-server
+sc.exe delete qingzhou-server
+Remove-Item C:\qingzhou -Recurse
+```
+
+详细说明见 `服务端怎么部署.md`。

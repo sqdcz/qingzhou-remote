@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""托盘实现的静态护栏。
+
+这台机器上没有 Windows，托盘的运行时行为没法在这里点着验。
+但「托盘为什么点了没反应」这个 bug 的根因是**结构性的**，
+可以从源码和依赖两个层面钉死，退化就报错：
+
+1. 不能再用 tray-icon / muda —— 它们的 TrackPopupMenu 是模态的、
+   且 TrayIcon 不是 Send、拿不到 HWND，这三点决定了「点不动 + 退不掉」；
+2. 托盘图标必须建在**独立线程**上，不能挂在 egui 主线程；
+3. TrackPopupMenu 必须带 TPM_RETURNCMD，否则同步返回不了；
+4. 退出必须真的去摘图标（Shell_NotifyIcon NIM_DELETE），
+   不能只 sleep 一下就 process::exit；
+5. exe 必须真的带 .rsrc（图标嵌进去了）。
+
+用法：python3 scripts/tray-guard.py
+"""
+import os
+import re
+import struct
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TRAY = os.path.join(ROOT, "client/native/src/tray.rs")
+CARGO = os.path.join(ROOT, "client/native/Cargo.toml")
+EXE = os.path.join(ROOT, "client/native/target/x86_64-pc-windows-gnu/release/qingzhou-native.exe")
+
+RESULTS = []
+
+
+def check(name, ok, detail=""):
+    RESULTS.append((name, ok, detail))
+    print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""))
+
+
+def read(p):
+    try:
+        return open(p, encoding="utf-8").read()
+    except OSError:
+        return ""
+
+
+def sec_names(path):
+    """读 PE 节表，返回节名列表（用来判断有没有 .rsrc）。"""
+    d = open(path, "rb").read()
+    e = struct.unpack_from("<I", d, 0x3C)[0]
+    n = struct.unpack_from("<H", d, e + 6)[0]
+    opt = struct.unpack_from("<H", d, e + 20)[0]
+    base = e + 24 + opt
+    return [d[base + i * 40: base + i * 40 + 8].rstrip(b"\0").decode(errors="replace")
+            for i in range(n)]
+
+
+def main():
+    src = read(TRAY)
+    cargo = read(CARGO)
+    if not src:
+        print(f"找不到 {TRAY}", file=sys.stderr)
+        return 2
+
+    # 1) 依赖层面：不能再引入 tray-icon / muda
+    dep = re.sub(r"#[^\n]*", "", cargo)  # 去掉注释，只看真实依赖
+    check("Cargo.toml 不再依赖 tray-icon",
+          not re.search(r'^\s*tray-icon\s*=', dep, re.M))
+    check("Cargo.toml 不再依赖 muda",
+          not re.search(r'^\s*muda\s*=', dep, re.M))
+
+    # 2) 线程层面：托盘建在独立线程，不在主线程
+    check("托盘线程独立启动", 'qz-tray' in src and ".spawn(" in src)
+
+    # 3) 菜单必须同步返回，不能是模态等待
+    check("TrackPopupMenu 带 TPM_RETURNCMD",
+          "TPM_RETURNCMD" in src and "TrackPopupMenu" in src)
+    check("菜单项走 ID 判别的 match，不依赖全局回调",
+          "ID_SHOW" in src and "ID_QUIT" in src)
+
+    # 4) 退出必须真摘图标
+    check("退出真的调 Shell_NotifyIcon(NIM_DELETE)",
+          "NIM_DELETE" in src)
+    check("shutdown 走 PostMessage 而不是 sleep 了事",
+          "WM_CLOSE" in src and "PostMessageW" in src)
+    # 老实现是「sleep 一下就返回」，这里明确禁止
+    check("shutdown 不靠固定 sleep 假装清理",
+          not re.search(r"pub fn shutdown\(\)\s*\{\s*std::thread::sleep", src))
+
+    # 5) exe 必须带资源节（图标）
+    if os.path.exists(EXE):
+        secs = sec_names(EXE)
+        check("exe 带 .rsrc 节（图标已嵌入）", ".rsrc" in secs, f"节：{secs}")
+    else:
+        check("exe 带 .rsrc 节（图标已嵌入）", False, "exe 还没编，先跑交叉编译")
+
+    print()
+    bad = [r for r in RESULTS if not r[1]]
+    for n, ok, d in RESULTS:
+        if not ok:
+            print(f"  未通过：{n} {d}")
+    print(f"总结果：{'PASS' if not bad else 'FAIL'}  ({len(RESULTS)-len(bad)}/{len(RESULTS)})")
+    return 0 if not bad else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

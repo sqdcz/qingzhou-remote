@@ -1,0 +1,908 @@
+//! 轻舟远程 · Android 核心
+//!
+//! Kotlin 只做 UI，剩下的都在这里：信令、P2P/中继、会话、输入编码。
+//!
+//! ## 为什么不是把桌面客户端直接编译成 APK
+//!
+//! 桌面版是 egui 自绘 + winit 窗口，搬到 Android 要换掉整套输入模型
+//! （触摸手势、软键盘、返回键、生命周期），改到最后只剩协议层是共用的，
+//! 中间那层（窗口、纹理、输入）要全部重写。与其把桌面代码改得两边都不像，
+//! 不如让 UI 用各自平台最顺手的方案：
+//!
+//! * 桌面：egui（已有，继续用）
+//! * Android：Kotlin + Compose
+//! * 两边共用：`shared`（协议）+ 这里的信令/传输（同一份代码）
+//!
+//! ## 线程模型
+//!
+//! ```text
+//!   Kotlin UI 线程 ── poll()/takeFrame() 每 16ms 一次 ──┐
+//!                                                       │ 无锁、非阻塞
+//!   后台：qz-a-recv 收帧 → 覆盖式槽位 ────────────────────┘
+//!   后台：qz-a-input / qz-a-ctrl 发送
+//!   后台：qz-sig-recv 信令
+//! ```
+//!
+//! `poll()` 里**绝不能阻塞**：它每 16ms 被调一次，一旦卡住界面就掉帧。
+//! 所以「直连尝试」这种会阻塞几秒的动作放到独立线程，结果用 channel 回传。
+
+mod signal;
+mod transport;
+mod viewer;
+
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use jni::objects::{JByteArray, JClass, JString};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
+use jni::JNIEnv;
+use qzoj_proto::*;
+
+use signal::{SignalClient, SignalEvent};
+use transport::Conn;
+use viewer::{Frame, Viewer};
+
+/* ---------------- 日志 ---------------- */
+
+/// Android 上看不到 stderr，日志必须走 logcat。
+/// 第一行 `android_logger::init_once` 在 `JNI_OnLoad` 里做。
+pub fn info(msg: &str) {
+    log::info!("{msg}");
+}
+pub fn warn(msg: &str) {
+    log::warn!("{msg}");
+}
+
+/// 库被加载时初始化日志。名字必须是这个，JVM 会自动找。
+#[no_mangle]
+pub extern "system" fn JNI_OnLoad(_vm: *mut jni::sys::JavaVM, _res: *mut std::ffi::c_void) -> jint {
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("QingzhouRemote"),
+    );
+    info("Android 核心已加载");
+    jni::sys::JNI_VERSION_1_6
+}
+
+/* ---------------- 连接状态机 ---------------- */
+
+#[derive(PartialEq)]
+enum Phase {
+    /// 还没连服务器 / 连上了但空闲
+    Idle,
+    /// 已发出 Connect，等 AnswerBack
+    WaitAnswer,
+    /// 后台线程在试直连
+    Direct,
+    /// 等中继分配
+    WaitRelay,
+    /// 会话中
+    Viewing,
+}
+
+/// 直连线程的结果
+enum DirectResult {
+    Ok(Conn),
+    Fail(String),
+}
+
+pub struct Core {
+    server: String,
+    device_id: String,
+    device_name: String,
+
+    signal: Option<SignalClient>,
+    viewer: Option<Viewer>,
+    phase: Phase,
+
+    peer_id: String,
+    peer_name: String,
+    pwd: String,
+    session: SessionId,
+
+    direct_rx: Option<Receiver<DirectResult>>,
+    deadline: Option<Instant>,
+
+    events: VecDeque<String>,
+    public_ip: String,
+    last_error: String,
+    /// 最近一次统计上报时间，避免每 16ms 都塞一条事件
+    last_stats: Instant,
+    /// 信令断线重连的退避
+    retry_at: Option<Instant>,
+    fail_count: u32,
+    want_online: bool,
+}
+
+impl Core {
+    fn new() -> Self {
+        Self {
+            server: String::new(),
+            device_id: String::new(),
+            device_name: String::new(),
+            signal: None,
+            viewer: None,
+            phase: Phase::Idle,
+            peer_id: String::new(),
+            peer_name: String::new(),
+            pwd: String::new(),
+            session: 0,
+            direct_rx: None,
+            deadline: None,
+            events: VecDeque::new(),
+            public_ip: String::new(),
+            last_error: String::new(),
+            last_stats: Instant::now(),
+            retry_at: None,
+            fail_count: 0,
+            want_online: false,
+        }
+    }
+
+    fn emit(&mut self, json: String) {
+        // 事件队列有上限：界面偶尔来不及取，也不能无限攒
+        if self.events.len() > 200 {
+            self.events.pop_front();
+        }
+        self.events.push_back(json);
+    }
+
+    fn ev(&mut self, t: &str, extra: &str) {
+        let j = if extra.is_empty() {
+            format!("{{\"t\":\"{t}\"}}")
+        } else {
+            format!("{{\"t\":\"{t}\",{extra}}}")
+        };
+        self.emit(j);
+    }
+
+    /* ---- 信令 ---- */
+
+    fn connect_signal(&mut self) {
+        if self.signal.is_some() {
+            return;
+        }
+        let hello = Hello {
+            id: self.device_id.clone(),
+            name: self.device_name.clone(),
+            platform: Platform::Android,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        match SignalClient::connect(&self.server, hello) {
+            Ok(c) => {
+                self.signal = Some(c);
+                self.fail_count = 0;
+                self.retry_at = None;
+                let addr = self.server.clone();
+                self.ev("online", &format!("\"server\":{}", jstr(&addr)));
+            }
+            Err(e) => {
+                self.fail_count = self.fail_count.saturating_add(1);
+                let secs = (6u64 << (self.fail_count.min(4) - 1)).min(60);
+                self.retry_at = Some(Instant::now() + Duration::from_secs(secs));
+                self.ev(
+                    "offline",
+                    &format!("\"reason\":{},\"retry\":{secs}", jstr(&e)),
+                );
+            }
+        }
+    }
+
+    fn drop_signal(&mut self) {
+        if let Some(s) = self.signal.take() {
+            s.close();
+        }
+        self.signal = None;
+    }
+
+    /* ---- 连接流程 ---- */
+
+    fn begin_connect(&mut self, peer: &str, pwd: &str) {
+        if self.signal.is_none() {
+            self.ev("failed", &format!("\"reason\":{}", jstr("还没连上服务器")));
+            return;
+        }
+        self.session = new_session_id();
+        self.peer_id = peer.to_string();
+        self.peer_name = peer.to_string();
+        self.pwd = pwd.to_string();
+        self.phase = Phase::WaitAnswer;
+        self.deadline = Some(Instant::now() + Duration::from_secs(20));
+        self.ev("connecting", &format!("\"stage\":{}", jstr("正在联系对方")));
+
+        if let Some(sig) = self.signal.as_ref() {
+            sig.send(Msg::Connect(ConnectReq {
+                session: self.session,
+                target: peer.to_string(),
+                from_name: self.device_name.clone(),
+                from_platform: Platform::Android,
+                ask_confirm: true,
+                pwd: pwd.to_string(),
+            }));
+        }
+    }
+
+    fn on_answer_back(&mut self, ab: AnswerBack) {
+        if ab.session != self.session || self.phase != Phase::WaitAnswer {
+            return;
+        }
+        if !ab.accept {
+            let reason = if ab.reason.is_empty() {
+                "对方拒绝了连接".to_string()
+            } else {
+                ab.reason
+            };
+            self.fail(&reason);
+            return;
+        }
+        self.peer_name = if ab.peer_name.is_empty() {
+            self.peer_id.clone()
+        } else {
+            ab.peer_name.clone()
+        };
+
+        // 候选地址：信令给的 + 问对方要的真实端口
+        let mut cands: Vec<String> = ab.candidates.iter().map(|c| c.addr.clone()).collect();
+        if let Some(sig) = self.signal.as_ref() {
+            sig.send(Msg::DataPortQuery(DataPortQuery {
+                id: self.peer_id.clone(),
+            }));
+        }
+        cands.push(format!("{}:{}", self.peer_id, transport::DATA_PORT));
+        cands.dedup();
+
+        self.phase = Phase::Direct;
+        self.deadline = Some(Instant::now() + Duration::from_secs(12));
+        self.ev("connecting", &format!("\"stage\":{}", jstr("正在建立直连")));
+
+        // 直连会阻塞好几秒，必须扔到独立线程
+        let (tx, rx) = mpsc::channel();
+        self.direct_rx = Some(rx);
+        let session = self.session;
+        let pwd = self.pwd.clone();
+        std::thread::Builder::new()
+            .name("qz-a-direct".into())
+            .spawn(move || {
+                let res = match transport::try_direct(&cands) {
+                    Some((conn, _)) => DirectResult::Ok(conn),
+                    None => DirectResult::Fail("直连失败".into()),
+                };
+                let _ = pwd;
+                let _ = tx.send(res);
+            })
+            .ok();
+    }
+
+    fn on_relay_grant(&mut self, g: RelayGrant) {
+        if g.session != self.session || self.phase != Phase::WaitRelay {
+            return;
+        }
+        if !g.ok {
+            self.fail(&format!("中继不可用：{}", g.reason));
+            return;
+        }
+        let relay = g.relay.clone();
+        let token = g.token.clone();
+        let session = g.session;
+        self.ev(
+            "connecting",
+            &format!("\"stage\":{}", jstr("正在通过中继连接")),
+        );
+        match transport::join_relay(&relay, session, &token, true, Duration::from_secs(8)) {
+            Ok(conn) => self.open_viewer(conn),
+            Err(e) => self.fail(&format!("中继连接失败：{e}")),
+        }
+    }
+
+    fn open_viewer(&mut self, conn: Conn) {
+        let path = conn.path.label().to_string();
+        let e2ee = Some((self.pwd.clone(), self.session));
+        let v = Viewer::start(conn, e2ee);
+        let (w, h) = *v.shared.screen.lock().unwrap();
+        self.viewer = Some(v);
+        self.phase = Phase::Viewing;
+        self.deadline = None;
+        self.ev(
+            "connected",
+            &format!(
+                "\"peer\":{},\"path\":{},\"w\":{w},\"h\":{h}",
+                jstr(&self.peer_name),
+                jstr(&path)
+            ),
+        );
+    }
+
+    fn fail(&mut self, reason: &str) {
+        self.last_error = reason.to_string();
+        self.phase = Phase::Idle;
+        self.deadline = None;
+        self.direct_rx = None;
+        self.viewer = None;
+        self.ev("failed", &format!("\"reason\":{}", jstr(reason)));
+    }
+
+    fn end_session(&mut self, reason: &str) {
+        self.viewer = None;
+        self.phase = Phase::Idle;
+        self.ev("ended", &format!("\"reason\":{}", jstr(reason)));
+    }
+
+    /* ---- 每帧推进 ---- */
+
+    fn tick(&mut self) {
+        // 1) 该连服务器就（重）连
+        if self.want_online && self.signal.is_none() {
+            if self.retry_at.map(|t| Instant::now() >= t).unwrap_or(true) {
+                self.connect_signal();
+            }
+        }
+
+        // 2) 信令事件
+        let mut evs = Vec::new();
+        if let Some(sig) = self.signal.as_ref() {
+            while let Some(e) = sig.poll() {
+                evs.push(e);
+                if evs.len() > 64 {
+                    break;
+                }
+            }
+        }
+        for e in evs {
+            match e {
+                SignalEvent::Ready { rtt_ms, observed } => {
+                    if !observed.is_empty() {
+                        self.public_ip = observed.clone();
+                    }
+                    self.ev(
+                        "ready",
+                        &format!("\"rtt\":{rtt_ms},\"observed\":{}", jstr(&observed)),
+                    );
+                }
+                SignalEvent::DataPortQuery(q) => {
+                    // 我们不做被控端，没有监听端口，回空表示"别连我"
+                    if let Some(sig) = self.signal.as_ref() {
+                        sig.send(Msg::DataPortAck(DataPortAck {
+                            id: q.id,
+                            addr: String::new(),
+                        }));
+                    }
+                }
+                SignalEvent::DataPortAck(_) => {}
+                SignalEvent::AnswerBack(ab) => self.on_answer_back(ab),
+                SignalEvent::RelayGrant(g) => self.on_relay_grant(g),
+                SignalEvent::Incoming(inc) => {
+                    // Android 版只做主控端，被请求时明确回绝，别让对方干等
+                    if let Some(sig) = self.signal.as_ref() {
+                        sig.send(Msg::Answer(Answer {
+                            session: inc.session,
+                            accept: false,
+                            reason: "对方使用的是手机版，暂不支持被控".into(),
+                            pwd_ok: false,
+                        }));
+                    }
+                    self.ev(
+                        "incoming_rejected",
+                        &format!("\"from\":{}", jstr(&inc.from_name)),
+                    );
+                }
+                SignalEvent::Online(_) => {}
+                SignalEvent::Lost(reason) => {
+                    self.signal = None;
+                    self.fail_count = self.fail_count.saturating_add(1);
+                    let secs = (6u64 << (self.fail_count.min(4) - 1)).min(60);
+                    self.retry_at = Some(Instant::now() + Duration::from_secs(secs));
+                    self.ev(
+                        "offline",
+                        &format!("\"reason\":{},\"retry\":{secs}", jstr(&reason)),
+                    );
+                    if self.phase != Phase::Idle && self.phase != Phase::Viewing {
+                        self.fail(&reason);
+                    }
+                }
+            }
+        }
+
+        // 3) 直连结果
+        if self.phase == Phase::Direct {
+            let mut got = None;
+            if let Some(rx) = self.direct_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(r) => got = Some(r),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => got = Some(DirectResult::Fail("直连线程退出".into())),
+                }
+            }
+            if let Some(r) = got {
+                self.direct_rx = None;
+                match r {
+                    DirectResult::Ok(conn) => self.open_viewer(conn),
+                    DirectResult::Fail(_) => {
+                        // 直连不行就走中继
+                        self.phase = Phase::WaitRelay;
+                        self.deadline = Some(Instant::now() + Duration::from_secs(15));
+                        self.ev(
+                            "connecting",
+                            &format!("\"stage\":{}", jstr("直连不可用，切换中继")),
+                        );
+                        if let Some(sig) = self.signal.as_ref() {
+                            sig.send(Msg::RelayRequest(RelayRequest {
+                                session: self.session,
+                                target: self.peer_id.clone(),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4) 超时
+        if matches!(self.phase, Phase::WaitAnswer | Phase::Direct | Phase::WaitRelay) {
+            if self.deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
+                let msg = if self.phase == Phase::WaitAnswer {
+                    "对方没有回应，可能不在线"
+                } else {
+                    "连接超时"
+                };
+                self.fail(msg);
+            }
+        }
+
+        // 5) 会话
+        //
+        // 这里先把要发的事件算成字符串，等借用结束再 emit——
+        // `self.viewer.as_ref()` 是不可变借用，中间调 `self.ev` 会撞借用检查。
+        let mut ended: Option<String> = None;
+        let mut clip_json: Option<String> = None;
+        let mut stats_json: Option<String> = None;
+        if let Some(v) = self.viewer.as_ref() {
+            if !v.alive() {
+                let reason = v
+                    .shared
+                    .end_reason
+                    .lock()
+                    .map(|r| r.clone())
+                    .unwrap_or_default();
+                ended = Some(if reason.is_empty() {
+                    "连接已断开".to_string()
+                } else {
+                    reason
+                });
+            } else {
+                if let Some(t) = v.take_clipboard() {
+                    clip_json = Some(format!("\"text\":{}", jstr(&t)));
+                }
+                if self.last_stats.elapsed() >= Duration::from_secs(1) {
+                    self.last_stats = Instant::now();
+                    let s = &v.shared;
+                    use std::sync::atomic::Ordering as O;
+                    let fps = s.fps10.load(O::Relaxed) as f32 / 10.0;
+                    let kbps = s.kbps.load(O::Relaxed);
+                    let rtt = s.rtt.load(O::Relaxed);
+                    stats_json = Some(format!("\"fps\":{fps:.1},\"kbps\":{kbps},\"rtt\":{rtt}"));
+                }
+            }
+        }
+        if let Some(reason) = ended {
+            self.end_session(&reason);
+        }
+        if let Some(j) = clip_json {
+            self.ev("clipboard", &j);
+        }
+        if let Some(j) = stats_json {
+            self.ev("stats", &j);
+        }
+    }
+
+    fn poll(&mut self) -> String {
+        self.tick();
+        if self.events.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("[");
+        let mut first = true;
+        while let Some(e) = self.events.pop_front() {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str(&e);
+        }
+        out.push(']');
+        out
+    }
+}
+
+/// JSON 字符串转义（只处理必要的，事件里不会有奇怪字符）
+fn jstr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn new_session_id() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    now.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15
+}
+
+/* ==========================================================================
+   JNI 接口
+   ========================================================================== */
+
+/// 与 Kotlin 侧 `com.qingzhou.remote.core.NativeBridge` 一一对应。
+///
+/// 约定的两条铁律：
+/// * 所有函数都**不会抛异常**，出错返回空/0，具体原因通过 `poll` 事件给出；
+/// * `poll` / `takeFrame` / `sendXxx` 都必须是**非阻塞**的，它们在 UI 线程上跑。
+struct Handle(Box<Core>);
+
+fn take<'a>(h: jlong) -> Option<&'a mut Core> {
+    if h == 0 {
+        return None;
+    }
+    unsafe { Some(&mut (*(h as *mut Handle)).0) }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeCreate<'l>(
+    _env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+) -> jlong {
+    let h = Box::new(Handle(Box::new(Core::new())));
+    Box::into_raw(h) as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeDestroy<'l>(
+    _env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+) {
+    if h == 0 {
+        return;
+    }
+    unsafe {
+        let mut boxed = Box::from_raw(h as *mut Handle);
+        boxed.0.drop_signal();
+        boxed.0.viewer = None;
+    }
+}
+
+/// 上线：连接服务器并保持在线
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStart<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+    server: JString<'l>,
+    id: JString<'l>,
+    name: JString<'l>,
+) -> jboolean {
+    let Some(c) = take(h) else { return 0 };
+    c.server = env.get_string(&server).map(|s| s.into()).unwrap_or_default();
+    c.device_id = env.get_string(&id).map(|s| s.into()).unwrap_or_default();
+    c.device_name = env.get_string(&name).map(|s| s.into()).unwrap_or_default();
+    if c.server.is_empty() {
+        return 0;
+    }
+    c.want_online = true;
+    c.fail_count = 0;
+    c.retry_at = None;
+    c.connect_signal();
+    1
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStop<'l>(
+    _env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+) {
+    let Some(c) = take(h) else { return };
+    c.want_online = false;
+    c.viewer = None;
+    c.drop_signal();
+    c.phase = Phase::Idle;
+}
+
+/// 发起连接。返回会话号（0 表示没发出去）
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeConnect<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+    peer: JString<'l>,
+    pwd: JString<'l>,
+) -> jlong {
+    let Some(c) = take(h) else { return 0 };
+    let peer: String = env.get_string(&peer).map(|s| s.into()).unwrap_or_default();
+    let pwd: String = env.get_string(&pwd).map(|s| s.into()).unwrap_or_default();
+    if peer.is_empty() {
+        c.ev("failed", &format!("\"reason\":{}", jstr("请填写对方 ID")));
+        return 0;
+    }
+    c.begin_connect(&peer, &pwd);
+    c.session as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeDisconnect<'l>(
+    _env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+) {
+    let Some(c) = take(h) else { return };
+    c.viewer = None;
+    c.phase = Phase::Idle;
+    c.direct_rx = None;
+    c.deadline = None;
+    c.ev("ended", &format!("\"reason\":{}", jstr("已断开")));
+}
+
+/// 取事件（JSON 数组字符串，空字符串表示没有新事件）
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativePoll<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+) -> jstring {
+    let Some(c) = take(h) else { return std::ptr::null_mut() };
+    let s = c.poll();
+    if s.is_empty() {
+        return std::ptr::null_mut();
+    }
+    match env.new_string(&s) {
+        Ok(js) => js.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// 取最新一帧。二进制打包，避免 base64 的 33% 膨胀。
+///
+/// ```text
+///   0  magic   u32 = 0x515A4652  ("QZFR")
+///   4  seq     u32
+///   8  x       u32
+///  12  y       u32
+///  16  w       u32
+///  20  h       u32
+///  24  screenW u32
+///  28  screenH u32
+///  32  flags   u8   bit0 = 关键帧
+///  33  ...         JPEG
+/// ```
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeTakeFrame<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+) -> jbyteArray {
+    let Some(c) = take(h) else { return std::ptr::null_mut() };
+    let Some(f) = c.viewer.as_ref().and_then(|v| v.take_frame()) else {
+        return std::ptr::null_mut();
+    };
+    let buf = pack(&f);
+    match env.byte_array_from_slice(&buf) {
+        Ok(a) => a.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn pack(f: &Frame) -> Vec<u8> {
+    let mut v = Vec::with_capacity(33 + f.jpeg.len());
+    v.extend_from_slice(&0x515A_4652u32.to_be_bytes());
+    v.extend_from_slice(&f.seq.to_be_bytes());
+    v.extend_from_slice(&f.x.to_be_bytes());
+    v.extend_from_slice(&f.y.to_be_bytes());
+    v.extend_from_slice(&f.w.to_be_bytes());
+    v.extend_from_slice(&f.h.to_be_bytes());
+    v.extend_from_slice(&f.screen_w.to_be_bytes());
+    v.extend_from_slice(&f.screen_h.to_be_bytes());
+    v.push(if f.key { 1 } else { 0 });
+    v.extend_from_slice(&f.jpeg);
+    v
+}
+
+/// 触摸/鼠标。action: 0=移动 1=按下 2=抬起 3=滚动
+/// button: 0=左 1=右 2=中；滚动时用 `arg` 当增量
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativePointer<'l>(
+    _env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+    x: jint,
+    y: jint,
+    action: jint,
+    button: jint,
+    arg: jint,
+) {
+    let Some(c) = take(h) else { return };
+    let Some(v) = c.viewer.as_ref() else { return };
+    let btn = match button {
+        1 => MouseButton::Right,
+        2 => MouseButton::Middle,
+        _ => MouseButton::Left,
+    };
+    let kind = match action {
+        1 => MouseKind::Down(btn),
+        2 => MouseKind::Up(btn),
+        3 => MouseKind::Wheel(arg),
+        _ => MouseKind::Move,
+    };
+    v.input(InputKind::Mouse { x, y, action: kind });
+}
+
+/// 按键。code 用 USB HID usage（与桌面端一致）
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeKey<'l>(
+    _env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+    code: jint,
+    down: jboolean,
+) {
+    let Some(c) = take(h) else { return };
+    let Some(v) = c.viewer.as_ref() else { return };
+    v.input(InputKind::Key { code: code as u32, down: down != 0 });
+}
+
+/// 直接输入文本（中文等 IME 场景）
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeText<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+    text: JString<'l>,
+) {
+    let Some(c) = take(h) else { return };
+    let t: String = env.get_string(&text).map(|s| s.into()).unwrap_or_default();
+    if t.is_empty() {
+        return;
+    }
+    if let Some(v) = c.viewer.as_ref() {
+        v.input(InputKind::Text(t));
+    }
+}
+
+/// 控制：0=关键帧 1=断开 2=隐私模式开 3=隐私模式关
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeControl<'l>(
+    _env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+    what: jint,
+) {
+    let Some(c) = take(h) else { return };
+    let Some(v) = c.viewer.as_ref() else { return };
+    match what {
+        0 => v.control(Control::Keyframe),
+        1 => v.control(Control::Disconnect),
+        2 => v.control(Control::Privacy(true)),
+        3 => v.control(Control::Privacy(false)),
+        _ => {}
+    }
+}
+
+/// 发剪贴板给对方
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeClipboard<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+    text: JString<'l>,
+) {
+    let Some(c) = take(h) else { return };
+    let t: String = env.get_string(&text).map(|s| s.into()).unwrap_or_default();
+    if t.is_empty() {
+        return;
+    }
+    if let Some(v) = c.viewer.as_ref() {
+        let msg = ClipboardMsg { text: t };
+        v.send_clipboard(msg);
+    }
+}
+
+/// 副屏：把远端屏幕上的一块矩形作为独立屏投送。
+/// `x < 0` 表示恢复整屏。
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeSecondary<'l>(
+    _env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+    x: jint,
+    y: jint,
+    w: jint,
+    hh: jint,
+) {
+    let Some(c) = take(h) else { return };
+    let Some(v) = c.viewer.as_ref() else { return };
+    if x < 0 {
+        v.control(Control::Secondary(None));
+    } else {
+        let a = SecondaryArea {
+            x: x.max(0) as u32,
+            y: y.max(0) as u32,
+            w: w.max(160) as u32,
+            h: hh.max(120) as u32,
+        };
+        v.control(Control::Secondary(Some(a.sane())));
+    }
+}
+
+/// 会话统计，返回 "fps,kbps,rtt,seconds"
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStats<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+) -> jstring {
+    let Some(c) = take(h) else { return std::ptr::null_mut() };
+    let s = match c.viewer.as_ref() {
+        Some(v) => {
+            let sh = &v.shared;
+            use std::sync::atomic::Ordering as O;
+            let fps = sh.fps10.load(O::Relaxed) as f32 / 10.0;
+            let kbps = sh.kbps.load(O::Relaxed);
+            let rtt = sh.rtt.load(O::Relaxed);
+            let secs = v.elapsed_secs();
+            let (sent, recv) = v.totals();
+            format!("{fps:.1},{kbps},{rtt},{secs},{sent},{recv}")
+        }
+        None => "0,0,0,0,0,0".to_string(),
+    };
+    match env.new_string(&s) {
+        Ok(js) => js.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_layout_is_stable() {
+        let f = Frame {
+            seq: 7,
+            x: 1,
+            y: 2,
+            w: 3,
+            h: 4,
+            screen_w: 1920,
+            screen_h: 1080,
+            key: true,
+            jpeg: vec![0xFF, 0xD8, 0xFF],
+        };
+        let p = pack(&f);
+        assert_eq!(p.len(), 33 + 3);
+        assert_eq!(&p[0..4], &0x515A_4652u32.to_be_bytes());
+        assert_eq!(u32::from_be_bytes([p[4], p[5], p[6], p[7]]), 7);
+        assert_eq!(u32::from_be_bytes([p[24], p[25], p[26], p[27]]), 1920);
+        assert_eq!(p[32], 1);
+        assert_eq!(&p[33..], &[0xFF, 0xD8, 0xFF]);
+    }
+
+    #[test]
+    fn jstr_escapes_quotes_and_newlines() {
+        assert_eq!(jstr("a\"b"), "\"a\\\"b\"");
+        assert_eq!(jstr("a\nb"), "\"a\\nb\"");
+        assert_eq!(jstr("中文"), "\"中文\"");
+    }
+}

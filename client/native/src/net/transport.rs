@@ -1,0 +1,438 @@
+//! 数据通道：一条 TCP 上跑帧协议。
+//!
+//! 三种建立方式，对上层完全透明：
+//!
+//! ```text
+//!   1. 被控端监听 21118，主控端直接连过来         ← P2P（同网段最常见）
+//!   2. 连对方公网地址:21118                        ← P2P（打洞成功）
+//!   3. 连中继，报令牌，中继把两条连接对接起来      ← 中继（兜底）
+//! ```
+//!
+//! 上层拿到 `Conn` 后只管 `send` / `try_recv`，不用关心是哪条路。
+//! 实际走的是哪条由 [`Path`] 记录，会话状态条上要显示。
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use qzoj_proto::crypto::Cipher;
+use qzoj_proto::{encode, take_frame, Kind, Msg, SessionId};
+
+/// 是否需要端到端加密（kind 保持明文，中继据此计费）
+fn needs_e2ee(kind: Kind) -> bool {
+    matches!(kind, Kind::Video | Kind::Input | Kind::Clipboard | Kind::Control | Kind::Auth | Kind::AuthAck)
+}
+
+/// 这条会话实际走的链路
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Path {
+    /// 同一局域网内直连
+    Lan,
+    /// 公网直连（打洞成功）
+    P2p,
+    /// 服务器中继
+    Relay,
+    /// 还没定
+    Unknown,
+}
+
+impl Path {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Path::Lan => "局域网",
+            Path::P2p => "P2P",
+            Path::Relay => "中继",
+            Path::Unknown => "—",
+        }
+    }
+}
+
+/// 原子计数器，读的时候顺手清零（算区间码率）
+pub struct AtomicCounter(std::sync::atomic::AtomicU64);
+
+impl AtomicCounter {
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self(std::sync::atomic::AtomicU64::new(0)))
+    }
+    pub fn add(&self, n: u64) {
+        self.0.fetch_add(n, Ordering::Relaxed);
+    }
+    pub fn total(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+    /// 取出并复位
+    pub fn take(&self) -> u64 {
+        self.0.swap(0, Ordering::Relaxed)
+    }
+}
+
+/// 只负责写的半条连接。可以随便克隆给多个线程。
+#[derive(Clone)]
+pub struct Outbox {
+    tx: mpsc::SyncSender<Vec<u8>>,
+    /// 端到端加密器（None = 不加密，信令通道就是 None）
+    cipher: Arc<Mutex<Option<Cipher>>>,
+}
+
+/// 发件箱通道容量。用有界通道会把 UI 线程卡死：
+/// `send()` 在写线程跟不上时会阻塞，整个界面就冻住了。
+/// 上限给得足够大，正常远控用不到，真满了说明对端已经不可达。
+const OUTBOX_CAP: usize = 8192;
+
+impl Outbox {
+    pub fn send(&self, msg: &Msg) -> Result<(), String> {
+        let kind = msg.kind();
+        let bytes = {
+            let mut guard = self.cipher.lock().unwrap();
+            if needs_e2ee(kind) {
+                if let Some(c) = guard.as_mut() {
+                    let enc = c.encrypt(&msg.serialize_payload()?);
+                    encode(kind, &enc)
+                } else {
+                    msg.encode()?
+                }
+            } else {
+                msg.encode()?
+            }
+        };
+        self.tx.send(bytes).map_err(|_| "连接已关闭".to_string())
+    }
+
+    pub fn send_raw(&self, kind: Kind, payload: &[u8]) -> Result<(), String> {
+        let bytes = {
+            let mut guard = self.cipher.lock().unwrap();
+            if needs_e2ee(kind) {
+                if let Some(c) = guard.as_mut() {
+                    let enc = c.encrypt(payload);
+                    encode(kind, &enc)
+                } else {
+                    encode(kind, payload)
+                }
+            } else {
+                encode(kind, payload)
+            }
+        };
+        self.tx.send(bytes).map_err(|_| "连接已关闭".to_string())
+    }
+}
+
+pub struct Conn {
+    /// 写端，可克隆
+    pub out: Outbox,
+    /// 端到端加密器（与 Outbox/读线程共享）
+    cipher: Arc<Mutex<Option<Cipher>>>,
+    rx: Receiver<(Kind, Vec<u8>)>,
+    closer: Arc<AtomicBool>,
+    pub path: Path,
+    pub peer: String,
+    /// 已经发出去 / 收进来的字节数，用来算码率
+    pub sent: Arc<AtomicCounter>,
+    pub recv: Arc<AtomicCounter>,
+    closed: bool,
+}
+
+impl Conn {
+    /// 接管一条已经建立的 TCP 连接。
+    /// 返回的第二个值是"发送端"，可以克隆给别的线程用。
+    pub fn adopt(stream: TcpStream, path: Path) -> Self {
+        stream.set_nodelay(true).ok();
+        let peer = stream
+            .peer_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| "未知".into());
+        let (out_tx, out_rx) = mpsc::sync_channel::<Vec<u8>>(OUTBOX_CAP);
+        let (in_tx, in_rx) = mpsc::channel::<(Kind, Vec<u8>)>();
+        let closer = Arc::new(AtomicBool::new(false));
+        let sent = AtomicCounter::new();
+        let recv = AtomicCounter::new();
+        // 端到端加密器：默认关闭，数据通道建好后由 enable_e2ee 打开
+        let cipher: Arc<Mutex<Option<Cipher>>> = Arc::new(Mutex::new(None));
+
+        let mut rd = stream.try_clone().map_err(|_| ()).unwrap();
+        let mut wr = stream;
+
+        // 读线程
+        {
+            let in_tx = in_tx.clone();
+            let closer = closer.clone();
+            let recv = recv.clone();
+            let cipher = cipher.clone();
+            thread::Builder::new()
+                .name("qz-recv".into())
+                .spawn(move || {
+                    let mut buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+                    let mut chunk = vec![0u8; 64 * 1024];
+                    rd.set_read_timeout(Some(Duration::from_millis(200))).ok();
+                    while !closer.load(Ordering::Relaxed) {
+                        match rd.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                recv.add(n as u64);
+                                buf.extend_from_slice(&chunk[..n]);
+                                loop {
+                                    match take_frame(&buf) {
+                                        Ok(Some((kind, payload, used))) => {
+                                            let mut payload = payload.to_vec();
+                                            buf.drain(..used);
+                                            // 加密的消息先解密再交给上层
+                                            if needs_e2ee(kind) {
+                                                let mut guard = cipher.lock().unwrap();
+                                                if let Some(c) = guard.as_mut() {
+                                                    match c.decrypt(&payload) {
+                                                        Ok(p) => payload = p,
+                                                        Err(e) => {
+                                                            crate::app::log_line(&format!("解密失败：{e}"));
+                                                            continue;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if in_tx.send((kind, payload)).is_err() {
+                                                return;
+                                            }
+                                        }
+                                        Ok(None) => break,
+                                        Err(_) => {
+                                            closer.store(true, Ordering::Relaxed);
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    closer.store(true, Ordering::Relaxed);
+                })
+                .ok();
+        }
+
+        // 写线程
+        {
+            let closer = closer.clone();
+            let sent = sent.clone();
+            thread::Builder::new()
+                .name("qz-send".into())
+                .spawn(move || {
+                    'outer: while !closer.load(Ordering::Relaxed) {
+                        // 先等一条，然后把队列里已有的都取出来合成一次写，
+                        // 小包场景下能省掉大量 write 系统调用
+                        let first = match out_rx.recv_timeout(Duration::from_millis(200)) {
+                            Ok(b) => b,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(_) => break,
+                        };
+                        let mut batch = first;
+                        let mut buf = Vec::new();
+                        while let Ok(b) = out_rx.try_recv() {
+                            batch.extend_from_slice(&b);
+                            if batch.len() >= 512 * 1024 {
+                                buf.extend_from_slice(&batch);
+                                batch.clear();
+                            }
+                        }
+                        if !buf.is_empty() {
+                            buf.extend_from_slice(&batch);
+                            batch = std::mem::take(&mut buf);
+                        }
+                        if wr.write_all(&batch).is_err() {
+                            break 'outer;
+                        }
+                        sent.add(batch.len() as u64);
+                    }
+                    closer.store(true, Ordering::Relaxed);
+                    let _ = wr.shutdown(std::net::Shutdown::Both);
+                })
+                .ok();
+        }
+
+        Self {
+            out: Outbox { tx: out_tx, cipher: cipher.clone() },
+            cipher,
+            rx: in_rx,
+            closer,
+            path,
+            peer,
+            sent,
+            recv,
+            closed: false,
+        }
+    }
+
+    pub fn send(&self, msg: &Msg) -> Result<(), String> {
+        self.out.send(msg)
+    }
+
+    /// 发原始帧（中继转发用，不解析内容）
+    pub fn send_raw(&self, kind: Kind, payload: &[u8]) -> Result<(), String> {
+        self.out.send_raw(kind, payload)
+    }
+
+    /// 取出写端交给别的线程
+    pub fn outbox(&self) -> Outbox {
+        self.out.clone()
+    }
+
+    /// 启用端到端加密。双方必须用同一个密码和会话号派生密钥。
+    pub fn enable_e2ee(&self, key: &[u8; 32], initiator: bool) {
+        *self.cipher.lock().unwrap() = Some(Cipher::new(key, initiator));
+    }
+
+    /// 把接收队列搬走。`Conn` 只能有一个读者，换线程读时用这个。
+    pub fn take_rx(&mut self) -> Receiver<(Kind, Vec<u8>)> {
+        std::mem::replace(&mut self.rx, mpsc::channel().1)
+    }
+
+    /// 非阻塞取一条消息
+    pub fn try_recv(&mut self) -> Option<(Kind, Vec<u8>)> {
+        match self.rx.try_recv() {
+            Ok(v) => Some(v),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.closed = true;
+                None
+            }
+        }
+    }
+
+    pub fn alive(&self) -> bool {
+        !self.closed && !self.closer.load(Ordering::Relaxed)
+    }
+
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.closer.store(true, Ordering::Relaxed);
+    }
+}
+
+/// 带超时的 TCP 连接，用于"试一下能不能直连"
+pub fn dial(addr: &str, timeout: Duration) -> Result<TcpStream, String> {
+    let addrs: Vec<SocketAddr> = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("地址解析失败 {addr}：{e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("地址解析为空：{addr}"));
+    }
+    let mut last = String::new();
+    for a in addrs {
+        match TcpStream::connect_timeout(&a, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(format!("连接 {addr} 失败：{last}"))
+}
+
+/// 进中继：握手 + 等对方
+///
+/// 中继在两边都到齐后才回 `waiting = false`，所以这里可能要等一会儿。
+pub fn join_relay(
+    relay_addr: &str,
+    session: SessionId,
+    token: &str,
+    initiator: bool,
+    timeout: Duration,
+) -> Result<Conn, String> {
+    let stream = dial(relay_addr, timeout)?;
+    stream.set_nodelay(true).ok();
+    let mut conn = Conn::adopt(stream, Path::Relay);
+
+    conn.send(&Msg::RelayAuth(qzoj_proto::RelayAuthReq {
+        session,
+        token: token.to_string(),
+        initiator,
+    }))?;
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if std::time::Instant::now() > deadline {
+            conn.close();
+            return Err("中继配对超时".into());
+        }
+        match conn.try_recv() {
+            Some((Kind::RelayAuth, payload)) => {
+                let ack: qzoj_proto::RelayAuthAck =
+                    qzoj_proto::decode(&payload).map_err(|e| e.to_string())?;
+                if !ack.ok {
+                    conn.close();
+                    return Err(format!("中继拒绝：{}", ack.reason));
+                }
+                if ack.waiting {
+                    // 对方还没到，继续等
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                return Ok(conn);
+            }
+            Some(_) => continue,
+            None => {
+                if !conn.alive() {
+                    return Err("中继连接中断".into());
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// 被控端监听器：后台接受直连，每个连上来的交给 UI 线程
+pub struct Listener {
+    stop: Arc<AtomicBool>,
+    pub port: u16,
+    /// 新连接进这里，由 UI 线程取走
+    rx: Receiver<TcpStream>,
+}
+
+impl Listener {
+    /// 绑定数据端口。`port` 传 0 表示由系统分配（多开时用）。
+    pub fn bind(port: u16) -> Result<Self, String> {
+        let listener = std::net::TcpListener::bind(("0.0.0.0", port))
+            .map_err(|e| format!("数据端口 {port} 绑定失败：{e}"))?;
+        listener.set_nonblocking(true).ok();
+        let actual = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+
+        let s2 = stop.clone();
+        thread::Builder::new()
+            .name("qz-listen".into())
+            .spawn(move || {
+                while !s2.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((s, _addr)) => {
+                            s.set_nonblocking(false).ok();
+                            if tx.send(s).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(80));
+                        }
+                        Err(_) => thread::sleep(Duration::from_millis(200)),
+                    }
+                }
+            })
+            .ok();
+
+        Ok(Self { stop, port: actual, rx })
+    }
+
+    pub fn accept(&self) -> Option<TcpStream> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}

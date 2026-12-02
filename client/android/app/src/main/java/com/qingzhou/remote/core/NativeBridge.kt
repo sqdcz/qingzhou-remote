@@ -1,0 +1,54 @@
+package com.qingzhou.remote.core
+
+/**
+ * Rust 核心的 JNI 入口。
+ *
+ * 所有函数都是**非阻塞**的：它们在 UI 线程上被调用，最坏情况是几微秒。
+ * 网络动作全在 Rust 侧的后台线程里，这里只负责收发。
+ *
+ * 约定：出错不抛异常，返回 0/null，具体原因从 [poll] 的事件里读。
+ */
+object NativeBridge {
+    init {
+        System.loadLibrary("qz_android_core")
+    }
+
+    /** 创建核心实例，返回句柄（0 表示失败） */
+    external fun nativeCreate(): Long
+
+    external fun nativeDestroy(h: Long)
+
+    /** 连接服务器并保持在线。返回 false 表示参数不合法 */
+    external fun nativeStart(h: Long, server: String, id: String, name: String): Boolean
+
+    external fun nativeStop(h: Long)
+
+    /** 发起连接，返回会话号（0 = 没发出去） */
+    external fun nativeConnect(h: Long, peer: String, pwd: String): Long
+
+    external fun nativeDisconnect(h: Long)
+
+    /** 取事件，JSON 数组字符串；null 表示没有新事件 */
+    external fun nativePoll(h: Long): String?
+
+    /** 取最新一帧（33 字节头 + JPEG），null 表示没有新帧 */
+    external fun nativeTakeFrame(h: Long): ByteArray?
+
+    /** action: 0=移动 1=按下 2=抬起 3=滚动；button: 0=左 1=右 2=中 */
+    external fun nativePointer(h: Long, x: Int, y: Int, action: Int, button: Int, arg: Int)
+
+    external fun nativeKey(h: Long, code: Int, down: Boolean)
+
+    external fun nativeText(h: Long, text: String)
+
+    /** 0=关键帧 1=断开 2=隐私开 3=隐私关 */
+    external fun nativeControl(h: Long, what: Int)
+
+    external fun nativeClipboard(h: Long, text: String)
+
+    /** 副屏：把远端一块矩形作为独立屏投送；x < 0 表示恢复整屏 */
+    external fun nativeSecondary(handle: Long, x: Int, y: Int, w: Int, height: Int)
+
+    /** "fps,kbps,rtt,seconds,sent,recv" */
+    external fun nativeStats(h: Long): String?
+}

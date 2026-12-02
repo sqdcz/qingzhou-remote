@@ -1,0 +1,657 @@
+//! 系统托盘（Windows）—— 自己写 Win32，不用 tray-icon
+//!
+//! ## 为什么不用 tray-icon 了
+//!
+//! 之前用 `tray-icon` + `muda`，两次修不好，症状是「托盘卡死、菜单点不了、退不掉」。
+//! 翻源码后确认它有三个绕不过去的硬伤：
+//!
+//! 1. **模态菜单**：右键处理里直接 `SetForegroundWindow(hwnd)` + `TrackPopupMenu(...)`，
+//!    没有 `TPM_RETURNCMD`，也没有自己的消息泵。菜单弹出来期间整条线程被这个
+//!    模态循环占住——而我们是把托盘建在 egui/winit 主线程上的，
+//!    于是菜单一动，界面就一起僵住。
+//! 2. **拿不到 HWND**：`TrayIcon` 把内部隐藏窗口的句柄藏在私有字段里，
+//!    我们既没法从别的线程给它 `PostMessage`（关掉菜单），也没法在退出时让它干活。
+//! 3. **`TrayIcon` 不是 `Send`**（内部 `Rc<RefCell<..>>`），只能困在创建它的线程里，
+//!    退出清理只能指望 TLS 析构——而 `process::exit` 根本不跑析构。
+//!
+//! 所以这里直接调 Win32，自己掌握三件事：
+//!
+//! * 隐藏消息窗口建在**专门的托盘线程**上，有自己的 `GetMessage` 泵；
+//! * 菜单用 `TPM_RETURNCMD`，`TrackPopupMenu` 同步返回选中项，
+//!   不依赖全局事件回调，也不会有「回调跑了但界面没反应」；
+//! * HWND 是自己的，退出时 `PostMessage(WM_CLOSE)` 让那个线程自己
+//!   `Shell_NotifyIcon(NIM_DELETE)` + `DestroyWindow`，**绝不残留幽灵图标**。
+//!
+//! 主线程只跟一个 channel 打交道：托盘线程往里塞 `TrayAction`，egui 每帧取。
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+
+/// 托盘图标是否真的挂上去了。App 据此决定「关闭窗口」是隐藏还是真退出。
+static READY: AtomicBool = AtomicBool::new(false);
+/// 托盘线程是否还活着（退出后为 false）
+#[cfg(target_os = "windows")]
+static ALIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_ready() -> bool {
+    READY.load(Ordering::Relaxed)
+}
+
+/// 托盘菜单动作
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub enum TrayAction {
+    Show,      // 显示主界面
+    Lock,      // 安全锁定
+    Help,      // 帮助与反馈
+    Update,    // 检查更新
+    Quit,      // 退出
+    TrayClick, // 左键点图标
+}
+
+static TX: OnceLock<Sender<TrayAction>> = OnceLock::new();
+static RX: OnceLock<std::sync::Mutex<Receiver<TrayAction>>> = OnceLock::new();
+
+/// App 每帧调用，取出托盘动作
+pub fn try_recv() -> Option<TrayAction> {
+    let rx = RX.get()?;
+    // 锁只护着 try_recv 这一次调用，拿到就放，不会跨帧持有
+    let guard = rx.try_lock().ok()?;
+    guard.try_recv().ok()
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn send(a: TrayAction) {
+    if let Some(tx) = TX.get() {
+        let _ = tx.send(a);
+    }
+}
+
+/* ---------------- 重复启动 → 唤醒已有窗口 ---------------- */
+
+/// 第二个进程通过窗口消息告诉本进程「用户又双击了图标」。
+static ACTIVATE: AtomicBool = AtomicBool::new(false);
+
+pub fn take_activate_request() -> bool {
+    ACTIVATE.swap(false, Ordering::Relaxed)
+}
+
+pub fn activate_pending() -> bool {
+    ACTIVATE.load(Ordering::Relaxed)
+}
+
+/// 唤醒信号用的是托盘线程那个隐藏窗口上的 `WM_APP + 1`。
+/// 窗口标题固定 `QINGZHOU_TRAY_WINDOW`，新进程用 `FindWindowW` 找它即可——
+/// 这比命名事件更可靠：窗口在 `DestroyWindow` 之后必然找不到了，不会误判。
+#[cfg(target_os = "windows")]
+const WM_QZ_ACTIVATE: u32 = 0x8000 + 1; // WM_APP + 1
+#[cfg(target_os = "windows")]
+const TRAY_WINDOW_TITLE: &str = "QINGZHOU_TRAY_WINDOW";
+/// 通知图标回调消息
+#[cfg(target_os = "windows")]
+const WM_QZ_TRAY: u32 = 0x8000 + 2; // WM_APP + 2
+#[cfg(target_os = "windows")]
+const TRAY_UID: u32 = 1;
+
+/* ================= Windows 实现 ================= */
+
+#[cfg(target_os = "windows")]
+#[allow(unused_imports)]
+mod win {
+    use super::*;
+    use std::ffi::c_void;
+
+    pub type HWND = *mut c_void;
+    pub type HICON = *mut c_void;
+    pub type HMENU = *mut c_void;
+    pub type HINSTANCE = *mut c_void;
+    pub type WPARAM = usize;
+    pub type LPARAM = isize;
+    pub type LRESULT = isize;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct POINT {
+        pub x: i32,
+        pub y: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct MSG {
+        pub hwnd: HWND,
+        pub message: u32,
+        pub wparam: WPARAM,
+        pub lparam: LPARAM,
+        pub time: u32,
+        pub pt: POINT,
+    }
+    #[repr(C)]
+    pub struct WNDCLASSW {
+        pub style: u32,
+        pub lpfn_wnd_proc: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,
+        pub cb_cls_extra: i32,
+        pub cb_wnd_extra: i32,
+        pub h_instance: HINSTANCE,
+        pub h_icon: HICON,
+        pub h_cursor: *mut c_void,
+        pub hbr_background: *mut c_void,
+        pub lpsz_menu_name: *const u16,
+        pub lpsz_class_name: *const u16,
+    }
+    #[repr(C)]
+    pub struct NOTIFYICONDATAW {
+        pub cb_size: u32,
+        pub hwnd: HWND,
+        pub u_id: u32,
+        pub u_flags: u32,
+        pub u_callback_message: u32,
+        pub h_icon: HICON,
+        pub sz_tip: [u16; 128],
+        pub dw_state: u32,
+        pub sz_state: [u16; 256],
+        pub sz_info: [u16; 64],
+        pub u_timeout_or_version: u32,
+        pub sz_info_title: [u16; 64],
+        pub dw_info_flags: u32,
+        pub guid_item: [u8; 16],
+        pub h_balloon_icon: HICON,
+    }
+
+    pub const NIM_ADD: u32 = 0;
+    pub const NIM_DELETE: u32 = 2;
+    pub const NIF_MESSAGE: u32 = 0x1;
+    pub const NIF_ICON: u32 = 0x2;
+    pub const NIF_TIP: u32 = 0x4;
+    pub const NIF_SHOWTIP: u32 = 0x80;
+
+    pub const WM_DESTROY: u32 = 0x0002;
+    pub const WM_CLOSE: u32 = 0x0010;
+    pub const WM_CONTEXTMENU: u32 = 0x007B;
+    pub const WM_LBUTTONUP: u32 = 0x0202;
+    pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    pub const WM_RBUTTONUP: u32 = 0x0205;
+
+    pub const MF_STRING: u32 = 0x0000;
+    pub const MF_SEPARATOR: u32 = 0x0800;
+    pub const TPM_LEFTALIGN: u32 = 0x0000;
+    pub const TPM_BOTTOMALIGN: u32 = 0x0020;
+    pub const TPM_RETURNCMD: u32 = 0x0100;
+    pub const TPM_NONOTIFY: u32 = 0x0080;
+
+    pub const ID_SHOW: usize = 1001;
+    pub const ID_LOCK: usize = 1002;
+    pub const ID_HELP: usize = 1003;
+    pub const ID_UPDATE: usize = 1004;
+    pub const ID_QUIT: usize = 1005;
+
+    pub const SM_CXSMICON: i32 = 49;
+    pub const SM_CYSMICON: i32 = 50;
+    pub const IMAGE_ICON: u32 = 1;
+    pub const LR_DEFAULTCOLOR: u32 = 0;
+
+    extern "system" {
+        pub fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
+        pub fn RegisterClassW(class: *const WNDCLASSW) -> u16;
+        pub fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: HWND,
+            menu: HMENU,
+            instance: HINSTANCE,
+            param: *mut c_void,
+        ) -> HWND;
+        pub fn DestroyWindow(hwnd: HWND) -> i32;
+        pub fn DefWindowProcW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT;
+        pub fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32) -> i32;
+        pub fn TranslateMessage(msg: *const MSG) -> i32;
+        pub fn DispatchMessageW(msg: *const MSG) -> LRESULT;
+        pub fn PostMessageW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> i32;
+        pub fn PostQuitMessage(exit_code: i32);
+
+        pub fn Shell_NotifyIconW(message: u32, data: *mut NOTIFYICONDATAW) -> i32;
+
+        pub fn CreatePopupMenu() -> HMENU;
+        pub fn AppendMenuW(menu: HMENU, flags: u32, id: usize, text: *const u16) -> i32;
+        pub fn DestroyMenu(menu: HMENU) -> i32;
+        pub fn TrackPopupMenu(
+            menu: HMENU,
+            flags: u32,
+            x: i32,
+            y: i32,
+            reserved: i32,
+            hwnd: HWND,
+            rect: *const c_void,
+        ) -> i32;
+        pub fn GetCursorPos(pt: *mut POINT) -> i32;
+        pub fn SetForegroundWindow(hwnd: HWND) -> i32;
+
+        pub fn RegisterWindowMessageW(name: *const u16) -> u32;
+        pub fn GetSystemMetrics(index: i32) -> i32;
+        pub fn LoadImageW(
+            instance: HINSTANCE,
+            name: *const u16,
+            ty: u32,
+            cx: i32,
+            cy: i32,
+            load: u32,
+        ) -> *mut c_void;
+        pub fn CreateIconIndirect(info: *const ICONINFO) -> HICON;
+        pub fn CreateDIBSection(
+            dc: *mut c_void,
+            bmi: *const BITMAPINFOHEADER,
+            usage: u32,
+            bits: *mut *mut c_void,
+            section: *mut c_void,
+            offset: u32,
+        ) -> *mut c_void;
+        pub fn CreateBitmap(
+            w: i32,
+            h: i32,
+            planes: u32,
+            bits_per_pixel: u32,
+            bits: *const c_void,
+        ) -> *mut c_void;
+        pub fn GetDC(hwnd: HWND) -> *mut c_void;
+        pub fn ReleaseDC(hwnd: HWND, dc: *mut c_void) -> i32;
+        pub fn DeleteObject(obj: *mut c_void) -> i32;
+        pub fn GetLastError() -> u32;
+    }
+
+    #[repr(C)]
+    pub struct ICONINFO {
+        pub f_icon: i32,
+        pub x_hotspot: u32,
+        pub y_hotspot: u32,
+        pub hbm_mask: *mut c_void,
+        pub hbm_color: *mut c_void,
+    }
+
+    #[repr(C)]
+    pub struct BITMAPINFOHEADER {
+        pub bi_size: u32,
+        pub bi_width: i32,
+        pub bi_height: i32,
+        pub bi_planes: u16,
+        pub bi_bit_count: u16,
+        pub bi_compression: u32,
+        pub bi_size_image: u32,
+        pub bi_x_pels: i32,
+        pub bi_y_pels: i32,
+        pub bi_clr_used: u32,
+        pub bi_clr_important: u32,
+    }
+
+    pub fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// 画一个 32bpp 图标：蓝色圆角方块 + 白色圆点，外围留透明边。
+    ///
+    /// 直接用 DIB section 写 BGRA，比 GDI 画字更可控，也不依赖字体。
+    pub fn make_hicon(size: i32) -> HICON {
+        unsafe {
+            let bmi = BITMAPINFOHEADER {
+                bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                bi_width: size,
+                // DIB 高度写负数 = 自上而下，避免坐标翻转的坑
+                bi_height: -size,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0, // BI_RGB
+                bi_size_image: 0,
+                bi_x_pels: 0,
+                bi_y_pels: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let hdc = GetDC(std::ptr::null_mut());
+            let hbm_color = CreateDIBSection(
+                hdc,
+                &bmi,
+                0,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
+            ReleaseDC(std::ptr::null_mut(), hdc);
+            if hbm_color.is_null() || bits.is_null() {
+                return std::ptr::null_mut();
+            }
+
+            let n = (size * size) as usize;
+            let px = std::slice::from_raw_parts_mut(bits as *mut u8, n * 4);
+            let f = |v: i32| v as f32 / size as f32;
+
+            let radius = 0.22f32;
+            for y in 0..size {
+                for x in 0..size {
+                    let i = ((y * size + x) * 4) as usize;
+                    // 归一化到 0..1，并把像素中心对齐，避免边缘锯齿太硬
+                    let px_x = f(x) + 0.5 / size as f32;
+                    let px_y = f(y) + 0.5 / size as f32;
+                    // 圆角矩形：先算到四条边的距离，再判断是否在圆角区
+                    let d_left = px_x;
+                    let d_right = 1.0 - px_x;
+                    let d_top = px_y;
+                    let d_bottom = 1.0 - px_y;
+                    let in_body = d_left > 0.04
+                        && d_right > 0.04
+                        && d_top > 0.04
+                        && d_bottom > 0.04;
+                    let corner_ok = if d_left < radius && d_top < radius {
+                        (radius - d_left).powi(2) + (radius - d_top).powi(2) <= radius * radius
+                    } else if d_right < radius && d_top < radius {
+                        (radius - d_right).powi(2) + (radius - d_top).powi(2) <= radius * radius
+                    } else if d_left < radius && d_bottom < radius {
+                        (radius - d_left).powi(2) + (radius - d_bottom).powi(2) <= radius * radius
+                    } else if d_right < radius && d_bottom < radius {
+                        (radius - d_right).powi(2) + (radius - d_bottom).powi(2) <= radius * radius
+                    } else {
+                        true
+                    };
+                    let in_body = in_body && corner_ok;
+
+                    // 白色圆点在中心偏左，右边一道弧，像一把「轻舟」的桨
+                    let dot = (px_x - 0.40).powi(2) + (px_y - 0.50).powi(2) < 0.055;
+                    let arc = {
+                        let dx = px_x - 0.56;
+                        let dy = px_y - 0.50;
+                        let r = (dx * dx + dy * dy).sqrt();
+                        (r - 0.155).abs() < 0.033 && dx > -0.02
+                    };
+
+                    let (b, g, r, a) = if !in_body {
+                        (0u8, 0u8, 0u8, 0u8)
+                    } else if dot || arc {
+                        (255, 255, 255, 255)
+                    } else {
+                        // 竖向渐变：上浅下深，跟界面主色一致
+                        let t = f(y);
+                        let r = (0x2C as f32 + (0x1A as f32 - 0x2C as f32) * t) as u8;
+                        let g = (0x6E as f32 + (0x45 as f32 - 0x6E as f32) * t) as u8;
+                        let b = (0xF2 as f32 + (0xD8 as f32 - 0xF2 as f32) * t) as u8;
+                        (b, g, r, 255)
+                    };
+                    px[i] = b; // BGRA
+                    px[i + 1] = g;
+                    px[i + 2] = r;
+                    px[i + 3] = a;
+                }
+            }
+
+            // 掩码位图：全 0 = 完全由 alpha 决定（32bpp 图标的常规做法）
+            let mask_bits = vec![0u8; ((size * size) / 8) as usize];
+            let hbm_mask = CreateBitmap(size, size, 1, 1, mask_bits.as_ptr() as *const c_void);
+
+            let info = ICONINFO {
+                f_icon: 1,
+                x_hotspot: 0,
+                y_hotspot: 0,
+                hbm_mask,
+                hbm_color,
+            };
+            let hicon = CreateIconIndirect(&info);
+            // 位图归图标所有，创建成功后由 DestroyIcon 一起释放；
+            // 但 CreateDIBSection / CreateBitmap 的句柄引用计数为 1，
+            // 交给 ICONINFO 之后要各自 DeleteObject，否则泄漏 GDI 句柄。
+            DeleteObject(hbm_color);
+            DeleteObject(hbm_mask);
+            hicon
+        }
+    }
+
+    /// 用 exe 自带图标（安装包会嵌 32×32），拿不到再用画出来的。
+    pub fn load_app_icon() -> HICON {
+        unsafe {
+            let cx = GetSystemMetrics(SM_CXSMICON);
+            let cy = GetSystemMetrics(SM_CYSMICON);
+            let inst = GetModuleHandleW(std::ptr::null());
+            // IDI_APPLICATION 是系统兜底图标，这里只取资源 id 1（exe 图标）
+            let h = LoadImageW(inst, 1usize as *const u16, IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+            if !h.is_null() {
+                return h as HICON;
+            }
+            make_hicon(cx.max(16))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+static mut TRAY_HWND: win::HWND = std::ptr::null_mut();
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: win::HWND,
+    msg: u32,
+    wparam: win::WPARAM,
+    lparam: win::LPARAM,
+) -> win::LRESULT {
+    use win::*;
+
+    // 资源管理器重启 → 图标被系统丢掉，要重新挂回去。
+    // 这个消息在任何一次 explorer 崩溃后都会来，不处理的话托盘里就空了。
+    let taskbar_created = {
+        static REG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *REG.get_or_init(|| RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()))
+    };
+    if msg == taskbar_created && taskbar_created != 0 {
+        let mut nid = make_nid(hwnd);
+        Shell_NotifyIconW(NIM_ADD, &mut nid);
+        return 0;
+    }
+
+    match msg {
+        WM_QZ_ACTIVATE => {
+            // 另一个进程双击了图标，让我们把窗口叫出来。
+            // 这里只置一个原子标志；真正的 ShowWindow 由 egui 主线程那一帧执行
+            // （窗口句柄属于 winit，别人动它会打架）。
+            ACTIVATE.store(true, Ordering::Relaxed);
+            0
+        }
+        WM_QZ_TRAY => {
+            // 低字是鼠标事件类型
+            match lparam as u32 {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    send(TrayAction::TrayClick);
+                }
+                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    // 关键：TPM_RETURNCMD 让 TrackPopupMenu **同步返回**选中项，
+                    // 不再走全局回调，也不会因为「模态 + 没有自己的消息泵」把线程卡住。
+                    let menu = CreatePopupMenu();
+                    if menu.is_null() {
+                        return 0;
+                    }
+                    AppendMenuW(menu, MF_STRING, ID_SHOW, wide("显示主界面").as_ptr());
+                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                    AppendMenuW(menu, MF_STRING, ID_LOCK, wide("安全锁定").as_ptr());
+                    AppendMenuW(menu, MF_STRING, ID_HELP, wide("帮助与反馈").as_ptr());
+                    AppendMenuW(menu, MF_STRING, ID_UPDATE, wide("检查更新").as_ptr());
+                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                    AppendMenuW(menu, MF_STRING, ID_QUIT, wide("退出").as_ptr());
+
+                    let mut pt = POINT::default();
+                    GetCursorPos(&mut pt);
+                    // 官方文档要求：弹出前必须把宿主窗口设为前台，
+                    // 否则点菜单外面菜单不消失（这是 shell 通知图标的经典坑）。
+                    SetForegroundWindow(hwnd);
+                    let cmd = TrackPopupMenu(
+                        menu,
+                        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd,
+                        std::ptr::null(),
+                    );
+                    // 菜单关掉后补一个空消息，把「菜单模式」收干净
+                    PostMessageW(hwnd, 0 /* WM_NULL */, 0, 0);
+                    DestroyMenu(menu);
+
+                    match cmd as usize {
+                        ID_SHOW => send(TrayAction::Show),
+                        ID_LOCK => send(TrayAction::Lock),
+                        ID_HELP => send(TrayAction::Help),
+                        ID_UPDATE => send(TrayAction::Update),
+                        ID_QUIT => send(TrayAction::Quit),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            // 我们自己发起的退出：摘图标、销毁窗口、结束消息循环
+            let mut nid = make_nid(hwnd);
+            Shell_NotifyIconW(NIM_DELETE, &mut nid);
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn make_nid(hwnd: win::HWND) -> win::NOTIFYICONDATAW {
+    let mut nid: win::NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cb_size = std::mem::size_of::<win::NOTIFYICONDATAW>() as u32;
+    nid.hwnd = hwnd;
+    nid.u_id = TRAY_UID;
+    nid.u_flags = win::NIF_MESSAGE | win::NIF_ICON | win::NIF_TIP | win::NIF_SHOWTIP;
+    nid.u_callback_message = WM_QZ_TRAY;
+    let tip = win::wide("轻舟远程");
+    let n = tip.len().min(128);
+    nid.sz_tip[..n].copy_from_slice(&tip[..n]);
+    nid
+}
+
+/// 起托盘线程。只在 Windows 上真正干活；其它平台空实现。
+#[cfg(target_os = "windows")]
+pub fn init() {
+    use win::*;
+    let (tx, rx) = mpsc::channel::<TrayAction>();
+    let _ = TX.set(tx);
+    let _ = RX.set(std::sync::Mutex::new(rx));
+
+    let spawned = std::thread::Builder::new()
+        .name("qz-tray".into())
+        .spawn(|| unsafe {
+            let class = wide("QingzhouTrayWindow");
+            let inst = GetModuleHandleW(std::ptr::null());
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfn_wnd_proc: Some(tray_wnd_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: inst,
+                h_icon: std::ptr::null_mut(),
+                h_cursor: std::ptr::null_mut(),
+                hbr_background: std::ptr::null_mut(),
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: class.as_ptr(),
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                wide(TRAY_WINDOW_TITLE).as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                inst,
+                std::ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                crate::app::log_line_raw(&format!(
+                    "托盘窗口创建失败（GetLastError={}）",
+                    GetLastError()
+                ));
+                return;
+            }
+            TRAY_HWND = hwnd;
+
+            let mut nid = make_nid(hwnd);
+            nid.h_icon = load_app_icon();
+            if Shell_NotifyIconW(NIM_ADD, &mut nid) == 0 {
+                crate::app::log_line_raw("Shell_NotifyIcon 失败：图标未挂上");
+                DestroyWindow(hwnd);
+                return;
+            }
+            // Vista+ 要求补一次 NIM_SETVERSION 才能收到正常的鼠标消息；
+            // 版本号 4 放在 u_timeout_or_version 里。
+            let mut nid_v = make_nid(hwnd);
+            nid_v.u_flags = 0;
+            nid_v.u_timeout_or_version = 4;
+            const NIM_SETVERSION: u32 = 4;
+            Shell_NotifyIconW(NIM_SETVERSION, &mut nid_v);
+
+            READY.store(true, Ordering::Relaxed);
+            ALIVE.store(true, Ordering::Relaxed);
+            crate::app::log_line_raw("系统托盘已就绪（自有消息窗口）");
+
+            // 自己的消息泵：菜单、鼠标、TaskbarCreated 全在这一条线程上处理
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            ALIVE.store(false, Ordering::Relaxed);
+            READY.store(false, Ordering::Relaxed);
+        });
+
+    if spawned.is_err() {
+        crate::app::log_line_raw("托盘线程启动失败");
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn init() {
+    let (tx, rx) = mpsc::channel::<TrayAction>();
+    let _ = TX.set(tx);
+    let _ = RX.set(std::sync::Mutex::new(rx));
+}
+
+/// 让托盘线程自己收摊：PostMessage(WM_CLOSE) → 它执行 NIM_DELETE + DestroyWindow。
+///
+/// 最多等 600ms，等不到也不再等——`process::exit` 马上就来，
+/// 残留图标会被系统在鼠标划过通知区域时回收。宁可少等，也不能让「退出」看起来卡住。
+#[cfg(target_os = "windows")]
+pub fn shutdown() {
+    if !ALIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe {
+        let hwnd = TRAY_HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        win::PostMessageW(hwnd, win::WM_CLOSE, 0, 0);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+    while std::time::Instant::now() < deadline {
+        if !ALIVE.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    crate::app::log_line_raw("托盘线程未在 600ms 内退出，继续退出流程");
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn shutdown() {}

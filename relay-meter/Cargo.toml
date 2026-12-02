@@ -1,0 +1,15 @@
+[package]
+name = "relay-meter"
+version = "0.1.0"
+edition = "2021"
+description = "中继流量计量与配额扣减的纯函数实现（可单测）"
+
+[lib]
+name = "relay_meter"
+path = "src/lib.rs"
+
+[[bin]]
+name = "relay-meter"
+path = "src/main.rs"
+
+[dependencies]

@@ -1,0 +1,9 @@
+[package]
+name = "relay-verify"
+version = "0.1.0"
+edition = "2021"
+description = "hbbs/hbbr 端到端验证程序"
+
+[dependencies]
+hbb_common = { path = "../upstream/libs/hbb_common" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

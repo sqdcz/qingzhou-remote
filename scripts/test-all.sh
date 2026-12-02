@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# 客户端全量回归：端到端三场景 + 健壮性四组。
+# 用法：env -u DISPLAY bash scripts/test-all.sh
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+fail=0
+
+echo "########## 单元测试（协议/编解码/裁剪/自启动） ##########"
+cargo test --manifest-path client/native/Cargo.toml --quiet || fail=1
+cargo test --manifest-path client/android-core/Cargo.toml --quiet || fail=1
+
+echo
+echo "########## 托盘结构护栏（不依赖 Windows 即可验） ##########"
+python3 scripts/tray-guard.py || fail=1
+
+echo
+echo "########## Android 交付物校验（JNI 符号/ABI/权限/组件） ##########"
+python3 scripts/android-check.py || fail=1
+
+echo
+echo "########## 端到端（连接/拒绝/密码错） ##########"
+pkill -x qzoj-server 2>/dev/null; pkill -f qingzhou-native 2>/dev/null; sleep 1
+python3 scripts/e2e-ui.py || fail=1
+
+echo
+echo "########## 健壮性（退出/最小化/重连/重复启动） ##########"
+pkill -x qzoj-server 2>/dev/null; pkill -f qingzhou-native 2>/dev/null; sleep 1
+python3 scripts/robustness.py || fail=1
+
+echo
+if [ "$fail" -eq 0 ]; then echo "全部通过"; else echo "有失败项，见上"; fi
+exit "$fail"

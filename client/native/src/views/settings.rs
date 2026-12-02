@@ -1,0 +1,611 @@
+//! 设置：外观、画面、安全三组。
+
+use egui::{pos2, vec2, Align, Align2, Layout, Margin, Rect, Sense, Stroke, Ui};
+
+use crate::app::State;
+use crate::theme::{self, Palette, Theme};
+use crate::views::page_head;
+use crate::widgets::{self, button, card_ret, segmented, slider, switch, text, BtnKind};
+
+pub fn show(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
+    page_head(ui, &pal, "设置", "本机偏好与安全选项");
+    ui.add_space(2.0);
+
+    section_title(ui, &pal, "启动");
+    startup(ui, st);
+    ui.add_space(14.0);
+
+    section_title(ui, &pal, "连接");
+    server_group(ui, st);
+    ui.add_space(14.0);
+
+    section_title(ui, &pal, "外观");
+    appearance(ui, st);
+    ui.add_space(14.0);
+
+    section_title(ui, &pal, "画面");
+    picture(ui, st);
+    ui.add_space(14.0);
+
+    section_title(ui, &pal, "安全");
+    security(ui, st);
+}
+
+fn section_title(ui: &mut Ui, pal: &Palette, s: &str) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+    text(
+        ui.painter(),
+        pos2(rect.left() + 2.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        s,
+        theme::FONT_SMALL,
+        pal.text_tertiary,
+    );
+    ui.add_space(4.0);
+}
+
+/// 一行设置项：左标题+说明，右控件。返回这一行的高度。
+fn row(ui: &mut Ui, pal: &Palette, title: &str, desc: &str, right: impl FnOnce(&mut Ui)) {
+    let w = ui.available_width();
+    let h = if desc.is_empty() { 44.0 } else { 52.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+
+    let p = ui.painter();
+    text(
+        p,
+        pos2(rect.left(), rect.top() + 14.0),
+        Align2::LEFT_TOP,
+        title,
+        theme::FONT_CARD_TITLE,
+        pal.text,
+    );
+    if !desc.is_empty() {
+        text(
+            p,
+            pos2(rect.left(), rect.top() + 32.0),
+            Align2::LEFT_TOP,
+            desc,
+            theme::FONT_SMALL,
+            pal.text_tertiary,
+        );
+    }
+
+    // 右侧控件区域，右对齐
+    let right_rect = Rect::from_min_size(pos2(rect.right() - 124.0, rect.top()), vec2(124.0, h));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    right(&mut child);
+}
+
+fn hr(ui: &mut Ui, pal: &Palette) {
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, pal.border));
+}
+
+/// 小徽标（如「✓ 已设置」）。画在右侧控件区里，右对齐排布。
+fn badge(ui: &mut Ui, pal: &Palette, label: &str) {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(theme::FONT_SMALL),
+        pal.success,
+    );
+    let size = vec2(galley.size().x + 16.0, 22.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, egui::CornerRadius::same(4), pal.success_subtle);
+    p.galley(
+        pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        pal.success,
+    );
+}
+
+/// 自动锁定子项：总开关关闭时整行置灰且无法点击。
+fn sub_switch(
+    ui: &mut Ui,
+    pal: &Palette,
+    dim: bool,
+    title: &str,
+    desc: &str,
+    value: bool,
+    on_change: impl FnOnce(bool),
+) {
+    let mut v = value;
+    let mut changed = false;
+    ui.add_enabled_ui(!dim, |ui| {
+        row(ui, pal, title, desc, |ui| {
+            changed = switch(ui, pal, &mut v).changed();
+        });
+    });
+    if changed {
+        on_change(v);
+    }
+}
+
+/// 安全密码内联编辑器：新密码 + 确认密码，两次一致且至少 4 位才保存。
+fn pwd_editor(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
+    ui.add_space(2.0);
+    // 换个底色把它和普通行区分开，一眼看出「正在编辑」
+    let w = ui.available_width();
+    let h = 96.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(8), pal.bg_subtle);
+
+    let inner = rect.shrink2(vec2(12.0, 10.0));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    let c = &mut child;
+    let row_w = c.available_width();
+    c.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut st.fixed_pwd)
+                .id(egui::Id::new("lock-pwd-new"))
+                .password(true)
+                .hint_text("设置密码（至少 4 位）")
+                .desired_width(row_w * 0.42)
+                .margin(Margin::symmetric(8, 6)),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut st.pwd_new)
+                .id(egui::Id::new("lock-pwd-confirm"))
+                .password(true)
+                .hint_text("确认密码")
+                .desired_width(row_w * 0.42)
+                .margin(Margin::symmetric(8, 6)),
+        );
+    });
+    c.add_space(6.0);
+    c.horizontal(|ui| {
+        let p = st.fixed_pwd.trim().to_string();
+        let q = st.pwd_new.trim().to_string();
+        let save = button(ui, &pal, "保存", BtnKind::Primary, vec2(66.0, 28.0)).clicked();
+        let cancel = button(ui, &pal, "取消", BtnKind::Ghost, vec2(66.0, 28.0)).clicked();
+
+        if save {
+            if p.len() < 4 {
+                crate::app::log_line("设置页：密码少于 4 位被拒");
+                st.toast("密码至少 4 位");
+            } else if p != q {
+                crate::app::log_line("设置页：两次密码不一致被拒");
+                st.toast("两次输入的密码不一致");
+            } else {
+                crate::store::set_fixed_pwd(&p);
+                st.fixed_pwd_set = true;
+                st.fixed_pwd.clear();
+                st.pwd_new.clear();
+                st.editing_fixed_pwd = false;
+                st.toast("安全密码已保存");
+                crate::store::audit("设置固定密码", "设置页");
+            }
+        }
+        if st.fixed_pwd_set {
+            if button(ui, &pal, "清除", BtnKind::Ghost, vec2(66.0, 28.0)).clicked() {
+                crate::store::set_fixed_pwd("");
+                st.fixed_pwd_set = false;
+                st.locked = false;
+                st.fixed_pwd.clear();
+                st.pwd_new.clear();
+                st.editing_fixed_pwd = false;
+                st.toast("已清除安全密码，客户端锁定已随之关闭");
+                crate::store::audit("清除固定密码", "设置页");
+                // 没密码就不能再维持锁定态，否则一开总开关就锁死
+                if st.lock_on {
+                    st.lock_on = false;
+                    crate::store::save_lock_flag("lock_on", false);
+                }
+            }
+        }
+        if cancel {
+            st.fixed_pwd.clear();
+            st.pwd_new.clear();
+            st.editing_fixed_pwd = false;
+        }
+    });
+    ui.add_space(2.0);
+}
+
+/// 连接：信令服务器地址。整个产品只有这一个必须配的东西，
+/// 放最上面、做成一整行输入框，不让用户在别处找。
+fn server_group(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
+    card_ret(ui, &pal, Margin { left: 16, right: 12, top: 10, bottom: 10 }, |ui| {
+        let w = ui.available_width();
+        // 标题行 + 当前状态
+        let (head, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
+        {
+            let p = ui.painter();
+            text(p, pos2(head.left(), head.center().y), Align2::LEFT_CENTER,
+                 "服务器地址", theme::FONT_CARD_TITLE, pal.text);
+            let (txt, col) = if st.status.online {
+                ("已连接", pal.success)
+            } else {
+                ("未连接", pal.danger)
+            };
+            text(p, pos2(head.right(), head.center().y), Align2::RIGHT_CENTER,
+                 txt, theme::FONT_SMALL, col);
+        }
+        let (desc, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
+        text(ui.painter(), pos2(desc.left(), desc.center().y), Align2::LEFT_CENTER,
+             "填中心服务器的 IP 或域名，只填 IP 时自动补 :21116；改完点保存并重连",
+             theme::FONT_SMALL, pal.text_tertiary);
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            let btn_w = 104.0;
+            let input_w = (ui.available_width() - btn_w - 8.0).max(120.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut st.server_addr_edit)
+                    .id(egui::Id::new("server-addr-input"))
+                    .hint_text("例如 1.2.3.4 或 rd.example.com")
+                    .desired_width(input_w)
+                    .margin(Margin::symmetric(10, 8)),
+            );
+            let enter = ui.ctx().input(|i| i.key_pressed(egui::Key::Enter));
+            if button(ui, &pal, "保存并重连", BtnKind::Primary, vec2(btn_w, 32.0)).clicked() || enter {
+                st.server_addr_apply = true;
+            }
+        });
+
+        // 实际连的地址（含端口）。不论成功与否都显示目标地址，
+        // 用户改完地址一眼能确认"确实换成新地址了"。
+        ui.add_space(4.0);
+        let (foot, _) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
+        let label = if st.status.online {
+            format!("当前信令：{}", st.status.addr)
+        } else {
+            format!("连接目标：{}（未连上，正在自动重试）", st.status.addr)
+        };
+        text(ui.painter(), pos2(foot.left(), foot.center().y), Align2::LEFT_CENTER,
+             &label, theme::FONT_SMALL, pal.text_tertiary);
+    });
+}
+
+/// 界面大小：整行滑杆，自由调节 0.8~2.0，实时生效并持久化。
+fn scale_row(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
+    let w = ui.available_width();
+    let (head, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
+    {
+        let p = ui.painter();
+        text(p, pos2(head.left(), head.center().y), Align2::LEFT_CENTER,
+             "界面大小", theme::FONT_CARD_TITLE, pal.text);
+        let pct = format!("{}%", (st.ui_scale * 100.0).round() as i32);
+        text(p, pos2(head.right(), head.center().y), Align2::RIGHT_CENTER,
+             &pct, theme::FONT_CARD_TITLE, pal.brand_text);
+    }
+    // 说明
+    let (desc, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
+    text(ui.painter(), pos2(desc.left(), desc.center().y), Align2::LEFT_CENTER,
+         "自由调节字号与按钮，标准 100%", theme::FONT_SMALL, pal.text_tertiary);
+    // 滑杆横跨整行
+    let mut v = st.ui_scale;
+    if slider(ui, &pal, &mut v, 0.8, 2.0, w) {
+        // 吸附到 5% 的整数倍，避免显示跳变
+        v = ((v * 20.0).round() / 20.0 * 100.0).round() / 100.0;
+        st.ui_scale = v;
+        ui.ctx().set_zoom_factor(v);
+        crate::store::save_ui_scale(v);
+    }
+}
+
+/// 启动行为：开机自启 + 关闭时最小化到托盘。
+///
+/// 这两项放一起是有原因的：它们共同决定"这个程序在用户不看着的时候
+/// 以什么形态存在"。开机自启必然配合托盘——不然每次开机都弹一个窗口，
+/// 用户第一件事就是去关掉自启。
+fn startup(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
+    card_ret(ui, &pal, Margin { left: 16, right: 12, top: 8, bottom: 8 }, |ui| {
+        if crate::autostart::supported() {
+            row(
+                ui,
+                &pal,
+                "开机自动启动",
+                "登录系统后静默启动到托盘，不弹窗口",
+                |ui| {
+                    let mut v = st.autostart;
+                    if switch(ui, &pal, &mut v).changed() {
+                        match crate::autostart::set(v) {
+                            Ok(()) => {
+                                st.autostart = v;
+                                st.autostart_msg = Some((
+                                    if v { "已设为开机自启".into() } else { "已取消开机自启".into() },
+                                    true,
+                                ));
+                                crate::store::audit(
+                                    if v { "开启开机自启" } else { "关闭开机自启" },
+                                    "",
+                                );
+                            }
+                            Err(e) => {
+                                // 失败时不要把开关拨过去，否则用户以为成功
+                                st.autostart_msg = Some((e, false));
+                            }
+                        }
+                    }
+                },
+            );
+        } else {
+            row(ui, &pal, "开机自动启动", "当前平台暂不支持", |ui| {
+                let _ = ui;
+            });
+        }
+
+        if let Some((msg, ok)) = st.autostart_msg.take() {
+            if ok {
+                st.toast(msg);
+            } else {
+                st.toast(format!("设置失败：{msg}"));
+            }
+        }
+
+        hr(ui, &pal);
+        row(
+            ui,
+            &pal,
+            "关闭时最小化到托盘",
+            "开启后点 × 隐藏到托盘；默认关闭，点 × 直接退出",
+            |ui| {
+                let mut v = st.minimize_to_tray;
+                if switch(ui, &pal, &mut v).changed() {
+                    st.minimize_to_tray = v;
+                    crate::store::save_minimize_to_tray(v);
+                    if v && !crate::tray::is_ready() {
+                        st.toast("托盘未就绪，关闭窗口仍会直接退出");
+                    }
+                }
+            },
+        );
+    });
+}
+
+fn appearance(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
+    card_ret(ui, &pal, Margin { left: 16, right: 12, top: 8, bottom: 8 }, |ui| {
+        row(ui, &pal, "主题", "浅色适合明亮环境，深色更护眼", |ui| {
+            let labels = ["浅色", "深色"];
+            let mut sel = if st.theme.is_dark() { 1 } else { 0 };
+            if segmented(ui, &pal, &labels, &mut sel) {
+                st.theme = if sel == 0 { Theme::Light } else { Theme::Dark };
+                st.theme_choice = sel;
+                st.toggles.follow_system = false;
+                super::super::app::apply_theme_pub(ui.ctx(), st.theme);
+            }
+        });
+        hr(ui, &pal);
+        row(ui, &pal, "跟随系统", "系统切换深浅色时自动跟随", |ui| {
+            let mut v = st.toggles.follow_system;
+            if switch(ui, &pal, &mut v).changed() {
+                st.toggles.follow_system = v;
+            }
+        });
+        hr(ui, &pal);
+        // 界面缩放：自由滑杆，0.8~2.0 连续可调，实时生效并记住
+        scale_row(ui, st);
+
+    });
+}
+
+fn picture(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
+    card_ret(ui, &pal, Margin { left: 16, right: 12, top: 8, bottom: 8 }, |ui| {
+        // 画质下拉（用分段模拟三档，原生下拉后续再补）
+        row(ui, &pal, "画质", "清晰档更耗带宽，流畅档更省流量", |ui| {
+            let labels = ["流畅", "均衡", "清晰"];
+            let mut sel = st.quality;
+            if segmented(ui, &pal, &labels, &mut sel) {
+                st.quality = sel;
+            }
+        });
+        hr(ui, &pal);
+        row(ui, &pal, "自适应码率", "网络变差时自动降码率，避免卡顿和流量超支", |ui| {
+            let mut v = st.toggles.adaptive;
+            if switch(ui, &pal, &mut v).changed() {
+                st.toggles.adaptive = v;
+            }
+        });
+        hr(ui, &pal);
+        row(ui, &pal, "硬件编解码", "开启后 CPU 占用更低，部分老显卡可能花屏", |ui| {
+            let mut v = st.toggles.hwcodec;
+            if switch(ui, &pal, &mut v).changed() {
+                st.toggles.hwcodec = v;
+            }
+        });
+    });
+}
+
+fn security(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
+
+    /* —— 客户端锁定：与 UU 远程对齐的「总开关 + 子项」结构 —— */
+    card_ret(ui, &pal, Margin { left: 16, right: 12, top: 8, bottom: 8 }, |ui| {
+        row(ui, &pal, "客户端锁定", "防止客户端设置被修改，保障数据与使用安全", |ui| {
+            let mut v = st.lock_on;
+            if switch(ui, &pal, &mut v).changed() {
+                st.lock_on = v;
+                crate::store::save_lock_flag("lock_on", v);
+                if v && !st.fixed_pwd_set {
+                    // 开了但没密码：立刻引导设置，避免"开了却锁不住"
+                    st.lock_guide = true;
+                } else if !v {
+                    // 关掉总开关：解锁，别把人锁在外面
+                    st.locked = false;
+                    st.lock_guide = false;
+                }
+            }
+        });
+        hr(ui, &pal);
+
+        // 安全密码：已设置显示「✓ 已设置」徽标 + 「修改」按钮
+        row(
+            ui,
+            &pal,
+            "安全密码",
+            if st.fixed_pwd_set {
+                "已设置，解锁客户端时使用（加盐存储，不保存明文）"
+            } else {
+                "尚未设置，开启锁定前必须先设一个"
+            },
+            |ui| {
+                if st.fixed_pwd_set {
+                    badge(ui, &pal, "已设置");
+                }
+                let label = if st.fixed_pwd_set { "修改" } else { "设置" };
+                if button(ui, &pal, label, BtnKind::Ghost, vec2(66.0, 30.0)).clicked() {
+                    st.editing_fixed_pwd = !st.editing_fixed_pwd;
+                    st.fixed_pwd.clear();
+                    st.pwd_new.clear();
+                }
+            },
+        );
+
+        // 内联编辑：新密码 + 确认密码（两次一致才能保存）
+        if st.editing_fixed_pwd {
+            pwd_editor(ui, st);
+        }
+
+        hr(ui, &pal);
+
+        // 三个自动锁定子项：总开关关着时置灰且不可点
+        let en = st.lock_on;
+        let dim = !en;
+        sub_switch(ui, &pal, dim, "远程协助本设备期间，自动锁定客户端", "远程协助结束后，客户端将自动解锁", st.lock_on_remote, |v| {
+            st.lock_on_remote = v;
+            crate::store::save_lock_flag("lock_on_remote", v);
+        });
+        hr(ui, &pal);
+        sub_switch(ui, &pal, dim, "启动时自动锁定客户端", "每次打开程序先进锁定态，需密码解锁", st.lock_on_start, |v| {
+            st.lock_on_start = v;
+            crate::store::save_lock_flag("lock_on_start", v);
+        });
+        hr(ui, &pal);
+        sub_switch(ui, &pal, dim, "最小化时自动锁定客户端", "窗口最小化或隐藏到托盘时自动上锁", st.lock_on_min, |v| {
+            st.lock_on_min = v;
+            crate::store::save_lock_flag("lock_on_min", v);
+        });
+        hr(ui, &pal);
+
+        // 立即锁定：不等自动触发，随手锁一下
+        row(ui, &pal, "立即锁定", if en { "马上锁住界面，需安全密码解锁" } else { "需先开启「客户端锁定」" }, |ui| {
+            ui.add_enabled_ui(en, |ui| {
+                if button(ui, &pal, "锁定", BtnKind::Primary, vec2(76.0, 30.0)).clicked() {
+                    st.lock_now = true;
+                }
+            });
+        });
+    });
+    ui.add_space(14.0);
+
+    card_ret(ui, &pal, Margin { left: 16, right: 12, top: 8, bottom: 8 }, |ui| {
+        row(ui, &pal, "连接前需要确认", "有人连接本机时弹窗询问，避免被静默控制", |ui| {
+            let mut v = st.toggles.confirm;
+            if switch(ui, &pal, &mut v).changed() {
+                st.toggles.confirm = v;
+            }
+        });
+        hr(ui, &pal);
+        row(ui, &pal, "端到端加密", "画面与输入在两端加密，中继只转发密文", |ui| {
+            let mut v = st.toggles.e2ee;
+            if switch(ui, &pal, &mut v).changed() {
+                st.toggles.e2ee = v;
+                if !v {
+                    st.toast("关闭后中继节点可看到画面内容，不建议");
+                }
+            }
+        });
+        hr(ui, &pal);
+        hr(ui, &pal);
+        row(ui, &pal, "隐私模式", "共享时在屏幕边缘显示醒目提示，提醒旁边的人注意", |ui| {
+            let mut v = st.toggles.privacy;
+            if switch(ui, &pal, &mut v).changed() {
+                st.toggles.privacy = v;
+                let _ = crate::platform::set_privacy(v);
+                crate::store::audit("切换隐私模式", if v { "开" } else { "关" });
+            }
+        });
+        hr(ui, &pal);
+        row(ui, &pal, "显示器", &format!("检测到 {} 个显示器（多屏切换需真机验证）", crate::platform::display_count()), |ui| {
+            ui.label("1 / 1");
+        });
+        hr(ui, &pal);
+        row(ui, &pal, "始终走中继", "P2P 不通时的保底方案，强制开启用于排查", |ui| {
+            let mut v = st.toggles.force_relay;
+            if switch(ui, &pal, &mut v).changed() {
+                st.toggles.force_relay = v;
+            }
+        });
+        hr(ui, &pal);
+        row(ui, &pal, "全屏打开会话", "进入远程会话时自动全屏", |ui| {
+            let mut v = st.toggles.fullscreen;
+            if switch(ui, &pal, &mut v).changed() {
+                st.toggles.fullscreen = v;
+            }
+        });
+        hr(ui, &pal);
+        // 信任设备：点「管理」展开内联列表，可逐条移除
+        let trusted = crate::store::trusted_devices();
+        row(
+            ui,
+            &pal,
+            "信任的设备",
+            &format!("已信任 {} 台，信任后对方连接不再弹确认", trusted.len()),
+            |ui| {
+                if button(ui, &pal, if st.show_trusted { "收起" } else { "管理" }, BtnKind::Ghost, vec2(76.0, 30.0)).clicked() {
+                    st.show_trusted = !st.show_trusted;
+                }
+            },
+        );
+        if st.show_trusted {
+            ui.add_space(4.0);
+            if trusted.is_empty() {
+                text(
+                    ui.painter(),
+                    pos2(ui.cursor().min.x + 4.0, ui.cursor().min.y + 10.0),
+                    egui::Align2::LEFT_TOP,
+                    "暂无信任设备。在被控端连接确认框勾选「信任此设备」即可添加。",
+                    theme::FONT_SMALL,
+                    pal.text_tertiary,
+                );
+                ui.add_space(30.0);
+            } else {
+                let mut remove: Option<String> = None;
+                for id in &trusted {
+                    let w = ui.available_width();
+                    let (r, _) = ui.allocate_exact_size(vec2(w, 32.0), egui::Sense::hover());
+                    text(
+                        ui.painter(),
+                        pos2(r.left() + 4.0, r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        widgets::fmt_id(id),
+                        theme::FONT_SMALL,
+                        pal.text_secondary,
+                    );
+                    let br = Rect::from_min_size(pos2(r.right() - 60.0, r.top() + 3.0), vec2(60.0, 26.0));
+                    let mut bc = ui.new_child(egui::UiBuilder::new().max_rect(br).layout(egui::Layout::top_down(egui::Align::LEFT)));
+                    if button(&mut bc, &pal, "移除", BtnKind::Ghost, vec2(60.0, 26.0)).clicked() {
+                        remove = Some(id.clone());
+                    }
+                }
+                if let Some(id) = remove {
+                    crate::store::remove_trusted(&id);
+                    st.toast("已移除信任设备");
+                    crate::store::audit("移除信任设备", &id);
+                }
+            }
+        }
+    });
+}
+
+#[allow(unused_imports)]
+use widgets::Icon as _Icon;
