@@ -22,14 +22,17 @@
 
 各平台交付件见 [deploy/output/](deploy/output/)：
 
-| 文件 | 平台 | 说明 |
+| Release 附件 | 平台 | 说明 |
 |---|---|---|
-| `轻舟远程-1.0.0-安装.exe` | Windows | 安装向导，带图标，免管理员 |
-| `诊断版.exe` | Windows | 免安装单文件 |
-| `轻舟远程-Android-1.0.0.apk` | Android 8.0+ | 手机/平板主控端 |
-| `轻舟远程-服务端-Linux.zip` | Linux x86_64 | 含一键部署脚本 |
-| `轻舟远程-服务端-Linux-ARM64.zip` | Linux ARM64 | 树莓派/鲲鹏/倚天 |
-| `轻舟远程-服务端-Windows.zip` | Windows | 服务端 + PowerShell 脚本 |
+| `QingzhouRemote-Setup-1.0.0.exe` | Windows | 安装向导，带图标，免管理员 |
+| `QingzhouRemote-Portable-1.0.0.exe` | Windows | 免安装单文件 |
+| `QingzhouRemote-Android-1.0.0.apk` | Android 8.0+ | 手机/平板主控端 |
+| `QingzhouRemote-Server-Linux-x64.zip` | Linux x86_64 | 含一键部署脚本 |
+| `QingzhouRemote-Server-Linux-arm64.zip` | Linux ARM64 | 树莓派/鲲鹏/倚天 |
+| `QingzhouRemote-Server-Windows.zip` | Windows | 服务端 + PowerShell 脚本 |
+
+下载：[最新 Release](https://github.com/sqdcz/qingzhou-remote/releases/latest)。
+附件名用英文是因为 GitHub 会把中文转义成 `-`，看不出是什么；仓库内文档与界面仍是中文。
 
 上手看这三份：
 [怎么安装](deploy/output/怎么安装.md) ·
