@@ -53,6 +53,14 @@ pub trait Injector: Send {
     fn backend(&self) -> &'static str;
 }
 
+/// 把主窗口强行提到最前。非 Windows 是空实现（X11/Wayland 的 Focus 够用）。
+pub fn force_foreground() {
+    #[cfg(target_os = "windows")]
+    {
+        win::force_foreground();
+    }
+}
+
 /// 本机显示器数量（0 表示未知/单屏）。多屏切换的协议已就位，
 /// 各平台可以逐步把真实枚举补上；当前默认单屏。
 pub fn display_count() -> u8 {

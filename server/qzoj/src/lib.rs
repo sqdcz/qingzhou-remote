@@ -106,7 +106,23 @@ pub fn run(role_arg: &str) -> Result<(), String> {
 
     let result = rt.block_on(async move {
         let db = db::open(&cfg.db_path)?;
+        db::migrate_settings(&db);
+        // QZOJ_UNLIMITED 只作为**首次启动的默认值**；之后以数据库为准，
+        // 因为后台可以随时改，环境变量每次启动都覆盖会让人以为开关失效。
+        if db::get_setting(&db, "unlimited").is_none() {
+            let on = std::env::var("QZOJ_UNLIMITED")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            db::set_setting(&db, "unlimited", if on { "1" } else { "0" });
+        }
         log::info(&format!("数据库：{}", cfg.db_path.display()));
+        // 打一条 debug 出来：既是"级别确实生效"的自我证明，
+        // 也让运维一眼确认当前是详细模式（排查连接问题时要看的就是这些行）
+        log::debug("详细日志已开启：信令连接、撮合、中继分配都会逐条输出");
+        log::info(&format!(
+            "流量策略：{}（后台可改）",
+            if db::unlimited(&db) { "无限，不计费" } else { "按配额计费" }
+        ));
 
         match role.as_str() {
             "signal" => {

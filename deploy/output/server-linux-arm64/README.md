@@ -54,3 +54,24 @@ ARM 机器上装成 x86 的包，systemd 只会报一句 `Exec format error`，
 **看日志**：`journalctl -u qingzhou-server -f`，或 `/opt/qingzhou/data/server.log`。
 
 **卸载**：`sudo systemctl disable --now qingzhou-server && sudo rm -rf /opt/qingzhou /etc/systemd/system/qingzhou-server.service && sudo userdel qingzhou`。
+
+## 自己部署自己用：开无限流量 + 详细日志
+
+服务端默认按「体验额度 + 付费流量」计量。**自己部署给自己用**时这些限制没必要，
+可以在管理后台一键关掉：
+
+1. 浏览器打开 `http://服务器IP:8080`，用安装时给的令牌登录
+2. 顶部「流量策略」卡片 → 打开「全站无限流量」
+3. 需要查问题就把日志级别调成 `debug`（运行时生效，不用重启）
+
+对应环境变量（只在**首次**建库时作为默认值，之后以后台为准）：
+
+```bash
+QZOJ_UNLIMITED=1 QZOJ_LOG_LEVEL=debug ./qzoj-server
+```
+
+也可以在设备列表点「详情」，单独看某台设备用了多少、什么时候上线，
+或者给它单独改剩余额度 / 单独免计费。
+
+> `QZOJ_UNLIMITED` 只影响"第一次创建数据库"的默认值。这么设计是为了不让环境变量
+> 每次重启都把后台改成的东西覆盖回去——后台才是唯一可信来源。

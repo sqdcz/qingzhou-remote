@@ -22,6 +22,8 @@ pub struct QuotaView {
     pub trial_expire: i64,
     /// 体验流量用完且没有付费余额
     pub over: bool,
+    /// 该设备免计费（全局开关或单设备豁免）
+    pub unlimited: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

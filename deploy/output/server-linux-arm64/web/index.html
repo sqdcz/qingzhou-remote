@@ -265,6 +265,31 @@ tbody tr:hover { background: var(--bg-hover); }
 @media (max-width: 1100px) {
   .grid-4 { grid-template-columns: repeat(2, 1fr); }
 }
+
+/* ---- 设备详情弹层 ---- */
+.modal-mask {
+  position: fixed; inset: 0; background: rgba(8, 10, 14, .46);
+  display: flex; align-items: center; justify-content: center;
+  z-index: 90; padding: 18px;
+}
+.modal {
+  width: min(600px, 94vw); max-height: 88vh; overflow: auto;
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 14px; padding: 20px 22px;
+  box-shadow: 0 18px 50px rgba(0,0,0,.28);
+}
+.modal h2 { margin: 0 0 4px; font-size: 17px; }
+.modal .kv { display: grid; grid-template-columns: 96px 1fr; gap: 8px 12px; margin: 14px 0; font-size: 13px; }
+.modal .kv .k { color: var(--muted); }
+.modal .field { display: flex; align-items: center; gap: 10px; margin: 10px 0; }
+.modal .field label { width: 108px; font-size: 13px; color: var(--muted); }
+.modal .field input[type=number] {
+  flex: 1; padding: 7px 10px; border: 1px solid var(--border);
+  border-radius: var(--radius-sm); background: var(--bg-subtle);
+  color: var(--text); font-size: 13px;
+}
+.modal .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+.modal .hint { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.6; }
 </style>
 </head>
 <body>
@@ -493,6 +518,8 @@ async function renderDevices() {
         <p class="sub">共 ${d.total} 台设备。停用后该设备无法再注册到信令。</p>
       </div>
 
+      <div id="policyCard"></div>
+
       <div class="toolbar">
         <input class="search" id="devSearch" placeholder="搜索 ID 或设备名" value="${esc(state.deviceKeyword)}" />
         <div class="spacer"></div>
@@ -523,6 +550,7 @@ async function renderDevices() {
                 <td class="mono">${fmtBytes(r.paid_bytes)}</td>
                 <td class="muted">${fmtTime(r.last_seen)}</td>
                 <td style="text-align:right;white-space:nowrap">
+                  <button class="btn sm" data-detail="${esc(r.id)}">详情</button>
                   <button class="btn sm" data-grant="${esc(r.id)}">+10 GB</button>
                   <button class="btn sm ${r.banned ? "" : "danger"}" data-ban="${esc(r.id)}" data-banned="${r.banned ? 1 : 0}">
                     ${r.banned ? "恢复" : "停用"}
@@ -538,6 +566,8 @@ async function renderDevices() {
       </div>
     </div>`;
 
+  renderPolicyCard();
+
   const search = $("#devSearch");
   if (search) {
     search.addEventListener("input", debounce(() => {
@@ -552,6 +582,9 @@ async function renderDevices() {
       renderDevices();
     });
   });
+  document.querySelectorAll("[data-detail]").forEach((b) => {
+    b.addEventListener("click", () => openDeviceDetail(b.dataset.detail));
+  });
   document.querySelectorAll("[data-grant]").forEach((b) => {
     b.addEventListener("click", async () => {
       await api(`/api/devices/${b.dataset.grant}/grant?gb=10`, { method: "POST" });
@@ -564,6 +597,124 @@ async function renderDevices() {
       await api(`/api/devices/${b.dataset.ban}/ban`, { method: "POST", body: next });
       renderDevices();
     });
+  });
+}
+
+/* ---------------- 设备详情 ---------------- */
+
+async function openDeviceDetail(id) {
+  let d;
+  try {
+    d = await api(`/api/devices/${encodeURIComponent(id)}`);
+  } catch (e) {
+    alert("加载失败：" + e.message);
+    return;
+  }
+  const q = d.quota || {};
+  const mask = document.createElement("div");
+  mask.className = "modal-mask";
+  mask.innerHTML = `
+    <div class="modal">
+      <h2>${esc(d.name || "未命名设备")}</h2>
+      <div class="hint mono">${esc(d.id)}</div>
+
+      <div class="kv">
+        <div class="k">平台</div><div>${esc(d.platform)} ${esc(d.version || "")}</div>
+        <div class="k">状态</div><div>${d.banned ? '<span class="badge bad">已停用</span>' : '<span class="badge on">正常</span>'}</div>
+        <div class="k">首次接入</div><div>${fmtTime(d.created_at)}</div>
+        <div class="k">最后在线</div><div>${fmtTime(d.last_seen)}</div>
+        <div class="k">会话数</div><div>${d.sessions}</div>
+        <div class="k">中继流量</div><div>${fmtBytes(d.relayed_bytes)}</div>
+        <div class="k">累计付费</div><div>${money(d.spent_cents)}</div>
+        <div class="k">体验流量</div><div>已用 ${fmtBytes(q.trial_used)} / 共 ${fmtBytes(q.trial_total)}，剩 <b>${fmtBytes(q.trial_left)}</b></div>
+        <div class="k">付费余额</div><div>${fmtBytes(q.paid_left)}</div>
+      </div>
+
+      <div class="field">
+        <label>剩余体验流量</label>
+        <input type="number" id="qdTrial" min="0" step="1" value="${(q.trial_left / 1e9).toFixed(0)}" />
+        <span class="muted">GB</span>
+      </div>
+      <div class="field">
+        <label>付费余额</label>
+        <input type="number" id="qdPaid" min="0" step="1" value="${(q.paid_left / 1e9).toFixed(0)}" />
+        <span class="muted">GB</span>
+      </div>
+      <div class="field">
+        <label>免计费</label>
+        <input type="checkbox" id="qdUnl" ${q.unlimited ? "checked" : ""} />
+        <span class="muted">该设备不扣流量（内网/自用）</span>
+      </div>
+
+      <div class="hint">
+        「剩余体验流量」填多少，改完就剩多少（可超过默认赠送量）。
+        「付费余额」是直接设定。免计费打开后中继流量照常统计，但不再从配额里扣。
+        ${q.global_unlimited ? '<br><b>注意：服务器已开启「无限流量」，本设备本来就不计费。</b>' : ''}
+      </div>
+
+      <div class="actions">
+        <button class="btn sm" id="qdCancel">取消</button>
+        <button class="btn sm primary" id="qdSave">保存</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+
+  const close = () => mask.remove();
+  mask.addEventListener("click", (e) => { if (e.target === mask) close(); });
+  mask.querySelector("#qdCancel").addEventListener("click", close);
+  mask.querySelector("#qdSave").addEventListener("click", async () => {
+    const trial = parseFloat(mask.querySelector("#qdTrial").value || "0");
+    const paid = parseFloat(mask.querySelector("#qdPaid").value || "0");
+    const unl = mask.querySelector("#qdUnl").checked ? "1" : "0";
+    try {
+      await api(
+        `/api/devices/${encodeURIComponent(id)}/quota?trial_gb=${trial}&paid_gb=${paid}&unlimited=${unl}`,
+        { method: "POST" }
+      );
+      close();
+      renderDevices();
+    } catch (e) {
+      alert("保存失败：" + e.message);
+    }
+  });
+}
+
+/* ---------------- 流量策略 ---------------- */
+
+async function renderPolicyCard() {
+  const el = document.getElementById("policyCard");
+  if (!el) return;
+  let c;
+  try {
+    c = await api("/api/config");
+  } catch (e) {
+    return;
+  }
+  el.innerHTML = `
+    <div class="card" style="padding:16px 18px;margin-bottom:14px">
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <div style="flex:1;min-width:220px">
+          <div class="strong">流量策略</div>
+          <div class="muted" style="font-size:12px;margin-top:4px">
+            ${c.unlimited
+              ? "当前：<b>无限流量</b>，所有设备都不计费、不判超额。适合自建和局域网部署。"
+              : `当前：按配额计费（新设备赠送 ${c.trial_gb} GB 体验流量）。`}
+          </div>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
+          <input type="checkbox" id="unlToggle" ${c.unlimited ? "checked" : ""} />
+          无限流量
+        </label>
+      </div>
+      <div class="hint" style="font-size:12px;color:var(--muted);margin-top:10px">
+        日志级别：<span class="mono">${esc(c.log_level)}</span>
+        ${c.log_level === "debug" ? "" : '（排查连接问题可在启动前设 <span class="mono">QZOJ_LOG_LEVEL=debug</span>）'}
+      </div>
+    </div>`;
+  const t = el.querySelector("#unlToggle");
+  t.addEventListener("change", async () => {
+    await api(`/api/config?unlimited=${t.checked ? 1 : 0}`, { method: "POST" });
+    renderPolicyCard();
   });
 }
 

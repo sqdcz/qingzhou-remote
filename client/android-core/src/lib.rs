@@ -26,9 +26,12 @@
 //! `poll()` 里**绝不能阻塞**：它每 16ms 被调一次，一旦卡住界面就掉帧。
 //! 所以「直连尝试」这种会阻塞几秒的动作放到独立线程，结果用 channel 回传。
 
+mod files;
 mod signal;
 mod transport;
 mod viewer;
+
+use files::Files;
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -104,13 +107,25 @@ pub struct Core {
     session: SessionId,
 
     direct_rx: Option<Receiver<DirectResult>>,
+    /// 直连前先等一会儿 DataPortAck：被控端会告诉我们它在内网的真实端口
+    direct_wait_until: Option<Instant>,
+    /// 对端回的直连地址（"ip:port"，空串表示它不接受直连）
+    peer_data_addr: Option<String>,
+    /// 直连等待期间暂存的候选地址
+    pending_cands: Vec<String>,
     deadline: Option<Instant>,
 
     events: VecDeque<String>,
+    /// 与 Viewer / 文件模块共享的事件队列（它们也要往里写）
+    sink: files::Sink,
+    /// 文件传输状态
+    files: Arc<Files>,
     public_ip: String,
     last_error: String,
     /// 最近一次统计上报时间，避免每 16ms 都塞一条事件
     last_stats: Instant,
+    /// 文件进度上报节流
+    last_file_progress: Instant,
     /// 信令断线重连的退避
     retry_at: Option<Instant>,
     fail_count: u32,
@@ -119,6 +134,8 @@ pub struct Core {
 
 impl Core {
     fn new() -> Self {
+        let sink: files::Sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let files = Files::new(std::path::PathBuf::from("."), sink.clone());
         Self {
             server: String::new(),
             device_id: String::new(),
@@ -131,11 +148,17 @@ impl Core {
             pwd: String::new(),
             session: 0,
             direct_rx: None,
+            direct_wait_until: None,
+            peer_data_addr: None,
+            pending_cands: Vec::new(),
             deadline: None,
             events: VecDeque::new(),
+            sink,
+            files,
             public_ip: String::new(),
             last_error: String::new(),
             last_stats: Instant::now(),
+            last_file_progress: Instant::now(),
             retry_at: None,
             fail_count: 0,
             want_online: false,
@@ -244,36 +267,25 @@ impl Core {
             ab.peer_name.clone()
         };
 
-        // 候选地址：信令给的 + 问对方要的真实端口
-        let mut cands: Vec<String> = ab.candidates.iter().map(|c| c.addr.clone()).collect();
+        // 候选地址分两类：
+        //   · 信令给的（服务端观察到的公网地址 + 约定端口）
+        //   · 被控端自己报的真实内网地址（DataPortAck）
+        // 后者通常才是同局域网下真正能连上的那个，所以要问一下，等它回话。
+        let cands: Vec<String> = ab.candidates.iter().map(|c| c.addr.clone()).collect();
         if let Some(sig) = self.signal.as_ref() {
             sig.send(Msg::DataPortQuery(DataPortQuery {
                 id: self.peer_id.clone(),
             }));
         }
-        cands.push(format!("{}:{}", self.peer_id, transport::DATA_PORT));
-        cands.dedup();
 
         self.phase = Phase::Direct;
-        self.deadline = Some(Instant::now() + Duration::from_secs(12));
+        self.peer_data_addr = None;
+        self.direct_rx = None;
+        // 给对端 400ms 回话。等不到也不卡住，用信令给的候选照样试
+        self.direct_wait_until = Some(Instant::now() + Duration::from_millis(400));
+        self.deadline = Some(Instant::now() + Duration::from_secs(18));
+        self.pending_cands = cands;
         self.ev("connecting", &format!("\"stage\":{}", jstr("正在建立直连")));
-
-        // 直连会阻塞好几秒，必须扔到独立线程
-        let (tx, rx) = mpsc::channel();
-        self.direct_rx = Some(rx);
-        let session = self.session;
-        let pwd = self.pwd.clone();
-        std::thread::Builder::new()
-            .name("qz-a-direct".into())
-            .spawn(move || {
-                let res = match transport::try_direct(&cands) {
-                    Some((conn, _)) => DirectResult::Ok(conn),
-                    None => DirectResult::Fail("直连失败".into()),
-                };
-                let _ = pwd;
-                let _ = tx.send(res);
-            })
-            .ok();
     }
 
     fn on_relay_grant(&mut self, g: RelayGrant) {
@@ -300,7 +312,7 @@ impl Core {
     fn open_viewer(&mut self, conn: Conn) {
         let path = conn.path.label().to_string();
         let e2ee = Some((self.pwd.clone(), self.session));
-        let v = Viewer::start(conn, e2ee);
+        let v = Viewer::start(conn, e2ee, self.files.clone());
         let (w, h) = *v.shared.screen.lock().unwrap();
         self.viewer = Some(v);
         self.phase = Phase::Viewing;
@@ -320,6 +332,8 @@ impl Core {
         self.phase = Phase::Idle;
         self.deadline = None;
         self.direct_rx = None;
+        self.direct_wait_until = None;
+        self.pending_cands.clear();
         self.viewer = None;
         self.ev("failed", &format!("\"reason\":{}", jstr(reason)));
     }
@@ -370,7 +384,12 @@ impl Core {
                         }));
                     }
                 }
-                SignalEvent::DataPortAck(_) => {}
+                SignalEvent::DataPortAck(a) => {
+                    // 空串 = 对方不在监听（比如手机版被控端），不能当候选
+                    if !a.addr.trim().is_empty() {
+                        self.peer_data_addr = Some(a.addr);
+                    }
+                }
                 SignalEvent::AnswerBack(ab) => self.on_answer_back(ab),
                 SignalEvent::RelayGrant(g) => self.on_relay_grant(g),
                 SignalEvent::Incoming(inc) => {
@@ -405,8 +424,37 @@ impl Core {
             }
         }
 
-        // 3) 直连结果
+        // 3) 直连：先等 400ms 收集对端报的地址，再开线程试
         if self.phase == Phase::Direct {
+            // 3.1 起步：等待窗口到点了就真正开始
+            if self.direct_rx.is_none() {
+                let ready = self.direct_wait_until.map(|t| Instant::now() >= t).unwrap_or(true);
+                if ready {
+                    self.direct_wait_until = None;
+                    let mut cands: Vec<String> = Vec::new();
+                    if let Some(a) = self.peer_data_addr.take() {
+                        cands.push(a);
+                    }
+                    cands.extend(self.pending_cands.iter().cloned());
+                    // 去重：同一个地址试两次纯属浪费
+                    let mut seen = std::collections::HashSet::new();
+                    cands.retain(|c| seen.insert(c.clone()));
+
+                    let (tx, rx) = mpsc::channel();
+                    self.direct_rx = Some(rx);
+                    std::thread::Builder::new()
+                        .name("qz-a-direct".into())
+                        .spawn(move || {
+                            let res = match transport::try_direct(&cands) {
+                                Some((conn, _)) => DirectResult::Ok(conn),
+                                None => DirectResult::Fail("直连失败".into()),
+                            };
+                            let _ = tx.send(res);
+                        })
+                        .ok();
+                }
+            }
+
             let mut got = None;
             if let Some(rx) = self.direct_rx.as_ref() {
                 match rx.try_recv() {
@@ -498,6 +546,27 @@ impl Core {
 
     fn poll(&mut self) -> String {
         self.tick();
+
+        // 文件模块是独立线程写的，事件在共享队列里，这里并进本次输出
+        if let Ok(mut v) = self.sink.lock() {
+            for e in v.drain(..) {
+                if self.events.len() > 200 {
+                    self.events.pop_front();
+                }
+                self.events.push_back(e);
+            }
+        }
+        // 进行中的传输每秒报一次进度
+        if self.last_file_progress.elapsed() >= Duration::from_secs(1) && self.files.busy() {
+            self.last_file_progress = Instant::now();
+            for e in self.files.progress_json() {
+                if self.events.len() > 200 {
+                    self.events.pop_front();
+                }
+                self.events.push_back(e);
+            }
+        }
+
         if self.events.is_empty() {
             return String::new();
         }
@@ -781,7 +850,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeText<'l>
     }
 }
 
-/// 控制：0=关键帧 1=断开 2=隐私模式开 3=隐私模式关
+/// 控制：0=关键帧 1=断开 2=隐私开 3=隐私关 10/11/12=画质流畅/均衡/清晰
 #[no_mangle]
 pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeControl<'l>(
     _env: JNIEnv<'l>,
@@ -796,6 +865,9 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeControl<
         1 => v.control(Control::Disconnect),
         2 => v.control(Control::Privacy(true)),
         3 => v.control(Control::Privacy(false)),
+        10 => v.control(Control::Quality(0)),
+        11 => v.control(Control::Quality(1)),
+        12 => v.control(Control::Quality(2)),
         _ => {}
     }
 }
@@ -817,6 +889,40 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeClipboar
         let msg = ClipboardMsg { text: t };
         v.send_clipboard(msg);
     }
+}
+
+/// 设置接收文件的保存目录（一般在 App 的外部私有目录下）
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeSetDownloadDir<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+    dir: JString<'l>,
+) {
+    let Some(c) = take(h) else { return };
+    let d: String = env.get_string(&dir).map(|s| s.into()).unwrap_or_default();
+    if !d.is_empty() {
+        c.files.set_dir(&d);
+        crate::info(&format!("文件保存目录：{d}"));
+    }
+}
+
+/// 发送文件，返回文件 id（0 = 没发出去）
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeSendFile<'l>(
+    mut env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+    path: JString<'l>,
+) -> jlong {
+    let Some(c) = take(h) else { return 0 };
+    let p: String = env.get_string(&path).map(|s| s.into()).unwrap_or_default();
+    let Some(v) = c.viewer.as_ref() else {
+        c.ev("file_failed", &format!("\"reason\":{}", jstr("还没有连接会话")));
+        return 0;
+    };
+    let out = v.outbox();
+    c.files.send(&out, &p) as jlong
 }
 
 /// 副屏：把远端屏幕上的一块矩形作为独立屏投送。

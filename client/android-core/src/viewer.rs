@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use qzoj_proto::*;
 
+use crate::files::Files;
 use crate::transport::{AtomicCounter, Conn, Outbox, Path};
 
 /// 一帧原始画面数据（还没解码）
@@ -90,13 +91,15 @@ pub struct Viewer {
     recv: Arc<AtomicCounter>,
     /// 留一份发件箱：剪贴板这类低频消息不必再开一条队列
     out: Outbox,
+    /// 文件传输（上行/下行状态与事件）
+    pub files: Arc<Files>,
     started: Instant,
 }
 
 impl Viewer {
     /// `conn` 已经建好（直连或中继都行）。
     /// `e2ee` 给出「密码, 会话号」就启用端到端加密，必须与被控端一致。
-    pub fn start(conn: Conn, e2ee: Option<(String, SessionId)>) -> Viewer {
+    pub fn start(conn: Conn, e2ee: Option<(String, SessionId)>, files: Arc<Files>) -> Viewer {
         let shared = Arc::new(Shared::new());
         let stop = Arc::new(AtomicBool::new(false));
         let (in_tx, in_rx) = mpsc::channel::<InputKind>();
@@ -197,6 +200,8 @@ impl Viewer {
             let recv_bytes = conn.recv.clone();
             let ping_at = ping_at.clone();
             let rtt = rtt.clone();
+            let files_rx = files.clone();
+            let file_out = conn.outbox();
             thread::Builder::new()
                 .name("qz-a-recv".into())
                 .spawn(move || {
@@ -253,6 +258,21 @@ impl Viewer {
                                     }
                                 }
                             }
+                            Some((Kind::FileOffer, payload)) => {
+                                if let Ok(msg) = decode::<FileOffer>(&payload) {
+                                    files_rx.on_offer(msg, &file_out);
+                                }
+                            }
+                            Some((Kind::FileChunk, payload)) => {
+                                if let Ok(msg) = decode::<FileChunk>(&payload) {
+                                    files_rx.on_chunk(msg);
+                                }
+                            }
+                            Some((Kind::FileAck, payload)) => {
+                                if let Ok(msg) = decode::<FileAck>(&payload) {
+                                    files_rx.on_ack(msg);
+                                }
+                            }
                             Some(_) => {}
                             None => thread::sleep(Duration::from_millis(2)),
                         }
@@ -281,8 +301,14 @@ impl Viewer {
             sent,
             recv,
             out: out.clone(),
+            files,
             started: Instant::now(),
         }
+    }
+
+    /// 发件箱：文件传输要自己发 offer/chunk
+    pub fn outbox(&self) -> Outbox {
+        self.out.clone()
     }
 
     pub fn input(&self, ev: InputKind) {

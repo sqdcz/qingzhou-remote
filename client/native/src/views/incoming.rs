@@ -12,7 +12,7 @@
 //! 屏幕外的形状会被重定向/裁剪，结果整片卡片底跑到别处，弹窗文字全看不见，
 //! 只剩自己带背景的按钮还露着。底就直接画，本帧先画的自然后面才被盖住。
 
-use egui::{pos2, vec2, Align, Align2, Color32, CornerRadius, Layout, Rect, Stroke, StrokeKind, Vec2};
+use egui::{pos2, vec2, Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Stroke, StrokeKind, Vec2};
 
 use crate::app::State;
 use crate::theme;
@@ -135,14 +135,51 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                 pal.warning,
             );
 
-            // 信任复选框
-            let trust_r = Rect::from_min_size(pos2(lx, tip.bottom() + 6.0), vec2(DIALOG.x - 40.0, 18.0));
-            let mut ct = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(trust_r)
-                    .layout(Layout::top_down(Align::LEFT)),
+            // 信任这台设备
+            //
+            // 不再用 egui 原生 Checkbox：它自己带一套间距和行高，
+            // 塞在 18px 高的子区域里会被裁掉一半，点上去像"点不动"。
+            // 现在整行（方框 + 文字）都是热区，点哪儿都能切换。
+            let trust_r = Rect::from_min_size(
+                pos2(lx, tip.bottom() + 8.0),
+                vec2(DIALOG.x - 40.0, 26.0),
             );
-            ct.checkbox(&mut trust, "信任这台设备，以后连接不再询问");
+            let tresp = ui.interact(trust_r, ui.id().with("trust-toggle"), Sense::click());
+            if tresp.clicked() {
+                trust = !trust;
+            }
+            if tresp.hovered() {
+                p.rect_filled(trust_r, CornerRadius::same(5), pal.bg_hover);
+            }
+            let box_r = Rect::from_center_size(
+                pos2(trust_r.left() + 9.0, trust_r.center().y),
+                Vec2::splat(16.0),
+            );
+            p.rect_filled(
+                box_r,
+                CornerRadius::same(4),
+                if trust { pal.brand } else { pal.card },
+            );
+            p.rect_stroke(
+                box_r,
+                CornerRadius::same(4),
+                Stroke::new(
+                    1.0,
+                    if trust { pal.brand } else { pal.border_strong },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            if trust {
+                draw_icon(&p, box_r.shrink(3.5), Icon::Check, Color32::WHITE, 1.8);
+            }
+            text(
+                &p,
+                pos2(box_r.right() + 8.0, trust_r.center().y),
+                Align2::LEFT_CENTER,
+                "信任这台设备，以后连接不再询问",
+                theme::FONT_SMALL,
+                pal.text_secondary,
+            );
 
             // 按钮
             let bw = 84.0;

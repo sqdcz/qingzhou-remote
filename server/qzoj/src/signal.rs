@@ -163,6 +163,10 @@ impl Signal {
         };
         let _ = peer.tx.send(qzoj_proto::encode_msg(Kind::HelloAck, &ack));
 
+        log::debug(&format!(
+            "Hello 详情：{} / {} / {:?} / {}",
+            hello.id, hello.name, hello.platform, hello.version
+        ));
         log::info(&format!(
             "设备上线 {}（{} / {}）来自 {}",
             id, hello.name, hello.platform.label(), public
@@ -356,6 +360,15 @@ impl Signal {
             .unwrap()
             .insert(req.session, (from.to_string(), req.target.clone()));
 
+        // 排查"连不上"时最需要这一行。只打长度不打内容——密码不能进日志。
+        log::debug(&format!(
+            "  Connect 详情：{} -> {}，密码 {} 字节，ask_confirm={}",
+            from,
+            req.target,
+            req.pwd.chars().count(),
+            req.ask_confirm
+        ));
+
         let incoming = Incoming {
             session: req.session,
             from: from.to_string(),
@@ -456,6 +469,7 @@ impl Signal {
         };
         self.send_to(from, Kind::RelayGrant, &grant);
         log::info(&format!("为会话 {} 分配中继（{from}）", req.session));
+        log::debug(&format!("  中继目标：{}", req.target));
         Ok(())
     }
 

@@ -314,6 +314,11 @@ impl Conn {
 }
 
 /// 带超时的 TCP 连接，用于"试一下能不能直连"
+/// 判断是不是 `IP:port` 字面量（不查 DNS）
+pub fn is_ip_port(s: &str) -> bool {
+    s.parse::<SocketAddr>().is_ok()
+}
+
 pub fn dial(addr: &str, timeout: Duration) -> Result<TcpStream, String> {
     let addrs: Vec<SocketAddr> = addr
         .to_socket_addrs()

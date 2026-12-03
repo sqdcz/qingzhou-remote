@@ -606,7 +606,10 @@ fn blit(c: &mut Canvas, img: &jpegdec::Decoded, x0: u32, y0: u32) {
 /// 用户感知是"卡一下然后切中继"，比一直转圈好。
 pub fn try_direct(candidates: &[String]) -> Option<(Conn, Instant)> {
     for addr in candidates {
-        if addr.trim().is_empty() {
+        let a = addr.trim();
+        // 只连真正的 IP:port。`设备ID:21118` 这种会被 DNS 解析卡住十几秒，
+        // 而 DNS 不受 connect_timeout 约束，是"一直转圈"的主要成因之一。
+        if !super::transport::is_ip_port(a) {
             continue;
         }
         let t0 = Instant::now();

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 只把 App 自己的外部目录暴露给 FileProvider，不越界到别的目录 -->
+<paths>
+    <external-files-path name="downloads" path="." />
+    <cache-path name="cache" path="." />
+</paths>

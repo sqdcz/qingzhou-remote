@@ -252,8 +252,18 @@ fn server_group(ui: &mut Ui, st: &mut State) {
                     .margin(Margin::symmetric(10, 8)),
             );
             let enter = ui.ctx().input(|i| i.key_pressed(egui::Key::Enter));
-            if button(ui, &pal, "保存并重连", BtnKind::Primary, vec2(btn_w, 32.0)).clicked() || enter {
+            if st.server_busy {
+                // 正在重连：按钮位置换成转圈 + 文字，别让人以为点了没反应
+                let (r, _) = ui.allocate_exact_size(vec2(btn_w, 32.0), Sense::hover());
+                let t = ui.ctx().input(|i| i.time);
+                widgets::spinner(ui.painter(), pos2(r.left() + 16.0, r.center().y), 7.0, pal.brand, t);
+                text(ui.painter(), pos2(r.left() + 30.0, r.center().y), Align2::LEFT_CENTER,
+                     "重连中…", theme::FONT_SMALL, pal.text_secondary);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+            } else if button(ui, &pal, "保存并重连", BtnKind::Primary, vec2(btn_w, 32.0)).clicked() || enter {
                 st.server_addr_apply = true;
+                st.server_busy = true;
+                st.server_busy_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
             }
         });
 

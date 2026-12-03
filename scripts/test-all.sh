@@ -19,6 +19,10 @@ echo "########## Android 交付物校验（JNI 符号/ABI/权限/组件） #####
 python3 scripts/android-check.py || fail=1
 
 echo
+echo "########## 服务端管理（无限流量/设备详情/权益） ##########"
+python3 scripts/server-admin-check.py || fail=1
+
+echo
 echo "########## 端到端（连接/拒绝/密码错） ##########"
 pkill -x qzoj-server 2>/dev/null; pkill -f qingzhou-native 2>/dev/null; sleep 1
 python3 scripts/e2e-ui.py || fail=1

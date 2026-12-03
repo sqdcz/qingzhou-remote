@@ -636,3 +636,25 @@ pub fn fmt_id(id: &str) -> String {
         id.to_string()
     }
 }
+
+
+/// 画一个旋转的加载圈。
+///
+/// 用 24 段线段拼出渐变尾巴（透明度从尾到头递增），比单色圆弧更有"在转"的感觉。
+/// `t` 传 `ctx.input(|i| i.time)`，靠时间驱动，不需要额外状态。
+pub fn spinner(p: &egui::Painter, center: egui::Pos2, radius: f32, color: egui::Color32, t: f64) {
+    let n = 24;
+    // 每秒转 1.6 圈
+    let base = (t * 3.2 * std::f64::consts::PI) as f32;
+    let step = std::f32::consts::TAU / n as f32;
+    for i in 0..n {
+        let a0 = base + i as f32 * step;
+        let a1 = a0 + step * 0.72;
+        // 尾部淡、头部实
+        let k = i as f32 / n as f32;
+        let c = color.gamma_multiply(0.15 + 0.85 * k);
+        let p0 = center + egui::vec2(a0.cos(), a0.sin()) * radius;
+        let p1 = center + egui::vec2(a1.cos(), a1.sin()) * radius;
+        p.line_segment([p0, p1], egui::Stroke::new(2.0, c));
+    }
+}

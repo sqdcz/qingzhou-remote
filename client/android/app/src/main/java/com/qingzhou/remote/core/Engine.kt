@@ -19,6 +19,10 @@ sealed class Event {
     data class Stats(val fps: Float, val kbps: Int, val rtt: Int) : Event()
     data class Clipboard(val text: String) : Event()
     data class IncomingRejected(val from: String) : Event()
+    data class FileBegin(val id: Long, val name: String, val total: Long, val dir: String) : Event()
+    data class FileProgress(val id: Long, val name: String, val done: Long, val total: Long, val dir: String) : Event()
+    data class FileDone(val id: Long, val name: String, val total: Long, val dir: String, val path: String) : Event()
+    data class FileFailed(val id: Long, val reason: String) : Event()
 }
 
 /**
@@ -79,6 +83,12 @@ class Engine private constructor() {
     fun text(t: String) = NativeBridge.nativeText(handle(), t)
 
     fun clipboard(t: String) = NativeBridge.nativeClipboard(handle(), t)
+
+    /** 接收文件的保存目录 */
+    fun setDownloadDir(dir: String) = NativeBridge.nativeSetDownloadDir(handle(), dir)
+
+    /** 发送文件（路径必须是 App 能直接读的普通文件） */
+    fun sendFile(path: String): Long = NativeBridge.nativeSendFile(handle(), path)
 
     /** 副屏：x < 0 恢复整屏 */
     fun secondary(x: Int, y: Int, w: Int, h: Int) =

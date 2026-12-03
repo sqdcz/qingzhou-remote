@@ -212,6 +212,12 @@ pub struct State {
     pub server_addr_edit: String,
     /// 用户点了「保存并重连」，App 每帧消费一次
     pub server_addr_apply: bool,
+    /// 服务器地址正在重连：按钮位置显示转圈，避免"点了没反应"
+    pub server_busy: bool,
+    /// 转圈最多显示到这一刻（连不上也要给个结果，不能一直转）
+    pub server_busy_until: Option<Instant>,
+    /// 本次重连的目标地址，用来判断"连上的确实是它"
+    pub server_busy_target: String,
     /// 会话窗口是否打开（原型：点设备进入）
     pub session: Option<Session>,
     pub transfers: Vec<Transfer>,
@@ -399,6 +405,9 @@ impl Default for State {
             server_addr_edit: crate::store::load_server_addr()
                 .unwrap_or_else(|| crate::net::DEFAULT_SIGNAL.to_string()),
             server_addr_apply: false,
+            server_busy: false,
+            server_busy_until: None,
+            server_busy_target: String::new(),
             session: None,
             dialog: None,
             device_name: host,
@@ -499,6 +508,10 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        // Windows 有前台锁定：非前台进程的 SetForegroundWindow 会被忽略，
+        // 表现就是"托盘点了没反应"。这里用置顶再取消的方式绕过。
+        #[cfg(target_os = "windows")]
+        crate::platform::force_foreground();
         // 叫窗口出来的时候不自动解锁：锁定是用户主动设的保护，不能被绕过。
         log_line(&format!("显示主界面（来源：{from}）"));
     }
@@ -686,10 +699,38 @@ impl eframe::App for App {
                 crate::store::save_server_addr(&addr);
                 self.st.server_addr_edit = addr.clone();
                 self.st.status.err.clear();
+                // 先把在线态清掉，否则下面的"完成判定"会被旧连接的成功状态骗过去，
+                // 转圈刚出现就消失，用户还是觉得没反应
+                self.st.status.online = false;
+                self.st.server_busy = true;
+                self.st.server_busy_target = addr.clone();
+                self.st.server_busy_until =
+                    Some(Instant::now() + std::time::Duration::from_secs(8));
                 self.net.signal_addr = addr.clone();
                 self.net.reconnect_signal(&mut self.st, ctx);
                 log_line(&format!("信令服务器改为 {addr}，已重连"));
-                self.st.toast(format!("已切换到 {addr}"));
+            }
+        }
+
+        // 重连转圈：连上目标地址就停，超时也停（不能永远转）
+        if self.st.server_busy {
+            let hit = self.st.status.online
+                && self.st.status.addr == self.st.server_busy_target;
+            let late = self
+                .st
+                .server_busy_until
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(true);
+            if hit || late {
+                self.st.server_busy = false;
+                self.st.server_busy_until = None;
+                if hit {
+                    self.st.toast(format!("已连接到 {}", self.st.server_busy_target));
+                } else {
+                    self.st.toast("连不上这个地址，请检查 IP 和端口");
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
             }
         }
 

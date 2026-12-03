@@ -111,6 +111,17 @@ def main():
     check("清单含前台服务", "KeepAliveService" in man)
     check("前台服务类型声明", "foregroundServiceType" in man)
 
+    # 收到的文件放在 App 私有外部目录，交给系统应用打开必须走 FileProvider。
+    # 少了 provider 声明，运行时会抛 IllegalArgumentException（authority 找不到），
+    # 而这同样不会在构建期报错。
+    check("清单声明 FileProvider", "FileProvider" in man and "FILE_PROVIDER_PATHS" in man)
+    paths = os.path.join(AND, "app/src/main/res/xml/file_paths.xml")
+    paths_ok = os.path.exists(paths)
+    check("file_paths.xml 存在", paths_ok)
+    if paths_ok:
+        px = open(paths, encoding="utf-8").read()
+        check("file_paths 覆盖外部私有目录", "external-files-path" in px)
+
     return summary()
 
 

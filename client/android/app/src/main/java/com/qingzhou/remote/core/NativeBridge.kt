@@ -46,6 +46,12 @@ object NativeBridge {
 
     external fun nativeClipboard(h: Long, text: String)
 
+    /** 设置接收文件的保存目录 */
+    external fun nativeSetDownloadDir(handle: Long, dir: String)
+
+    /** 发送文件，返回文件 id（0 = 没发出去） */
+    external fun nativeSendFile(handle: Long, path: String): Long
+
     /** 副屏：把远端一块矩形作为独立屏投送；x < 0 表示恢复整屏 */
     external fun nativeSecondary(handle: Long, x: Int, y: Int, w: Int, height: Int)
 

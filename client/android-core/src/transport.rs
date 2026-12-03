@@ -153,11 +153,20 @@ impl Conn {
         // 端到端加密器：默认关闭，数据通道建好后由 enable_e2ee 打开
         let cipher: Arc<Mutex<Option<Cipher>>> = Arc::new(Mutex::new(None));
 
-        let mut rd = stream.try_clone().map_err(|_| ()).unwrap();
+        // 拷贝 fd 给读线程。
+        //
+        // 这里**不能用 unwrap**：fd 耗尽时 try_clone 会失败，panic 发生在
+        // 后台线程里，上层只会看到"连接超时"——比错误本身更难查。
+        // 失败时不建读线程，让 closer 立刻置位，由上层收到一个"秒断"的会话。
+        let rd = stream.try_clone().ok();
         let mut wr = stream;
+        if rd.is_none() {
+            crate::warn("TCP 句柄复制失败（fd 可能耗尽），会话立即标记为断开");
+            closer.store(true, Ordering::Relaxed);
+        }
 
         // 读线程
-        {
+        if let Some(mut rd) = rd {
             let in_tx = in_tx.clone();
             let closer = closer.clone();
             let recv = recv.clone();
@@ -449,7 +458,13 @@ pub const DATA_PORT: u16 = 21118;
 pub fn try_direct(candidates: &[String]) -> Option<(Conn, std::time::Instant)> {
     for addr in candidates {
         let a = addr.trim();
-        if a.is_empty() {
+        // 只认真实的 IP:port。
+        //
+        // 这里踩过一个坑：候选列表里塞了 `设备ID:21118` 这种"看起来像地址"的东西，
+        // 而 `to_socket_addrs()` 会拿它去做 DNS 解析。DNS 解析**不受** connect_timeout
+        // 约束，能卡十几秒——结果就是手机端还在转圈，电脑端已经建好会话在等人。
+        // 设备 ID 不是主机名，连它没有意义，直接跳过。
+        if !is_ip_port(a) {
             continue;
         }
         let t0 = std::time::Instant::now();
@@ -459,6 +474,13 @@ pub fn try_direct(candidates: &[String]) -> Option<(Conn, std::time::Instant)> {
         }
     }
     None
+}
+
+/// 判断是不是 `IP:port`（IPv4 / [IPv6]:port）。
+///
+/// 只做字面量判断，不查 DNS——我们要的就是"能不能立刻连"。
+pub fn is_ip_port(s: &str) -> bool {
+    s.parse::<std::net::SocketAddr>().is_ok()
 }
 
 /// 粗判内网地址，只用于给链路贴标签，不参与逻辑

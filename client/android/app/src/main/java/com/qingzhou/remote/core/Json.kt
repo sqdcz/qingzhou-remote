@@ -33,6 +33,16 @@ object Json {
         )
         "clipboard" -> Event.Clipboard(o.optString("text"))
         "incoming_rejected" -> Event.IncomingRejected(o.optString("from"))
+        "file_begin" -> Event.FileBegin(
+            o.optLong("id"), o.optString("name"), o.optLong("total"), o.optString("dir")
+        )
+        "file_progress" -> Event.FileProgress(
+            o.optLong("id"), o.optString("name"), o.optLong("done"), o.optLong("total"), o.optString("dir")
+        )
+        "file_done" -> Event.FileDone(
+            o.optLong("id"), o.optString("name"), o.optLong("total"), o.optString("dir"), o.optString("path")
+        )
+        "file_failed" -> Event.FileFailed(o.optLong("id"), o.optString("reason"))
         else -> null
     }
 }

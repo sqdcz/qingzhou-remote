@@ -257,6 +257,36 @@ async fn route(ctx: &Ctx, req: Req) -> Result<(u16, String, Vec<u8>), String> {
             let rows = db::list_plans(&ctx.db);
             serde_json::json!({"rows": rows})
         }
+        // 全局配置：目前只有流量策略，后面加别的直接往里塞
+        ("GET", "/api/config") => {
+            serde_json::json!({
+                "unlimited": db::unlimited(&ctx.db),
+                "trial_gb": qzoj_proto::TRIAL_QUOTA_BYTES as f64 / 1e9,
+                "log_level": std::env::var("QZOJ_LOG_LEVEL").unwrap_or_else(|_| "info".into()),
+            })
+        }
+        ("POST", "/api/config") => {
+            if let Some(v) = req.query.get("unlimited") {
+                let on = v == "1" || v.eq_ignore_ascii_case("true");
+                db::set_unlimited(&ctx.db, on);
+                log::info(&format!("后台切换流量策略：{}", if on { "无限" } else { "计费" }));
+            }
+            serde_json::json!({"ok": true, "unlimited": db::unlimited(&ctx.db)})
+        }
+        // 单台设备详情
+        ("GET", p) if p.starts_with("/api/devices/") && !p.ends_with("/ban") && !p.ends_with("/grant") && !p.ends_with("/quota") => {
+            let id = p.trim_start_matches("/api/devices/");
+            db::device_detail(&ctx.db, id)?
+        }
+        // 改权益：体验流量 / 付费余额 / 免计费，三个都可选
+        ("POST", p) if p.starts_with("/api/devices/") && p.ends_with("/quota") => {
+            let id = p.trim_start_matches("/api/devices/").trim_end_matches("/quota");
+            let gb = |k: &str| req.query.get(k).and_then(|v| v.parse::<f64>().ok());
+            let unl = req.query.get("unlimited").map(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            db::set_device_quota(&ctx.db, id, gb("trial_gb"), gb("paid_gb"), unl)?;
+            log::info(&format!("后台修改设备权益：{id}"));
+            db::device_detail(&ctx.db, id)?
+        }
         ("POST", p) if p.starts_with("/api/devices/") && p.ends_with("/ban") => {
             let id = p.trim_start_matches("/api/devices/").trim_end_matches("/ban");
             let banned = req.body.contains("true");

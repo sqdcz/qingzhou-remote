@@ -219,6 +219,9 @@ pub fn open_session(db: &Db, sid: u64, from: &str, to: &str, transport: &str) ->
 
 /// 中继上报的一段用量。返回扣费后的余额快照。
 pub fn charge_relay(db: &Db, usage: &qzoj_proto::RelayUsage) -> Result<QuotaView, String> {
+    // 必须在取 conn 锁之前读：unlimited() 内部也要 lock，
+    // 持有 conn 时再调就是 std::sync::Mutex 的自死锁（不可重入）。
+    let free = unlimited(db);
     let conn = db.lock().unwrap();
     let ts = now();
     let bytes = usage.bytes as i64;
@@ -230,7 +233,9 @@ pub fn charge_relay(db: &Db, usage: &qzoj_proto::RelayUsage) -> Result<QuotaView
     )
     .map_err(|e| e.to_string())?;
 
-    if billable {
+    // 免计费时不累加已用量：否则后台把开关一关，账上突然多出几百 GB，
+    // 用户会以为被"秋后算账"。
+    if billable && !free {
         // 先扣体验流量，再扣付费余额
         conn.execute(
             "UPDATE quotas SET used_bytes=used_bytes+?2, updated_at=?3 WHERE device_id=?1",
@@ -245,28 +250,32 @@ pub fn charge_relay(db: &Db, usage: &qzoj_proto::RelayUsage) -> Result<QuotaView
     )
     .ok();
 
-    quota_of_locked(&conn, &usage.from)
+    quota_of_locked(&conn, &usage.from, free)
 }
 
-fn quota_of_locked(conn: &Connection, id: &str) -> Result<QuotaView, String> {
+fn quota_of_locked(conn: &Connection, id: &str, global_unlimited: bool) -> Result<QuotaView, String> {
+
     conn.query_row(
-        "SELECT used_bytes,paid_bytes,trial_granted,trial_expire FROM quotas WHERE device_id=?1",
+        "SELECT used_bytes,paid_bytes,trial_granted,trial_expire,
+                COALESCE(unlimited,0) FROM quotas WHERE device_id=?1",
         params![id],
         |r| {
             let used: i64 = r.get(0)?;
             let paid: i64 = r.get(1)?;
             let granted: i64 = r.get(2)?;
             let expire: i64 = r.get(3)?;
-            Ok((used, paid, granted, expire))
+            let unl: i64 = r.get(4)?;
+            Ok((used, paid, granted, expire, unl))
         },
     )
-    .map(|(used, paid, granted, expire)| {
+    .map(|(used, paid, granted, expire, unl)| {
         let trial_total = if granted != 0 {
             qzoj_proto::TRIAL_QUOTA_BYTES
         } else {
             0
         };
         let trial_left = (trial_total as i64 - used).max(0) as u64;
+        let unlimited = global_unlimited || unl != 0;
         QuotaView {
             device_id: id.to_string(),
             trial_total,
@@ -275,7 +284,8 @@ fn quota_of_locked(conn: &Connection, id: &str) -> Result<QuotaView, String> {
             paid_left: paid.max(0) as u64,
             total_left: trial_left + paid.max(0) as u64,
             trial_expire: expire,
-            over: trial_left == 0 && paid <= 0,
+            over: !unlimited && trial_left == 0 && paid <= 0,
+            unlimited,
         }
     })
     .map_err(|e| e.to_string())
@@ -283,8 +293,9 @@ fn quota_of_locked(conn: &Connection, id: &str) -> Result<QuotaView, String> {
 
 /// 客户端查自己的用量。设备首次连接还没写入 quotas 时，返回完整的体验流量。
 pub fn client_quota(db: &Db, id: &str) -> Result<QuotaView, String> {
+    let free = unlimited(db);
     let conn = db.lock().map_err(|e| e.to_string())?;
-    match quota_of_locked(&conn, id) {
+    match quota_of_locked(&conn, id, free) {
         Ok(v) => Ok(v),
         Err(_) => Ok(QuotaView {
             device_id: id.to_string(),
@@ -295,6 +306,7 @@ pub fn client_quota(db: &Db, id: &str) -> Result<QuotaView, String> {
             total_left: qzoj_proto::TRIAL_QUOTA_BYTES,
             trial_expire: 0,
             over: false,
+            unlimited: free,
         }),
     }
 }
@@ -538,5 +550,199 @@ pub fn grant_bytes(db: &Db, id: &str, bytes: i64, note: &str) -> Result<(), Stri
         params![format!("手工发放 {:.2} GB 给 {id}：{note}", bytes as f64 / 1e9), now()],
     )
     .ok();
+    Ok(())
+}
+
+/* ---------------- 迁移与全局设置 ---------------- */
+
+/// 幂等迁移：老库直接升级，不需要手工改表。
+///
+/// `ALTER TABLE ADD COLUMN` 在列已存在时会报错，所以先查 `pragma_table_info`
+/// 再动手——服务启动阶段不能因为"列已存在"就崩掉。
+pub fn migrate_settings(db: &Db) {
+    let conn = match db.lock() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS settings (
+            k TEXT PRIMARY KEY,
+            v TEXT NOT NULL
+        );",
+    )
+    .ok();
+
+    let has_unlimited: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('quotas') WHERE name='unlimited'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_unlimited == 0 {
+        conn.execute(
+            "ALTER TABLE quotas ADD COLUMN unlimited INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .ok();
+        crate::log::info("数据库迁移：quotas 增加 unlimited 列");
+    }
+}
+
+pub fn get_setting(db: &Db, key: &str) -> Option<String> {
+    let conn = db.lock().ok()?;
+    conn.query_row("SELECT v FROM settings WHERE k=?1", params![key], |r| r.get(0))
+        .ok()
+}
+
+pub fn set_setting(db: &Db, key: &str, val: &str) {
+    if let Ok(conn) = db.lock() {
+        conn.execute(
+            "INSERT INTO settings(k,v) VALUES(?1,?2)
+             ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            params![key, val],
+        )
+        .ok();
+    }
+}
+
+/// 全局免计费：自建/内网部署时不想被配额卡住，打开它就行。
+pub fn unlimited(db: &Db) -> bool {
+    get_setting(db, "unlimited").map(|v| v == "1").unwrap_or(false)
+}
+
+pub fn set_unlimited(db: &Db, on: bool) {
+    set_setting(db, "unlimited", if on { "1" } else { "0" });
+    add_event(
+        db,
+        "info",
+        "config",
+        if on { "已开启无限流量（全部设备免计费）" } else { "已关闭无限流量" },
+    );
+}
+
+/* ---------------- 设备详情与权益 ---------------- */
+
+/// 单台设备的完整信息：基础资料 + 配额 + 会话统计 + 最近订单。
+pub fn device_detail(db: &Db, id: &str) -> Result<serde_json::Value, String> {
+    let global_free = unlimited(db);
+    let conn = db.lock().map_err(|e| e.to_string())?;
+
+    let (name, platform, version, created, seen, banned): (String, String, String, i64, i64, i64) = conn
+        .query_row(
+            "SELECT name,platform,version,created_at,last_seen,banned FROM devices WHERE id=?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .map_err(|_| format!("设备不存在：{id}"))?;
+
+    let (used, paid, granted, expire, unl): (i64, i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT used_bytes,paid_bytes,trial_granted,trial_expire,unlimited FROM quotas WHERE device_id=?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap_or((0, 0, 0, 0, 0));
+
+    let sessions: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE from_id=?1 OR to_id=?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let relayed: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(relayed_bytes),0) FROM sessions WHERE from_id=?1 OR to_id=?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let spent: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(amount_cents),0) FROM orders WHERE device_id=?1 AND status='paid'",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    Ok(serde_json::json!({
+        "id": id,
+        "name": name,
+        "platform": platform,
+        "version": version,
+        "created_at": created,
+        "last_seen": seen,
+        "banned": banned != 0,
+        "quota": {
+            "trial_total": qzoj_proto::TRIAL_QUOTA_BYTES,
+            "trial_used": used.max(0),
+            "trial_left": (qzoj_proto::TRIAL_QUOTA_BYTES as i64 - used).max(0),
+            "paid_left": paid.max(0),
+            "trial_granted": granted != 0,
+            "trial_expire": expire,
+            "unlimited": unl != 0,
+            "global_unlimited": global_free,
+        },
+        "sessions": sessions,
+        "relayed_bytes": relayed,
+        "spent_cents": spent,
+    }))
+}
+
+/// 改权益。三个参数都可选，只改传了的那个。
+pub fn set_device_quota(
+    db: &Db,
+    id: &str,
+    trial_gb: Option<f64>,
+    paid_gb: Option<f64>,
+    unlimited: Option<bool>,
+) -> Result<(), String> {
+    let conn = db.lock().map_err(|e| e.to_string())?;
+
+    // 设备不存在时先补一条，避免后台改配额时报"无此设备"
+    conn.execute(
+        "INSERT OR IGNORE INTO quotas(device_id,trial_granted,used_bytes,paid_bytes,trial_expire,updated_at)
+         VALUES(?1,1,0,0,0,?2)",
+        params![id, now()],
+    )
+    .map_err(|e| e.to_string())?;
+
+    if let Some(g) = trial_gb {
+        // 参数语义是"设定剩余多少"，不是"总量"。
+        //
+        // 因为 `TRIAL_QUOTA_BYTES` 是协议里的常量（客户端按它算百分比），
+        // 库里只能存 `used_bytes`。所以要得到"剩余 g"，就得反推
+        // `used = 常量 - g`，允许为负（g 大于常量时表示额外赠送）。
+        // 早期写成 `used = g - 常量`，结果把 "给 20GB" 算成了"用掉 15GB"，剩余仍是 0。
+        let want_left = (g * 1e9) as i64;
+        let used = qzoj_proto::TRIAL_QUOTA_BYTES as i64 - want_left;
+        conn.execute(
+            "UPDATE quotas SET used_bytes=?2, trial_granted=1, updated_at=?3 WHERE device_id=?1",
+            params![id, used, now()],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if let Some(g) = paid_gb {
+        conn.execute(
+            "UPDATE quotas SET paid_bytes=?2, updated_at=?3 WHERE device_id=?1",
+            params![id, (g * 1e9) as i64, now()],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if let Some(u) = unlimited {
+        conn.execute(
+            "UPDATE quotas SET unlimited=?2, updated_at=?3 WHERE device_id=?1",
+            params![id, if u { 1 } else { 0 }, now()],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    let what = format!(
+        "修改权益 {}：体验={:?}GB 付费={:?}GB 免计费={:?}",
+        id, trial_gb, paid_gb, unlimited
+    );
+    drop(conn);
+    add_event(db, "info", "quota", &what);
     Ok(())
 }

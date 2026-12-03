@@ -18,12 +18,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -35,8 +41,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -65,6 +73,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import android.net.Uri
+import android.provider.OpenableColumns
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.qingzhou.remote.BootHelper
 import com.qingzhou.remote.Prefs
 import com.qingzhou.remote.core.Engine
@@ -124,6 +139,9 @@ private fun Root() {
             server = "127.0.0.1:21116"
             prefs.server = server
         }
+        // 接收文件落到 App 自己的外部目录，不需要存储权限，卸载时随之清理
+        val dl = File(ctx.getExternalFilesDir(null), "Downloads").apply { mkdirs() }
+        engine.setDownloadDir(dl.absolutePath)
         engine.start(server, prefs.deviceId, prefs.deviceName)
     }
 
@@ -150,6 +168,20 @@ private fun Root() {
                     snack.showSnackbar(e.reason)
                 }
                 is Event.IncomingRejected -> snack.showSnackbar("${e.from} 想连你，手机版暂不支持被控")
+                is Event.FileBegin -> snack.showSnackbar(
+                    if (e.dir == "up") "正在发送 ${e.name}" else "正在接收 ${e.name}"
+                )
+                is Event.FileDone -> snack.showSnackbar(
+                    if (e.dir == "up") "已发送 ${e.name}"
+                    else "已保存 ${e.name}",
+                    actionLabel = if (e.dir == "up") null else "打开",
+                    withDismissAction = e.dir != "up",
+                    duration = SnackbarDuration.Long,
+                ).also { r ->
+                    // 收完给一个直接打开的入口：文件在 Android/data 下面，用户自己翻很难找到
+                    if (e.dir != "up" && r == SnackbarResult.ActionPerformed) openFile(ctx, e.path)
+                }
+                is Event.FileFailed -> snack.showSnackbar("文件传输失败：${e.reason}")
                 is Event.Clipboard -> snack.showSnackbar("对方剪贴板：${e.text.take(40)}")
                 else -> {}
             }
@@ -163,6 +195,7 @@ private fun Root() {
         Box(Modifier.fillMaxSize().padding(pad)) {
             if (inSession) {
                 SessionScreen(
+                    snack = snack,
                     onBack = {
                         engine.disconnect()
                         inSession = false
@@ -370,14 +403,21 @@ private fun HomeScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SessionScreen(
+    snack: SnackbarHostState,
     onBack: () -> Unit,
     onKeyboard: () -> Unit,
     secondaryOn: Boolean,
     onToggleSecondary: (RemoteView?) -> Unit,
 ) {
+    val ctx = LocalContext.current
     val engine = Engine.instance
+    val scope = rememberCoroutineScope()
     var view by remember { mutableStateOf<RemoteView?>(null) }
     var stats by remember { mutableStateOf("") }
+    var quality by remember { mutableStateOf(1) }
+    var showMore by remember { mutableStateOf(false) }
+    var tx by remember { mutableStateOf<Tx?>(null) }
+    val clip = LocalClipboardManager.current
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -387,10 +427,57 @@ private fun SessionScreen(
         }
     }
 
+    // 传输进度：事件里带百分比，只保留最近一个，避免堆一屏
+    LaunchedEffect(Unit) {
+        engine.events.collect { e ->
+            when (e) {
+                is Event.FileBegin -> tx = Tx(e.name, 0f, 0, e.total, e.dir)
+                is Event.FileProgress -> {
+                    val cur = tx
+                    if (cur != null && cur.name == e.name) {
+                        val p = if (e.total > 0) e.done.toFloat() / e.total else 0f
+                        tx = cur.copy(progress = p, done = e.done)
+                    }
+                }
+                is Event.FileDone -> {
+                    tx = tx?.copy(progress = 1f)
+                    // 完成后停 2 秒再收起，让人看清"传完了"
+                    delay(2000)
+                    tx = null
+                }
+                is Event.FileFailed -> tx = null
+                else -> {}
+            }
+        }
+    }
+
+    // 选文件：SAF 选完先拷到 cache（Rust 侧只能读普通路径，读不了 content://）
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val name = queryName(ctx, uri) ?: "file"
+            val dst = File(ctx.cacheDir, "send").apply { mkdirs() }.resolve(name)
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    ctx.contentResolver.openInputStream(uri)?.use { ins ->
+                        dst.outputStream().use { ins.copyTo(it) }
+                    }
+                    true
+                }.getOrDefault(false)
+            }
+            if (!ok) {
+                snack.showSnackbar("读取文件失败")
+                return@launch
+            }
+            val id = engine.sendFile(dst.absolutePath)
+            if (id == 0L) snack.showSnackbar("发送失败，检查是否已连接")
+        }
+    }
+
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
-            factory = { ctx ->
-                RemoteView(ctx).also {
+            factory = { c ->
+                RemoteView(c).also {
                     view = it
                     it.startLoop()
                 }
@@ -402,35 +489,105 @@ private fun SessionScreen(
             },
         )
 
-        // 顶部浮层：返回 / 副屏 / 键盘 / 断开
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .background(Color(0xCC000000))
-                .padding(horizontal = 6.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.Default.ArrowBack, contentDescription = "返回", tint = Color.White)
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xCC000000))
+                    .padding(horizontal = 2.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = Color.White)
+                }
+                Text(stats, color = Color.White, fontSize = 11.sp)
+                Spacer(Modifier.weight(1f))
+
+                IconButton(onClick = { picker.launch(arrayOf("*/*")) }) {
+                    Icon(Icons.Default.AttachFile, contentDescription = "发送文件", tint = Color.White)
+                }
+                TextButton(onClick = { onToggleSecondary(view) }) {
+                    Icon(
+                        Icons.Default.Star,
+                        contentDescription = null,
+                        tint = if (secondaryOn) Brand else Color.White,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(2.dp))
+                    Text(
+                        if (secondaryOn) "退出副屏" else "副屏",
+                        color = if (secondaryOn) Brand else Color.White,
+                        fontSize = 11.sp,
+                    )
+                }
+                IconButton(onClick = onKeyboard) {
+                    Icon(Icons.Default.Keyboard, contentDescription = "键盘", tint = Color.White)
+                }
+                Box {
+                    IconButton(onClick = { showMore = true }) {
+                        Icon(Icons.Default.MoreVert, contentDescription = "更多", tint = Color.White)
+                    }
+                    DropdownMenu(expanded = showMore, onDismissRequest = { showMore = false }) {
+                        DropdownMenuItem(
+                            text = { Text("画质：" + listOf("流畅", "均衡", "清晰")[quality]) },
+                            onClick = {
+                                quality = (quality + 1) % 3
+                                engine.control(10 + quality)   // 10/11/12 → 内部转成 Quality
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("重新请求画面") },
+                            onClick = {
+                                engine.control(0)
+                                showMore = false
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("复位缩放") },
+                            onClick = {
+                                view?.resetView()
+                                showMore = false
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("发送剪贴板") },
+                            onClick = {
+                                showMore = false
+                                scope.launch {
+                                    snack.showSnackbar("在「键盘」里长按粘贴，或复制文本后再点这里")
+                                }
+                            },
+                        )
+                    }
+                }
             }
-            Text(stats, color = Color.White, fontSize = 11.sp)
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = { onToggleSecondary(view) }) {
-                Icon(
-                    Icons.Default.Star,
-                    contentDescription = null,
-                    tint = if (secondaryOn) Brand else Color.White,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    if (secondaryOn) "退出副屏" else "设为副屏",
-                    color = if (secondaryOn) Brand else Color.White,
-                    fontSize = 12.sp,
-                )
-            }
-            IconButton(onClick = onKeyboard) {
-                Icon(Icons.Default.Keyboard, contentDescription = "键盘", tint = Color.White)
+
+            val t = tx
+            if (t != null) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xE6000000))
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            (if (t.dir == "up") "发送 " else "接收 ") + t.name,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { t.progress },
+                            modifier = Modifier.fillMaxWidth().height(3.dp),
+                            color = Brand,
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Text("${(t.progress * 100).toInt()}%", color = Color.White, fontSize = 11.sp)
+                }
             }
         }
     }
@@ -438,6 +595,24 @@ private fun SessionScreen(
     DisposableEffect(Unit) {
         onDispose { view?.stopLoop() }
     }
+}
+
+private data class Tx(
+    val name: String,
+    val progress: Float,
+    val done: Long,
+    val total: Long,
+    val dir: String,
+)
+
+private fun queryName(ctx: android.content.Context, uri: Uri): String? {
+    if (uri.scheme == "file") return uri.lastPathSegment
+    return runCatching {
+        ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (i >= 0 && c.moveToFirst()) c.getString(i) else null
+        }
+    }.getOrNull()
 }
 
 /* ------------------------------- 对话框 ------------------------------- */
@@ -511,4 +686,53 @@ private fun KeyboardDialog(onClose: () -> Unit, onSend: (String) -> Unit) {
         },
         dismissButton = { TextButton(onClick = onClose) { Text("取消") } },
     )
+}
+
+/**
+ * 用系统默认应用打开收到的文件。
+ *
+ * 文件在 `Android/data/<包名>/files/Downloads` 下面，用户自己翻要装文件管理器，
+ * 所以收完给一个直达入口。没有能处理的应用（比如没装的 .zip）就回退
+ * 到文件管理器定位，总比什么都不发生强。
+ */
+private fun openFile(ctx: android.content.Context, path: String) {
+    if (path.isBlank()) return
+    val f = File(path)
+    if (!f.exists()) return
+    val uri = androidx.core.content.FileProvider.getUriForFile(
+        ctx,
+        "${ctx.packageName}.files",
+        f,
+    )
+    val mime = ctx.contentResolver.getType(uri) ?: guessMime(f.name)
+    val view = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, mime)
+        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    val r = runCatching { ctx.startActivity(view) }
+    if (r.isFailure) {
+        // 没有应用能打开：至少把所在目录交给文件管理器
+        runCatching {
+            ctx.startActivity(
+                android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "*/*")
+                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            )
+        }
+    }
+}
+
+private fun guessMime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+    "jpg", "jpeg" -> "image/jpeg"
+    "png" -> "image/png"
+    "gif" -> "image/gif"
+    "webp" -> "image/webp"
+    "mp4" -> "video/mp4"
+    "mp3" -> "audio/mpeg"
+    "pdf" -> "application/pdf"
+    "txt", "log", "md" -> "text/plain"
+    "zip" -> "application/zip"
+    "apk" -> "application/vnd.android.package-archive"
+    else -> "application/octet-stream"
 }
