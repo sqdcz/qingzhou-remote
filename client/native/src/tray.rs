@@ -52,8 +52,17 @@ pub enum TrayAction {
 
 static TX: OnceLock<Sender<TrayAction>> = OnceLock::new();
 static RX: OnceLock<std::sync::Mutex<Receiver<TrayAction>>> = OnceLock::new();
+/// egui 的 Context（线程安全）。托盘线程发动作后主动唤醒界面，
+/// 否则窗口隐藏且在线、没有 toast 时主循环完全不重绘，
+/// update() 里的 try_recv() 永远跑不到——表现就是「托盘用久了点不动」。
+static CTX: OnceLock<egui::Context> = OnceLock::new();
 
-/// App 每帧调用，取出托盘动作
+/// 在 App::new 里把 egui Context 交给托盘模块，用于主动唤醒。
+pub fn attach_context(ctx: egui::Context) {
+    let _ = CTX.set(ctx);
+}
+
+/// App 每帧调用，取出托盘动作。一次尽量取干净，避免快速连点堆积后动作对不上。
 pub fn try_recv() -> Option<TrayAction> {
     let rx = RX.get()?;
     // 锁只护着 try_recv 这一次调用，拿到就放，不会跨帧持有
@@ -61,11 +70,21 @@ pub fn try_recv() -> Option<TrayAction> {
     guard.try_recv().ok()
 }
 
+/// 主动请求 egui 重绘一帧。窗口隐藏且在线、没有 toast 时主循环是静止的，
+/// 没有这一下唤醒，update() 里的 try_recv() / activate 检测永远跑不到。
+/// Context 是 Send+Sync 的，从托盘线程调用是安全的。
+fn wake() {
+    if let Some(ctx) = CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn send(a: TrayAction) {
     if let Some(tx) = TX.get() {
         let _ = tx.send(a);
     }
+    wake();
 }
 
 /* ---------------- 重复启动 → 唤醒已有窗口 ---------------- */
@@ -159,7 +178,9 @@ mod win {
     }
 
     pub const NIM_ADD: u32 = 0;
+    pub const NIM_MODIFY: u32 = 1;
     pub const NIM_DELETE: u32 = 2;
+    pub const NIM_SETVERSION: u32 = 4;
     pub const NIF_MESSAGE: u32 = 0x1;
     pub const NIF_ICON: u32 = 0x2;
     pub const NIF_TIP: u32 = 0x4;
@@ -171,6 +192,10 @@ mod win {
     pub const WM_LBUTTONUP: u32 = 0x0202;
     pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
     pub const WM_RBUTTONUP: u32 = 0x0205;
+    pub const WM_TIMER: u32 = 0x0113;
+    /// 心跳周期 60 秒：兜底图标被 explorer 吞掉但 TaskbarCreated 没来的情况
+    pub const TRAY_TIMER_ID: usize = 1;
+    pub const TRAY_HEARTBEAT_MS: u32 = 60_000;
 
     pub const MF_STRING: u32 = 0x0000;
     pub const MF_SEPARATOR: u32 = 0x0800;
@@ -214,6 +239,8 @@ mod win {
         pub fn DispatchMessageW(msg: *const MSG) -> LRESULT;
         pub fn PostMessageW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> i32;
         pub fn PostQuitMessage(exit_code: i32);
+        pub fn SetTimer(hwnd: HWND, id_event: usize, elapse: u32, proc: *const c_void) -> usize;
+        pub fn KillTimer(hwnd: HWND, id_event: usize) -> i32;
 
         pub fn Shell_NotifyIconW(message: u32, data: *mut NOTIFYICONDATAW) -> i32;
 
@@ -426,6 +453,9 @@ mod win {
 
 #[cfg(target_os = "windows")]
 static mut TRAY_HWND: win::HWND = std::ptr::null_mut();
+/// 图标句柄只创建一次，全程复用。重建/心跳都用它，避免反复 LoadImage 泄漏 GDI 句柄。
+#[cfg(target_os = "windows")]
+static mut TRAY_HICON: win::HICON = std::ptr::null_mut();
 
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn tray_wnd_proc(
@@ -443,8 +473,12 @@ unsafe extern "system" fn tray_wnd_proc(
         *REG.get_or_init(|| RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()))
     };
     if msg == taskbar_created && taskbar_created != 0 {
-        let mut nid = make_nid(hwnd);
-        Shell_NotifyIconW(NIM_ADD, &mut nid);
+        reinstall_icon(hwnd);
+        return 0;
+    }
+    // 心跳兜底：TaskbarCreated 不一定每次任务栏刷新都发。
+    if msg == WM_TIMER {
+        ensure_icon(hwnd);
         return 0;
     }
 
@@ -454,6 +488,8 @@ unsafe extern "system" fn tray_wnd_proc(
             // 这里只置一个原子标志；真正的 ShowWindow 由 egui 主线程那一帧执行
             // （窗口句柄属于 winit，别人动它会打架）。
             ACTIVATE.store(true, Ordering::Relaxed);
+            // 同上：隐藏窗口停了重绘，必须主动叫一帧才能处理这个标志
+            wake();
             0
         }
         WM_QZ_TRAY => {
@@ -509,13 +545,16 @@ unsafe extern "system" fn tray_wnd_proc(
             0
         }
         WM_CLOSE => {
-            // 我们自己发起的退出：摘图标、销毁窗口、结束消息循环
+            // 我们自己发起的退出：停心跳、摘图标、销毁窗口、结束消息循环
+            KillTimer(hwnd, TRAY_TIMER_ID);
             let mut nid = make_nid(hwnd);
             Shell_NotifyIconW(NIM_DELETE, &mut nid);
             DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {
+            // 兜底：非正常关闭路径也要停心跳，免得定时器空转
+            KillTimer(hwnd, TRAY_TIMER_ID);
             PostQuitMessage(0);
             0
         }
@@ -531,10 +570,45 @@ fn make_nid(hwnd: win::HWND) -> win::NOTIFYICONDATAW {
     nid.u_id = TRAY_UID;
     nid.u_flags = win::NIF_MESSAGE | win::NIF_ICON | win::NIF_TIP | win::NIF_SHOWTIP;
     nid.u_callback_message = WM_QZ_TRAY;
+    // 关键：任何一次 NIM_ADD / NIM_MODIFY 都必须带图标。
+    // 之前 TaskbarCreated 重建漏了这一句，explorer 重启后图标变空白。
+    nid.h_icon = unsafe { TRAY_HICON };
     let tip = win::wide("轻舟远程");
     let n = tip.len().min(128);
     nid.sz_tip[..n].copy_from_slice(&tip[..n]);
     nid
+}
+
+/// 完整重装图标。explorer 重启后必须走这条：只 NIM_ADD 不够，
+/// Vista+ 还要重新 NIM_SETVERSION，否则鼠标回调消息按老版本发，
+/// 表现就是「图标在，但点不动」。先 DELETE 是为了幂等，重复 ADD 会出现两个图标。
+#[cfg(target_os = "windows")]
+unsafe fn reinstall_icon(hwnd: win::HWND) {
+    use win::*;
+    let mut old = make_nid(hwnd);
+    Shell_NotifyIconW(NIM_DELETE, &mut old); // 图标可能已被系统清掉，失败无所谓
+
+    let mut nid = make_nid(hwnd);
+    if Shell_NotifyIconW(NIM_ADD, &mut nid) == 0 {
+        crate::app::log_line_raw("托盘图标重建失败（NIM_ADD）");
+        return;
+    }
+    let mut nid_v = make_nid(hwnd);
+    nid_v.u_flags = 0;
+    nid_v.u_timeout_or_version = 4;
+    Shell_NotifyIconW(NIM_SETVERSION, &mut nid_v);
+    crate::app::log_line_raw("托盘图标已重建（资源管理器重启）");
+}
+
+/// 心跳：探测图标是否还在。NIM_MODIFY 对已存在的图标是幂等刷新，
+/// 不闪烁；图标被吞掉时它会失败，这时才完整重装。
+#[cfg(target_os = "windows")]
+unsafe fn ensure_icon(hwnd: win::HWND) {
+    use win::*;
+    let mut nid = make_nid(hwnd);
+    if Shell_NotifyIconW(NIM_MODIFY, &mut nid) == 0 {
+        reinstall_icon(hwnd);
+    }
 }
 
 /// 起托盘线程。只在 Windows 上真正干活；其它平台空实现。
@@ -586,8 +660,8 @@ pub fn init() {
             }
             TRAY_HWND = hwnd;
 
+            TRAY_HICON = load_app_icon();
             let mut nid = make_nid(hwnd);
-            nid.h_icon = load_app_icon();
             if Shell_NotifyIconW(NIM_ADD, &mut nid) == 0 {
                 crate::app::log_line_raw("Shell_NotifyIcon 失败：图标未挂上");
                 DestroyWindow(hwnd);
@@ -598,12 +672,13 @@ pub fn init() {
             let mut nid_v = make_nid(hwnd);
             nid_v.u_flags = 0;
             nid_v.u_timeout_or_version = 4;
-            const NIM_SETVERSION: u32 = 4;
             Shell_NotifyIconW(NIM_SETVERSION, &mut nid_v);
 
             READY.store(true, Ordering::Relaxed);
             ALIVE.store(true, Ordering::Relaxed);
-            crate::app::log_line_raw("系统托盘已就绪（自有消息窗口）");
+            // 心跳定时器：图标被 explorer 吞掉又没发 TaskbarCreated 时兜底
+            SetTimer(hwnd, TRAY_TIMER_ID, TRAY_HEARTBEAT_MS, std::ptr::null());
+            crate::app::log_line_raw("系统托盘已就绪（自有消息窗口 + 60s 心跳）");
 
             // 自己的消息泵：菜单、鼠标、TaskbarCreated 全在这一条线程上处理
             let mut msg: MSG = std::mem::zeroed();

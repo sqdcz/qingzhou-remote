@@ -100,6 +100,16 @@ pub struct Core {
     signal: Option<SignalClient>,
     viewer: Option<Viewer>,
     phase: Phase,
+    /// 第一帧画面到了才上报 connected，避免"显示连接成功却是黑屏"。
+    /// 每次起 viewer 时重置。
+    announced_connected: bool,
+    /// 当前会话的链路（"P2P"/"中继"/"局域网"），首帧到达时带给 connected 事件
+    pending_path: String,
+    /// 当前 viewer 是否来自直连。直连可能是「TCP 连上却不是被控端」的假连接，
+    /// 首帧迟迟不来时据此决定自动切中继，而不是卡死在「正在接收画面」。
+    viewer_is_direct: bool,
+    /// 首帧截止：起 viewer 后这么久还没有画面，判定为假连接。
+    first_frame_deadline: Option<Instant>,
 
     peer_id: String,
     peer_name: String,
@@ -143,6 +153,10 @@ impl Core {
             signal: None,
             viewer: None,
             phase: Phase::Idle,
+            announced_connected: false,
+            pending_path: String::new(),
+            viewer_is_direct: false,
+            first_frame_deadline: None,
             peer_id: String::new(),
             peer_name: String::new(),
             pwd: String::new(),
@@ -304,25 +318,35 @@ impl Core {
             &format!("\"stage\":{}", jstr("正在通过中继连接")),
         );
         match transport::join_relay(&relay, session, &token, true, Duration::from_secs(8)) {
-            Ok(conn) => self.open_viewer(conn),
+            Ok(conn) => self.open_viewer(conn, false),
             Err(e) => self.fail(&format!("中继连接失败：{e}")),
         }
     }
 
-    fn open_viewer(&mut self, conn: Conn) {
+    fn open_viewer(&mut self, conn: Conn, is_direct: bool) {
         let path = conn.path.label().to_string();
+        // 记住链路，第一帧到了上报 connected 时一起带出去
+        self.pending_path = path;
+        self.viewer_is_direct = is_direct;
+        // 起 viewer 后给一段时间等首帧。TCP 连上不代表对端真在发画面——
+        // 跨网时服务端报的公网地址可能打到 NAT 上别的端口，连上了却永远没帧。
+        // 这段时间没首帧就判定假连接，直连的自动切中继，中继的判失败。
+        self.first_frame_deadline = Some(Instant::now() + Duration::from_secs(7));
         let e2ee = Some((self.pwd.clone(), self.session));
         let v = Viewer::start(conn, e2ee, self.files.clone());
-        let (w, h) = *v.shared.screen.lock().unwrap();
         self.viewer = Some(v);
         self.phase = Phase::Viewing;
         self.deadline = None;
+        // 关键：这里还不能报 connected——画面一帧都没到，报了就是"假成功"。
+        // 先报"正在接收画面"，等 tick 里第一帧到了再报 connected。
+        self.announced_connected = false;
         self.ev(
-            "connected",
+            "connecting",
             &format!(
-                "\"peer\":{},\"path\":{},\"w\":{w},\"h\":{h}",
+                "\"peer\":{},\"path\":{},\"stage\":{}",
                 jstr(&self.peer_name),
-                jstr(&path)
+                jstr(&self.pending_path),
+                jstr("正在接收对方画面")
             ),
         );
     }
@@ -335,12 +359,16 @@ impl Core {
         self.direct_wait_until = None;
         self.pending_cands.clear();
         self.viewer = None;
+        self.announced_connected = false;
+        self.first_frame_deadline = None;
         self.ev("failed", &format!("\"reason\":{}", jstr(reason)));
     }
 
     fn end_session(&mut self, reason: &str) {
         self.viewer = None;
         self.phase = Phase::Idle;
+        self.announced_connected = false;
+        self.first_frame_deadline = None;
         self.ev("ended", &format!("\"reason\":{}", jstr(reason)));
     }
 
@@ -424,6 +452,55 @@ impl Core {
             }
         }
 
+        // 2.5) Viewing：第一帧真正到了才报 connected。
+        // 之前 Viewer::start 一返回就报，画面还没来，用户看到"连接成功"却是黑屏。
+        if self.phase == Phase::Viewing && !self.announced_connected {
+            let frames = self.viewer.as_ref()
+                .map(|v| v.shared.frames.load(std::sync::atomic::Ordering::Relaxed))
+                .unwrap_or(0);
+            if frames > 0 {
+                // 真画面到了：锁定链路，撤掉首帧超时
+                let (w, h) = self.viewer.as_ref().map(|v| *v.shared.screen.lock().unwrap()).unwrap_or((0, 0));
+                self.announced_connected = true;
+                self.first_frame_deadline = None;
+                self.ev(
+                    "connected",
+                    &format!(
+                        "\"peer\":{},\"path\":{},\"w\":{w},\"h\":{h}",
+                        jstr(&self.peer_name),
+                        jstr(&self.pending_path)
+                    ),
+                );
+            } else {
+                // 首帧迟迟不来：多半是「TCP 连上了却不是被控端」的假直连。
+                // 直连的自动切中继重试（这是跨网连不上的真正退路）；
+                // 中继的本来就是最后一条路，直接判失败，别无限转圈。
+                let expired = self.first_frame_deadline
+                    .map(|d| Instant::now() >= d)
+                    .unwrap_or(false);
+                if expired {
+                    let was_direct = self.viewer_is_direct;
+                    // 关掉假连接，让对端的收帧线程退出
+                    if let Some(v) = self.viewer.take() { v.stop(); }
+                    self.announced_connected = false;
+                    self.first_frame_deadline = None;
+                    if was_direct {
+                        self.phase = Phase::WaitRelay;
+                        self.deadline = Some(Instant::now() + Duration::from_secs(15));
+                        self.ev("connecting", &format!("\"stage\":{}", jstr("直连没有画面，正在通过中继重连")));
+                        if let Some(sig) = self.signal.as_ref() {
+                            sig.send(Msg::RelayRequest(RelayRequest {
+                                session: self.session,
+                                target: self.peer_id.clone(),
+                            }));
+                        }
+                    } else {
+                        self.fail("中继已连接，但收不到对方画面");
+                    }
+                }
+            }
+        }
+
         // 3) 直连：先等 400ms 收集对端报的地址，再开线程试
         if self.phase == Phase::Direct {
             // 3.1 起步：等待窗口到点了就真正开始
@@ -466,7 +543,7 @@ impl Core {
             if let Some(r) = got {
                 self.direct_rx = None;
                 match r {
-                    DirectResult::Ok(conn) => self.open_viewer(conn),
+                    DirectResult::Ok(conn) => self.open_viewer(conn, true),
                     DirectResult::Fail(_) => {
                         // 直连不行就走中继
                         self.phase = Phase::WaitRelay;

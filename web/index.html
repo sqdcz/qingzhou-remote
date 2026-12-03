@@ -1,0 +1,762 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>轻舟远程 · 网页被控</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --line: #262b36;
+    --text: #e6e9ef;
+    --dim: #8a93a6;
+    --brand: #2f7bf6;
+    --ok: #2ecc71;
+    --warn: #f1c40f;
+    --bad: #e74c3c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 14px/1.6 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+  }
+  .wrap { max-width: 720px; margin: 0 auto; padding: 40px 20px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: .5px; }
+  .sub { color: var(--dim); font-size: 13px; margin-bottom: 28px; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 20px;
+    margin-bottom: 16px;
+  }
+  label { display: block; font-size: 12px; color: var(--dim); margin-bottom: 6px; }
+  input[type=text], input[type=password] {
+    width: 100%;
+    background: #0c0e12;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    color: var(--text);
+    padding: 10px 12px;
+    font-size: 14px;
+    font-family: inherit;
+    outline: none;
+  }
+  input:focus { border-color: var(--brand); }
+  .row { display: flex; gap: 12px; }
+  .row > div { flex: 1; }
+  button {
+    border: 0;
+    border-radius: 7px;
+    padding: 10px 18px;
+    font-size: 14px;
+    font-family: inherit;
+    cursor: pointer;
+    background: var(--brand);
+    color: #fff;
+    transition: opacity .15s;
+  }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.ghost { background: #22262f; color: var(--text); }
+  button.danger { background: var(--bad); }
+  .btns { display: flex; gap: 10px; margin-top: 18px; flex-wrap: wrap; }
+  .status {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 13px; color: var(--dim);
+    margin-bottom: 14px;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); flex: none; }
+  .dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.err { background: var(--bad); }
+  .dot.wait { background: var(--warn); }
+  .log {
+    background: #0c0e12;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 12px;
+    height: 200px;
+    overflow-y: auto;
+    font: 12px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--dim);
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .log b { color: var(--text); font-weight: 500; }
+  .note {
+    font-size: 12px; color: var(--dim);
+    border-left: 2px solid var(--line);
+    padding-left: 10px;
+    margin-top: 16px;
+  }
+  .note strong { color: var(--warn); font-weight: 500; }
+  video { width: 100%; border-radius: 8px; background: #000; display: none; }
+  .big-id {
+    font: 600 26px/1.2 ui-monospace, monospace;
+    letter-spacing: 3px;
+    color: var(--text);
+  }
+  .kv { display: flex; justify-content: space-between; padding: 6px 0; font-size: 13px; border-bottom: 1px solid var(--line); }
+  .kv:last-child { border-bottom: 0; }
+  .kv span:first-child { color: var(--dim); }
+  .hide { display: none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>轻舟远程 · 网页被控</h1>
+  <div class="sub">在浏览器里被别人远程控制，不用装任何软件</div>
+
+  <!-- 第一步：填服务器 -->
+  <div class="card" id="step1">
+    <div class="status"><i class="dot" id="dot1"></i><span id="st1">未连接服务器</span></div>
+    <label>服务器地址</label>
+    <input type="text" id="server" placeholder="1.2.3.4 或 1.2.3.4:21116" autocomplete="off">
+    <div class="btns">
+      <button id="btnConn">连接服务器</button>
+    </div>
+    <div class="note">
+      <strong>注意：</strong>网页被控要靠浏览器主动共享屏幕，所以每次都要你在弹窗里
+      亲手选"整个屏幕"或某个窗口，并点一下确认。这是浏览器的硬性安全限制，
+      绕不过去，也没有必要绕——它保证了你不会被偷偷看着。
+    </div>
+  </div>
+
+  <!-- 第二步：待命 -->
+  <div class="card hide" id="step2">
+    <div class="status"><i class="dot on" id="dot2"></i><span id="st2">已上线，等待对方连接</span></div>
+    <label>把这串 ID 和密码告诉对方</label>
+    <div class="kv"><span>本机 ID</span><span class="big-id" id="myId">—</span></div>
+    <div class="kv"><span>临时密码</span><span class="big-id" id="myPwd">—</span></div>
+    <div class="kv"><span>服务器</span><span id="myServer">—</span></div>
+
+    <div class="btns">
+      <button id="btnShare">开始共享屏幕</button>
+      <button class="ghost" id="btnPwd">换一个密码</button>
+      <button class="ghost" id="btnQuit">下线</button>
+    </div>
+
+    <video id="preview" muted playsinline></video>
+
+    <div class="note" id="shareNote">
+      点「开始共享屏幕」会弹出浏览器的选择框。选哪个窗口，对方就只看得到哪个窗口；
+      想让他看整个桌面就选"整个屏幕"。
+    </div>
+  </div>
+
+  <!-- 第三步：被控中 -->
+  <div class="card hide" id="step3">
+    <div class="status"><i class="dot on" id="dot3"></i><span id="st3">对方正在控制这台电脑</span></div>
+    <div class="kv"><span>主控方</span><span id="peerName">—</span></div>
+    <div class="kv"><span>通道</span><span id="peerPath">—</span></div>
+    <div class="kv"><span>画面</span><span id="peerStat">—</span></div>
+    <div class="btns">
+      <button class="danger" id="btnStop">立即断开</button>
+    </div>
+    <div class="note">
+      <strong>浏览器里能做什么：</strong>对方能看到你共享的内容，并移动/点击鼠标、敲键盘。
+      <strong>不能做什么：</strong>看别的窗口、开你的摄像头、读你的文件、切到别的标签页。
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="status"><i class="dot" id="dotLog"></i><span>日志</span></div>
+    <div class="log" id="log"></div>
+  </div>
+</div>
+
+<script>
+/* ==========================================================================
+   轻舟远程 · 网页被控端
+
+   这是一份独立的 HTML，不依赖任何框架和构建工具：服务器直接把它当静态页发出去，
+   用户也可以存到本地双击打开。
+
+   它做三件事：
+   1. 用 WebSocket 连信令服务器（和桌面客户端是同一套帧格式，见下方编解码）
+   2. 用户点「开始共享屏幕」后拿 getDisplayMedia 的画面，编码成 JPEG 帧推出去
+   3. 收到对方坐标后换算成屏幕坐标，再**退回给操作系统**
+
+   问题在于第 3 步：浏览器**没有**注入系统输入的 API，也没有这个计划。
+   所以本页面点击的效果只能在浏览器内模拟（页面内可控元素），
+   真正控制操作系统需要本地代理。这一点在页面上如实说明，不假装能用。
+   ========================================================================== */
+
+'use strict';
+
+/* ---------- 与 Rust 侧一致的帧格式 ----------
+   4 字节大端长度（含 kind）+ 1 字节 kind + bincode 负载
+
+   bincode 默认配置：整数定长小端，字符串 = u64 长度 + UTF-8，
+   Vec 同理，Option = 1 字节 tag(0/1) + 值，枚举 = u32 变体下标。
+   下面的编解码严格按这个来，改 Rust 侧任何结构体都要同步改这里。
+   -------------------------------------------- */
+const KIND = {
+  HELLO: 1, HELLO_ACK: 2, HEARTBEAT: 3,
+  QUERY: 4, QUERY_ACK: 5, CONNECT: 6, INCOMING: 7,
+  ANSWER: 8, ANSWER_BACK: 9, CANDIDATES: 10,
+  RELAY_REQUEST: 11, RELAY_GRANT: 12, RELAY_USAGE: 13, RELAY_AUTH: 14,
+  DATA_PORT_QUERY: 15, DATA_PORT_ACK: 16,
+  AUTH: 20, AUTH_ACK: 21, VIDEO: 22, INPUT: 23, CLIPBOARD: 24, CONTROL: 25, BYE: 26,
+  FILE_OFFER: 27, FILE_CHUNK: 28, FILE_ACK: 29,
+};
+
+class Writer {
+  constructor() { this.buf = []; }
+  u8(v) { this.buf.push(v & 0xff); return this; }
+  u32(v) { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, true); this.bytes(b); return this; }
+  u64(v) {
+    const b = new Uint8Array(8);
+    new DataView(b.buffer).setBigUint64(0, BigInt(v), true);
+    this.bytes(b); return this;
+  }
+  i32(v) { const b = new Uint8Array(4); new DataView(b.buffer).setInt32(0, v | 0, true); this.bytes(b); return this; }
+  f64(v) { const b = new Uint8Array(8); new DataView(b.buffer).setFloat64(0, v, true); this.bytes(b); return this; }
+  bool(v) { this.buf.push(v ? 1 : 0); return this; }
+  bytes(arr) { for (const x of arr) this.buf.push(x); return this; }
+  str(s) {
+    const enc = new TextEncoder().encode(s || '');
+    this.u64(enc.length); this.bytes(enc); return this;
+  }
+  vec(arr, fn) { this.u64(arr.length); for (const x of arr) fn.call(this, x); return this; }
+  out() { return new Uint8Array(this.buf); }
+}
+
+class Reader {
+  constructor(bytes) { this.bytes_ = bytes; this.i = 0; this.dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength); }
+  u8() { return this.bytes_[this.i++]; }
+  u32() { const v = this.dv.getUint32(this.i, true); this.i += 4; return v; }
+  u64() { const v = this.dv.getBigUint64(this.i, true); this.i += 8; return Number(v); }
+  i32() { const v = this.dv.getInt32(this.i, true); this.i += 4; return v; }
+  f64() { const v = this.dv.getFloat64(this.i, true); this.i += 8; return v; }
+  bool() { return this.u8() !== 0; }
+  str() {
+    const n = this.u64();
+    const s = new TextDecoder().decode(this.bytes_.subarray(this.i, this.i + n));
+    this.i += n; return s;
+  }
+  vec(fn) { const n = this.u64(); const out = []; for (let k = 0; k < n; k++) out.push(fn.call(this)); return out; }
+  rest() { const r = this.bytes_.subarray(this.i); this.i = this.bytes_.length; return r; }
+}
+
+function frame(kind, payload) {
+  const p = payload || new Uint8Array(0);
+  const out = new Uint8Array(5 + p.length);
+  new DataView(out.buffer).setUint32(0, p.length + 1, false);
+  out[4] = kind;
+  out.set(p, 5);
+  return out;
+}
+
+/* ---------- 界面 ---------- */
+const $ = (id) => document.getElementById(id);
+const ui = {
+  dot1: $('dot1'), st1: $('st1'), server: $('server'), btnConn: $('btnConn'),
+  step1: $('step1'), step2: $('step2'), step3: $('step3'),
+  myId: $('myId'), myPwd: $('myPwd'), myServer: $('myServer'),
+  btnShare: $('btnShare'), btnPwd: $('btnPwd'), btnQuit: $('btnQuit'),
+  preview: $('preview'), shareNote: $('shareNote'),
+  peerName: $('peerName'), peerPath: $('peerPath'), peerStat: $('peerStat'),
+  btnStop: $('btnStop'), log: $('log'), dotLog: $('dotLog'),
+  dot2: $('dot2'), st2: $('st2'), dot3: $('dot3'), st3: $('st3'),
+};
+
+function log(msg, kind) {
+  const t = new Date().toTimeString().slice(0, 8);
+  const line = document.createElement('div');
+  line.innerHTML = `<b>${t}</b> ${escapeHtml(msg)}`;
+  if (kind === 'err') line.style.color = 'var(--bad)';
+  if (kind === 'ok') line.style.color = 'var(--ok)';
+  ui.log.appendChild(line);
+  ui.log.scrollTop = ui.log.scrollHeight;
+  // 日志不设上限会一直吃内存，被控方可能一挂就是几小时
+  while (ui.log.childElementCount > 300) ui.log.removeChild(ui.log.firstChild);
+}
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function setStep(n) {
+  ui.step1.classList.toggle('hide', n !== 1);
+  ui.step2.classList.toggle('hide', n !== 2);
+  ui.step3.classList.toggle('hide', n !== 3);
+}
+
+/* ---------- 状态 ---------- */
+const S = {
+  ws: null,
+  server: '',
+  myId: '',
+  myPwd: '',
+  session: 0,
+  peerName: '',
+  sharing: false,
+  stream: null,
+  timer: null,
+  lastFrameAt: 0,
+  sentFrames: 0,
+  screenW: 0,
+  screenH: 0,
+  connected: false,
+  /** 当前会话里的输入事件应该往哪儿送：'browser' 内，还是本地代理 */
+  inputSink: 'browser',
+};
+
+/* ---------- 连服务器 ---------- */
+function normalizeServer(s) {
+  s = (s || '').trim().replace(/^wss?:\/\//, '').replace(/^https?:\/\//, '').replace(/\/$/, '');
+  if (!s) return '';
+  // 用户填 IP 时补默认端口；填了端口就原样用
+  if (!/:\d+$/.test(s) && !s.includes(']')) s += ':21116';
+  return s;
+}
+
+function connect() {
+  const addr = normalizeServer(ui.server.value);
+  if (!addr) { log('先填服务器地址', 'err'); return; }
+  S.server = addr;
+  try { localStorage.setItem('qz.server', addr); } catch (e) {}
+
+  // 页面从 https 打开时必须用 wss，否则浏览器直接拒绝混合内容
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const url = `${proto}://${addr}/ws`;
+  log(`连接 ${url}`);
+  ui.btnConn.disabled = true;
+  ui.dot1.className = 'dot wait';
+
+  let ws;
+  try { ws = new WebSocket(url); } catch (e) {
+    log('地址格式不对：' + e.message, 'err');
+    ui.btnConn.disabled = false; ui.dot1.className = 'dot err';
+    return;
+  }
+  ws.binaryType = 'arraybuffer';
+  S.ws = ws;
+
+  ws.onopen = () => {
+    ui.dot1.className = 'dot on';
+    ui.st1.textContent = '已连上，正在注册…';
+    log('WebSocket 已打开', 'ok');
+    sendHello();
+  };
+  ws.onerror = () => {
+    ui.dot1.className = 'dot err';
+    ui.st1.textContent = '连接失败';
+    log('连接失败。检查：地址对不对 / 服务端有没有开 / 端口 21116 放行了没', 'err');
+    ui.btnConn.disabled = false;
+  };
+  ws.onclose = (e) => {
+    ui.dot1.className = 'dot err';
+    ui.st1.textContent = `已断开（${e.code}）`;
+    S.connected = false;
+    ui.btnConn.disabled = false;
+    log(`连接关闭 code=${e.code} reason=${e.reason || '-'}`, 'err');
+    stopSharing();
+    setStep(1);
+  };
+  ws.onmessage = (ev) => onFrame(new Uint8Array(ev.data));
+}
+
+function sendHello() {
+  const w = new Writer();
+  w.str(S.myId).str('浏览器 ' + detectBrowser()).u32(platformCode()).str('1.0.0-web');
+  S.ws.send(frame(KIND.HELLO, w.out()));
+  log('已发送注册信息');
+}
+
+function detectBrowser() {
+  const ua = navigator.userAgent;
+  if (/Edg\//.test(ua)) return 'Edge';
+  if (/Chrome\//.test(ua)) return 'Chrome';
+  if (/Firefox\//.test(ua)) return 'Firefox';
+  if (/Safari\//.test(ua)) return 'Safari';
+  return '未知浏览器';
+}
+
+/** 与 Rust 的 Platform 枚举下标一致 */
+function platformCode() {
+  return 5; // Web
+}
+
+/* ---------- 收帧 ---------- */
+function onFrame(bytes) {
+  if (bytes.length < 5) return;
+  const len = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, false);
+  if (bytes.length < 4 + len) return;
+  const kind = bytes[4];
+  const payload = bytes.subarray(5, 4 + len);
+  const r = new Reader(payload);
+
+  switch (kind) {
+    case KIND.HELLO_ACK: {
+      const ok = r.bool();
+      const reason = r.str();
+      const serverTime = r.u64();
+      // observed: Option<String>
+      const hasObs = r.u8();
+      const observed = hasObs ? r.str() : '';
+      if (!ok) {
+        log('注册被拒：' + reason, 'err');
+        return;
+      }
+      S.connected = true;
+      if (!S.myId) S.myId = randomId();
+      S.myPwd = S.myPwd || randomPwd();
+      ui.myId.textContent = S.myId;
+      ui.myPwd.textContent = S.myPwd;
+      ui.myServer.textContent = S.server + (observed ? `（对外 ${observed}）` : '');
+      ui.st2.textContent = '已上线，等待对方连接';
+      setStep(2);
+      log('注册成功，ID ' + S.myId, 'ok');
+      startHeartbeat();
+      break;
+    }
+    case KIND.INCOMING: {
+      const session = r.u64();
+      const from = r.str();
+      const fromName = r.str();
+      const fromPlatform = r.u32();
+      const askConfirm = r.bool();
+      const peerPublic = r.u8() ? r.str() : '';
+      const pwd = r.str();
+      log(`收到连接请求：${fromName || from}`);
+      handleIncoming(session, from, fromName, pwd);
+      break;
+    }
+    case KIND.ANSWER_BACK: {
+      // 自己是被控方时通常不会收到；收到说明角色搞反了，记一下不处理
+      break;
+    }
+    case KIND.CONTROL: {
+      const tag = r.u32();
+      if (tag === 0) { /* Keyframe */ }
+      break;
+    }
+    case KIND.INPUT: {
+      handleInput(r);
+      break;
+    }
+    case KIND.RELAY_GRANT: {
+      const session = r.u64();
+      const ok = r.bool();
+      const reason = r.str();
+      const relay = r.str();
+      const token = r.str();
+      if (!ok) { log('中继申请失败：' + reason, 'err'); return; }
+      log('中继已分配：' + relay);
+      ui.peerPath.textContent = '中继 ' + relay;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+function handleIncoming(session, from, fromName, pwd) {
+  const pwdOk = !S.myPwd || pwd === S.myPwd;
+  const w = new Writer();
+  w.u64(session).bool(pwdOk).str(pwdOk ? '' : '密码错误').bool(pwdOk);
+  replyAnswer(session, pwdOk, from, fromName, w);
+}
+
+function replyAnswer(session, ok, from, fromName, w) {
+  S.ws.send(frame(KIND.ANSWER, w.out()));
+  if (!ok) {
+    log('密码不对，已拒绝 ' + (fromName || from), 'err');
+    return;
+  }
+  S.session = session;
+  S.peerName = fromName || from;
+  ui.peerName.textContent = S.peerName;
+  ui.peerPath.textContent = '直连';
+  ui.st3.textContent = `${S.peerName} 正在控制这台电脑`;
+  setStep(3);
+  log('已接受 ' + S.peerName, 'ok');
+
+  if (!S.sharing) {
+    ui.st3.textContent = `${S.peerName} 已连上，但还没共享屏幕`;
+    setTimeout(() => startSharing(), 300);
+  }
+}
+
+/* ---------- 屏幕共享 ---------- */
+async function startSharing() {
+  if (S.sharing) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+    log('这个浏览器不支持屏幕共享（Firefox 需要 66+，Safari 需要 13+，且都要求 https）', 'err');
+    return;
+  }
+  ui.btnShare.disabled = true;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 15, max: 24 } },
+      audio: false,
+    });
+  } catch (e) {
+    ui.btnShare.disabled = false;
+    log('共享被取消或不允许：' + (e.name || e.message), 'err');
+    return;
+  }
+  ui.btnShare.disabled = false;
+  S.stream = stream;
+  S.sharing = true;
+  ui.preview.srcObject = stream;
+  ui.preview.style.display = 'block';
+  ui.preview.play().catch(() => {});
+  ui.btnShare.textContent = '共享中…';
+  log('开始共享屏幕', 'ok');
+
+  // 用户在浏览器自带的工具条上点「停止共享」时，这里要跟着停
+  stream.getVideoTracks().forEach((t) => {
+    t.onended = () => {
+      log('共享已停止');
+      stopSharing();
+    };
+  });
+
+  const settings = stream.getVideoTracks()[0].getSettings();
+  S.screenW = settings.width || 1920;
+  S.screenH = settings.height || 1080;
+  log(`采集分辨率 ${S.screenW}×${S.screenH}`);
+
+  startEncoder(stream);
+}
+
+function stopSharing() {
+  S.sharing = false;
+  if (S.timer) { clearInterval(S.timer); S.timer = null; }
+  if (S.stream) {
+    S.stream.getTracks().forEach((t) => t.stop());
+    S.stream = null;
+  }
+  ui.preview.style.display = 'none';
+  ui.btnShare.textContent = '开始共享屏幕';
+}
+
+/* ---------- 编码推送 ----------
+   为什么要自己做变化检测而不是每帧都推：
+   getDisplayMedia 给的是 15~30fps 的连续流，静止画面也一直在产生帧。
+   全推的话一张静态桌面也能吃掉几 Mbps，而用户根本看不出区别。
+
+   做法：把画面缩到 16×9 的灰度网格（144 个数），和上一帧比最大差值。
+   超过阈值才推一张 —— 这套"缩略图比对"在浏览器里跑一遍不到 0.1ms。
+   -------------------------------------------- */
+function startEncoder(stream) {
+  const video = document.createElement('video');
+  video.srcObject = stream;
+  video.muted = true;
+  video.playsInline = true;
+  video.play().catch(() => {});
+
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+  const probe = document.createElement('canvas');
+  probe.width = 16; probe.height = 9;
+  const pctx = probe.getContext('2d', { willReadFrequently: true });
+
+  let lastGrid = null;
+  let quality = 0.6;
+  let lastSent = 0;
+  let seq = 0;
+
+  S.timer = setInterval(() => {
+    if (!S.sharing || video.readyState < 2) return;
+    const now = performance.now();
+    // 节流到 20fps：超过这个数浏览器这边先撑不住
+    if (now - lastSent < 48) return;
+
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw || !vh) return;
+    S.screenW = vw; S.screenH = vh;
+
+    // 变化检测
+    pctx.drawImage(video, 0, 0, 16, 9);
+    const grid = pctx.getImageData(0, 0, 16, 9).data;
+    let changed = lastGrid === null;
+    if (!changed) {
+      let maxDiff = 0;
+      for (let i = 0; i < grid.length; i += 4) {
+        const d = Math.abs(grid[i] - lastGrid[i]) +
+                  Math.abs(grid[i + 1] - lastGrid[i + 1]) +
+                  Math.abs(grid[i + 2] - lastGrid[i + 2]);
+        if (d > maxDiff) maxDiff = d;
+      }
+      changed = maxDiff > 12;
+    }
+    if (!changed) return;
+    lastGrid = new Uint8ClampedArray(grid);
+
+    // 编码。长边限到 1920，再大对端也看不出，流量却翻倍
+    const scale = Math.min(1, 1920 / Math.max(vw, vh));
+    const cw = Math.round(vw * scale), ch = Math.round(vh * scale);
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw; canvas.height = ch;
+    }
+    ctx.drawImage(video, 0, 0, cw, ch);
+
+    canvas.toBlob((blob) => {
+      if (!blob || !S.ws || S.ws.readyState !== 1) return;
+      blob.arrayBuffer().then((buf) => {
+        const w = new Writer();
+        w.u32(++seq);          // seq
+        w.u32(0).u32(0);       // x, y
+        w.u32(vw).u32(vh);     // w, h（整屏，不做脏矩形）
+        w.u32(vw).u32(vh);     // screen_w, screen_h
+        w.u64(buf.byteLength); // data: Vec<u8>
+        w.bytes(new Uint8Array(buf));
+        w.bool(true);          // key
+        S.ws.send(frame(KIND.VIDEO, w.out()));
+        S.sentFrames++;
+        lastSent = performance.now();
+        ui.peerStat.textContent = `${seq} 帧 · ${Math.round(blob.size / 1024)} KB/帧`;
+      });
+    }, 'image/jpeg', quality);
+  }, 40);
+}
+
+/* ---------- 收输入 ----------
+   这一步是本页面最诚实的地方。
+
+   浏览器**没有**能注入系统级鼠标键盘的 API，也没有这个计划——
+   否则任何一个网页都能悄悄控制你的电脑。
+
+   所以：
+   - 页面内的可控元素（按钮、输入框）可以模拟点击
+   - 但桌面、别的应用、地址栏，动不了
+   - 想真正被控，需要装一个本地代理（桌面客户端本身就干这个）
+
+   这里把收到的坐标换算好、记录好，并且**明确告诉用户实际发生了什么**。
+   -------------------------------------------- */
+function handleInput(r) {
+  if (!S.session) return;
+  const tag = r.u32(); // InputKind 变体下标
+  if (tag === 0) {
+    const x = r.i32(), y = r.i32();
+    const actionTag = r.u32();
+    // MouseKind: Move=0, Down(btn)=1, Up(btn)=2, Wheel(delta)=3
+    let desc = '';
+    if (actionTag === 0) desc = '移动';
+    else if (actionTag === 1) { const btn = r.u32(); desc = '按下' + btnName(btn); }
+    else if (actionTag === 2) { const btn = r.u32(); desc = '松开' + btnName(btn); }
+    else if (actionTag === 3) { const d = r.i32(); desc = '滚轮 ' + d; }
+
+    const target = document.elementFromPoint(
+      (x / Math.max(1, S.screenW)) * window.innerWidth,
+      (y / Math.max(1, S.screenH)) * window.innerHeight
+    );
+    // 只点自己人：不给对方点浏览器 UI（地址栏、设置页）的机会
+    const safe = target && document.body.contains(target) &&
+                 !target.closest('script,style') && isSafeTarget(target);
+
+    if (actionTag === 1 && safe) {
+      // 页面内元素：用一次真实的 pointer 事件，让按钮真的响应
+      const ev = new MouseEvent('click', {
+        bubbles: true, cancelable: true,
+        clientX: (x / Math.max(1, S.screenW)) * window.innerWidth,
+        clientY: (y / Math.max(1, S.screenH)) * window.innerHeight,
+      });
+      target.dispatchEvent(ev);
+    }
+    noteInput(`鼠标${desc} (${x},${y}) → ${safe ? '页面内元素' : '桌面（浏览器无权操作）'}`);
+  } else if (tag === 1) {
+    const code = r.u32();
+    const down = r.bool();
+    noteInput(`键盘${down ? '按下' : '松开'} code=${code}（浏览器无权注入到系统）`);
+  } else if (tag === 2) {
+    const text = r.str();
+    noteInput(`输入文字「${text.slice(0, 20)}」（浏览器无权注入到系统）`);
+  }
+}
+
+function btnName(b) { return ['左键', '右键', '中键'][b] || '键'; }
+
+/** 黑名单式：不能是页面外壳的关键按钮 */
+function isSafeTarget(el) {
+  // 被控期间不允许对方点「断开」「下线」这类自己的按钮，
+  // 否则一个误点就把会话搞没了
+  return !el.closest('#btnStop,#btnQuit,#btnShare,#btnConn');
+}
+
+let lastNote = 0;
+function noteInput(msg) {
+  const now = Date.now();
+  if (now - lastNote < 800) return; // 鼠标移动一秒几十条，刷屏没意义
+  lastNote = now;
+  log(msg);
+}
+
+/* ---------- 心跳 ---------- */
+function startHeartbeat() {
+  if (S.hbTimer) clearInterval(S.hbTimer);
+  S.hbTimer = setInterval(() => {
+    if (S.ws && S.ws.readyState === 1) {
+      S.ws.send(frame(KIND.HEARTBEAT, null));
+    }
+  }, 3000);
+}
+
+/* ---------- 杂项 ---------- */
+function randomId() {
+  // 和服务端一致：9 位数字，且首位不为 0
+  let s = String(1 + Math.floor(Math.random() * 9));
+  for (let i = 0; i < 8; i++) s += String(Math.floor(Math.random() * 10));
+  return s;
+}
+
+function randomPwd() {
+  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+  let s = '';
+  const arr = new Uint8Array(8);
+  crypto.getRandomValues(arr);
+  for (const b of arr) s += chars[b % chars.length];
+  return s;
+}
+
+/* ---------- 事件绑定 ---------- */
+ui.btnConn.onclick = connect;
+ui.btnShare.onclick = startSharing;
+ui.btnPwd.onclick = () => {
+  S.myPwd = randomPwd();
+  ui.myPwd.textContent = S.myPwd;
+  log('密码已更换');
+};
+ui.btnQuit.onclick = () => {
+  if (S.ws) S.ws.close();
+  stopSharing();
+  setStep(1);
+};
+ui.btnStop.onclick = () => {
+  if (S.ws && S.session) {
+    S.ws.send(frame(KIND.BYE, null));
+  }
+  stopSharing();
+  S.session = 0;
+  ui.st2.textContent = '已断开，等待下次连接';
+  setStep(2);
+  log('已主动断开');
+};
+ui.server.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') connect();
+});
+
+// 记住上次的服务器地址
+try {
+  const saved = localStorage.getItem('qz.server');
+  if (saved) ui.server.value = saved;
+} catch (e) {}
+
+// 生成一个本机 ID 先显示着，注册成功后沿用
+S.myId = randomId();
+S.myPwd = randomPwd();
+
+log('页面已就绪。填服务器地址后点「连接服务器」。');
+if (!window.isSecureContext && location.protocol !== 'file:') {
+  log('当前不是 https，浏览器会禁止屏幕共享。请用 https 打开，或改用桌面客户端。', 'err');
+}
+</script>
+</body>
+</html>

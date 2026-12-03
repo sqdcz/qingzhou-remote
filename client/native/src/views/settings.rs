@@ -20,6 +20,10 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     server_group(ui, st);
     ui.add_space(14.0);
 
+    section_title(ui, &pal, "端口转发");
+    forward_group(ui, st);
+    ui.add_space(14.0);
+
     section_title(ui, &pal, "外观");
     appearance(ui, st);
     ui.add_space(14.0);
@@ -278,6 +282,92 @@ fn server_group(ui: &mut Ui, st: &mut State) {
         };
         text(ui.painter(), pos2(foot.left(), foot.center().y), Align2::LEFT_CENTER,
              &label, theme::FONT_SMALL, pal.text_tertiary);
+    });
+}
+
+/// 端口转发：把对方内网的某个服务映射到本机 127.0.0.1:端口。
+///
+/// 典型用法是对方机器上跑着只监听 127.0.0.1 的数据库或网页，
+/// 建一条转发后，本机就能像本地服务一样直接访问。
+fn forward_group(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
+    card_ret(ui, &pal, Margin { left: 16, right: 12, top: 10, bottom: 10 }, |ui| {
+        let w = ui.available_width();
+        let (head, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
+        {
+            let p = ui.painter();
+            text(p, pos2(head.left(), head.center().y), Align2::LEFT_CENTER,
+                 "端口转发", theme::FONT_CARD_TITLE, pal.text);
+            let n = st.forwards.len();
+            text(p, pos2(head.right(), head.center().y), Align2::RIGHT_CENTER,
+                 if n == 0 { "未启用" } else { "运行中" },
+                 theme::FONT_SMALL,
+                 if n == 0 { pal.text_tertiary } else { pal.success });
+        }
+        let (desc, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
+        text(ui.painter(), pos2(desc.left(), desc.center().y), Align2::LEFT_CENTER,
+             "把对方机器上的服务搬到本机：本机 127.0.0.1:端口 → 对方 主机:端口。只接受 IP，会话断开即失效",
+             theme::FONT_SMALL, pal.text_tertiary);
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            let row_w = ui.available_width();
+            let add_w = 72.0;
+            let gap = 8.0;
+            let l_w = 76.0;
+            let t_w = (row_w - add_w - gap * 2.0 - l_w).max(90.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut st.fwd_target_edit)
+                    .id(egui::Id::new("fwd-target"))
+                    .hint_text("对方 IP:端口，如 10.0.0.5:3306")
+                    .desired_width(t_w)
+                    .margin(Margin::symmetric(10, 8)),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut st.fwd_local_edit)
+                    .id(egui::Id::new("fwd-local"))
+                    .hint_text("本机端口")
+                    .desired_width(l_w)
+                    .margin(Margin::symmetric(10, 8)),
+            );
+            if button(ui, &pal, "添加", BtnKind::Primary, vec2(add_w, 32.0)).clicked() {
+                st.fwd_add = true;
+            }
+        });
+
+        if let Some((msg, ok)) = st.fwd_msg.clone() {
+            ui.add_space(4.0);
+            let (r, _) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
+            text(ui.painter(), pos2(r.left(), r.center().y), Align2::LEFT_CENTER,
+                 &msg, theme::FONT_SMALL,
+                 if ok { pal.success } else { pal.danger });
+        }
+
+        // 已有转发列表
+        let rows = st.forwards.clone();
+        if !rows.is_empty() {
+            ui.add_space(6.0);
+            for f in rows.iter() {
+                let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(r, egui::CornerRadius::same(5), pal.bg);
+                let label = format!("本机 127.0.0.1:{}  →  {}", f.local_port, f.remote);
+                text(p, pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER,
+                     &label, theme::FONT_SMALL, pal.text);
+                text(p, pos2(r.right() - 66.0, r.center().y), Align2::RIGHT_CENTER,
+                     &format!("{} 连接", f.conns), theme::FONT_TINY, pal.text_tertiary);
+                let del = Rect::from_min_size(pos2(r.right() - 56.0, r.center().y - 11.0), vec2(46.0, 22.0));
+                let dr = ui.interact(del, ui.id().with(("fwd-del", f.ch)), Sense::click());
+                if dr.hovered() {
+                    p.rect_filled(del, egui::CornerRadius::same(5), pal.bg_hover);
+                }
+                text(p, del.center(), Align2::CENTER_CENTER, "删除", theme::FONT_TINY,
+                     if dr.hovered() { pal.danger } else { pal.text_tertiary });
+                if dr.clicked() {
+                    st.fwd_remove = Some(f.ch);
+                }
+            }
+        }
     });
 }
 

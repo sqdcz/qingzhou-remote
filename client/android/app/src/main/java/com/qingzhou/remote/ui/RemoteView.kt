@@ -49,10 +49,60 @@ class RemoteView(context: Context) : View(context) {
 
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
 
-    /** 本地缩放：1 = 铺满（fit） */
+    /** 显示模式：FILL=按宽度铺满（默认，消除大黑边），FIT=整屏装下（可能留黑边） */
+    enum class FitMode { FILL, FIT }
+    var fitMode = FitMode.FILL
+        private set
+
+    fun cycleFitMode(): FitMode {
+        fitMode = if (fitMode == FitMode.FILL) FitMode.FIT else FitMode.FILL
+        panX = 0f
+        panY = 0f
+        invalidate()
+        return fitMode
+    }
+
+    /** 供控制板按钮调用：在当前指针位置发一次鼠标按键。button: 0=左 1=右 2=中 */
+    fun clickButton(button: Int) {
+        try {
+            val (rx, ry) = toRemote(lastX, lastY)
+            NativeBridge.nativePointer(engine.handle(), rx, ry, 1, button, 0)  // Down
+            NativeBridge.nativePointer(engine.handle(), rx, ry, 2, button, 0)  // Up
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 供控制板滚轮按钮调用：滚动一格。dir: 1=向上 -1=向下 */
+    fun scroll(dir: Int) {
+        try {
+            val (rx, ry) = toRemote(lastX, lastY)
+            NativeBridge.nativePointer(engine.handle(), rx, ry, 3, 0, dir)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 本地缩放：1 = 刚铺满 */
     private var zoom = 1f
     private var panX = 0f
     private var panY = 0f
+
+    /**
+     * 画面变换参数。FILL 用 max(宽比, 高比) 保证铺满（多余部分裁掉，可双指平移看）；
+     * FIT 用 min 保证整屏可见（可能留黑边）。触摸映射必须和绘制用同一套参数。
+     */
+    private fun transform(bmp: Bitmap): FloatArray {
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        val bw = bmp.width.toFloat()
+        val bh = bmp.height.toFloat()
+        val base = if (fitMode == FitMode.FILL) max(vw / bw, vh / bh) else min(vw / bw, vh / bh)
+        val s = base * zoom
+        val dw = bw * s
+        val dh = bh * s
+        val left = (vw - dw) / 2f + panX
+        val top = (vh - dh) / 2f + panY
+        return floatArrayOf(s, left, top, dw, dh)
+    }
 
     private var looping = false
     private val frameCb = object : Choreographer.FrameCallback {
@@ -139,17 +189,15 @@ class RemoteView(context: Context) : View(context) {
             canvas.drawColor(Color.BLACK)
             return
         }
-        val vw = width.toFloat()
-        val vh = height.toFloat()
-        if (vw <= 0f || vh <= 0f) return
+        if (width <= 0 || height <= 0) return
 
-        // fit：等比缩放到刚好装下
-        val base = min(vw / bmp.width, vh / bmp.height)
-        val s = base * zoom
-        val dw = bmp.width * s
-        val dh = bmp.height * s
-        val left = (vw - dw) / 2f + panX
-        val top = (vh - dh) / 2f + panY
+        // 绘制和触摸映射共用 transform，绝不各算一套（否则点了偏）
+        val t = transform(bmp)
+        val s = t[0]
+        val left = t[1]
+        val top = t[2]
+        val dw = t[3]
+        val dh = t[4]
 
         canvas.drawColor(Color.BLACK)
         canvas.drawBitmap(bmp, null, RectF(left, top, left + dw, top + dh), paint)
@@ -160,7 +208,6 @@ class RemoteView(context: Context) : View(context) {
     private var downAt = 0L
     private var downX = 0f
     private var downY = 0f
-    private var sentDown = false
 
     // 双指缩放
     private var pinchDist = 0f
@@ -170,14 +217,10 @@ class RemoteView(context: Context) : View(context) {
 
     private fun toRemote(x: Float, y: Float): Pair<Int, Int> {
         val bmp = screen ?: return 0 to 0
-        val vw = width.toFloat()
-        val vh = height.toFloat()
-        val base = min(vw / bmp.width, vh / bmp.height)
-        val s = base * zoom
-        val dw = bmp.width * s
-        val dh = bmp.height * s
-        val left = (vw - dw) / 2f + panX
-        val top = (vh - dh) / 2f + panY
+        val t = transform(bmp)
+        val s = t[0]
+        val left = t[1]
+        val top = t[2]
         val rx = ((x - left) / s).coerceIn(0f, bmp.width - 1f)
         val ry = ((y - top) / s).coerceIn(0f, bmp.height - 1f)
         return rx.toInt() to ry.toInt()
@@ -194,29 +237,45 @@ class RemoteView(context: Context) : View(context) {
     private var lastX = 0f
     private var lastY = 0f
 
+    /**
+     * 触控板语义（这是手机上远控的正确手感）：
+     *   · 单指滑动 = 移动鼠标，不按任何键
+     *   · 轻点（短、不动）= 左键单击
+     *   · 长按（≥420ms、不动）= 右键单击
+     *   · 双指上下滑 = 滚轮（不是缩放！滚轮在远控里比缩放常用得多）
+     *   · 双指捏合 = 缩放画面，双指平移 = 移动画面
+     *
+     * 之前的问题：ACTION_DOWN 就发左键 Down，导致想移动鼠标时
+     * 一按下去就点了左键，拖选、移动全乱——用户觉得"控制不了"。
+     */
+    private var touching = false
+    private var moved = false          // 本次触摸是否已经移动（区分点击与滑动）
+    private var pinching = false       // 双指是否捏合/平移（而非滚动）
+
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val pointers = e.pointerCount
 
+        // 双指：捏合缩放/平移，或上下滑滚动
         if (pointers >= 2) {
-            // 双指：本地缩放 + 平移。若之前单指按下过，先补一个抬起，避免远端卡在按下状态
-            if (sentDown) {
-                send(2)
-                sentDown = false
-            }
+            if (touching) { touching = false; moved = false }
             when (e.actionMasked) {
-                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_MOVE -> {
-                    val d = hypot(
-                        e.getX(0) - e.getX(1),
-                        e.getY(0) - e.getY(1)
-                    )
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    val d = hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1))
+                    pinchDist = d
+                    pinchCx = (e.getX(0) + e.getX(1)) / 2f
+                    pinchCy = (e.getY(0) + e.getY(1)) / 2f
+                    zoomStart = zoom
+                    scrollStartY = pinchCy
+                    scrollAcc = 0
+                    pinching = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val d = hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1))
                     val cx = (e.getX(0) + e.getX(1)) / 2f
                     val cy = (e.getY(0) + e.getY(1)) / 2f
-                    if (e.actionMasked == MotionEvent.ACTION_POINTER_DOWN || pinchDist == 0f) {
-                        pinchDist = d
-                        pinchCx = cx
-                        pinchCy = cy
-                        zoomStart = zoom
-                    } else {
+                    // 距离变化超过 12px 才算捏合缩放；否则当滚动
+                    if (kotlin.math.abs(d - pinchDist) > 12f) {
+                        pinching = true
                         if (pinchDist > 1f) {
                             zoom = (zoomStart * (d / pinchDist)).coerceIn(0.5f, 6f)
                         }
@@ -224,8 +283,17 @@ class RemoteView(context: Context) : View(context) {
                         panY += cy - pinchCy
                         pinchCx = cx
                         pinchCy = cy
+                        pinchDist = d
+                        invalidate()
+                    } else {
+                        // 双指整体上下滑 = 滚轮。滑得越远，增量越大
+                        val dy = cy - scrollStartY
+                        val step = (dy / 24f).toInt()
+                        if (step != scrollAcc) {
+                            send(3, 0, -(step - scrollAcc))   // 3 = Wheel
+                            scrollAcc = step
+                        }
                     }
-                    invalidate()
                 }
                 MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     pinchDist = 0f
@@ -241,35 +309,46 @@ class RemoteView(context: Context) : View(context) {
                 downAt = SystemClock.uptimeMillis()
                 downX = e.x
                 downY = e.y
-                send(0)          // Move
-                send(1)          // Down
-                sentDown = true
+                touching = true
+                moved = false
+                // 关键：按下时只移动鼠标，绝不发按键
+                send(0)
             }
             MotionEvent.ACTION_MOVE -> {
-                if (sentDown) send(0)
+                if (touching) {
+                    if (abs(e.x - downX) + abs(e.y - downY) > 8f) moved = true
+                    if (moved) send(0)   // 滑动=移动鼠标，不按键
+                }
             }
             MotionEvent.ACTION_UP -> {
-                if (sentDown) {
-                    send(2)      // Up
-                    sentDown = false
-                    // 长按 = 右键：按住超过 500ms 且几乎没移动
+                if (touching) {
+                    touching = false
                     val held = SystemClock.uptimeMillis() - downAt
-                    val moved = abs(e.x - downX) + abs(e.y - downY)
-                    if (held >= 500 && moved < 20f) {
-                        send(1, 1)   // 右键 Down
-                        send(2, 1)   // 右键 Up
+                    if (!moved) {
+                        // 没移动：按停留时长区分左键 / 右键
+                        send(0)   // 先把指针放到点击位置
+                        if (held >= 420L) {
+                            send(1, 1)   // 右键 Down
+                            send(2, 1)   // 右键 Up
+                        } else {
+                            send(1)      // 左键 Down
+                            send(2)      // 左键 Up
+                        }
                     }
+                    // 移动过的话，鼠标已经在 MOVE 里到位了，这里不按键
                 }
             }
             MotionEvent.ACTION_CANCEL -> {
-                if (sentDown) {
-                    send(2)
-                    sentDown = false
-                }
+                touching = false
+                moved = false
             }
         }
         return true
     }
+
+    // 双指滚动累计量
+    private var scrollStartY = 0f
+    private var scrollAcc = 0
 
     private fun hypot(dx: Float, dy: Float): Float {
         val a = max(abs(dx), abs(dy))
@@ -288,12 +367,10 @@ class RemoteView(context: Context) : View(context) {
         val vw = width.toFloat()
         val vh = height.toFloat()
         if (vw <= 0f || vh <= 0f) return null
-        val base = min(vw / bmp.width, vh / bmp.height)
-        val s = base * zoom
-        val dw = bmp.width * s
-        val dh = bmp.height * s
-        val left = (vw - dw) / 2f + panX
-        val top = (vh - dh) / 2f + panY
+        val t = transform(bmp)
+        val s = t[0]
+        val left = t[1]
+        val top = t[2]
         val x0 = ((0f - left) / s).coerceIn(0f, bmp.width - 1f)
         val y0 = ((0f - top) / s).coerceIn(0f, bmp.height - 1f)
         val x1 = ((vw - left) / s).coerceIn(0f, bmp.width.toFloat())

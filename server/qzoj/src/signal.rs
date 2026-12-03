@@ -460,16 +460,32 @@ impl Signal {
 
     fn grant_relay(&self, from: &str, req: RelayRequest) -> Result<(), String> {
         let token = crate::make_relay_token(&self.cfg.secret, req.session);
+        let relay = format!("{}:{}", self.cfg.public_host, self.cfg.relay_port);
+        // 主控端：initiator = true
         let grant = RelayGrant {
             session: req.session,
             ok: true,
             reason: String::new(),
-            relay: format!("{}:{}", self.cfg.public_host, self.cfg.relay_port),
-            token,
+            relay: relay.clone(),
+            token: token.clone(),
+            as_host: false,
         };
         self.send_to(from, Kind::RelayGrant, &grant);
-        log::info(&format!("为会话 {} 分配中继（{from}）", req.session));
-        log::debug(&format!("  中继目标：{}", req.target));
+        // 被控端：必须也通知它来配对（initiator = false）。
+        // 少了这一步，跨网直连失败时主控连上中继只会干等，被控端根本不来。
+        let grant_host = RelayGrant {
+            session: req.session,
+            ok: true,
+            reason: String::new(),
+            relay,
+            token,
+            as_host: true,
+        };
+        self.send_to(&req.target, Kind::RelayGrant, &grant_host);
+        log::info(&format!(
+            "为会话 {} 分配中继：主控 {from} + 被控 {}",
+            req.session, req.target
+        ));
         Ok(())
     }
 

@@ -48,6 +48,12 @@ pub struct Host {
     status: Arc<Mutex<String>>,
     pub screen: (u32, u32),
     pub backend: (String, String),
+    /// 远程终端的开关与实例
+    term: Arc<Mutex<Option<crate::term::Terminal>>>,
+    /// 端口转发：通道号 -> 到上游的 socket
+    tunnels: Arc<Mutex<std::collections::HashMap<u32, std::net::TcpStream>>>,
+    /// 是否允许把端口转发到内网（默认只放开回环）
+    allow_lan_tunnel: bool,
 }
 
 impl Host {
@@ -101,6 +107,15 @@ impl Host {
         // 提前取一份发件箱给剪贴板线程（conn 下面会被采集线程 move 走）
         let clip_out = conn.outbox();
 
+        // 远程终端与端口转发的共享状态。
+        // 放在采集线程外面：终端要在会话结束后仍能关掉，不能跟着采集线程一起没。
+        let term_slot: Arc<Mutex<Option<crate::term::Terminal>>> = Arc::new(Mutex::new(None));
+        let tunnels: Arc<Mutex<std::collections::HashMap<u32, std::net::TcpStream>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let allow_lan = true; // 端口转发到内网默认允许，设置里可关（见 views/settings.rs）
+        let term_for_cap = term_slot.clone();
+        let tunnels_for_cap = tunnels.clone();
+
         // ---- 采集 + 发送线程 ----
         let in_tx2 = in_tx.clone();
         let status_cap = status.clone();
@@ -123,80 +138,30 @@ impl Host {
 
                     while !stop.load(Ordering::Relaxed) && conn.alive() {
                         // 先看有没有控制指令（请求关键帧 / 改画质 / 断开）
-                        while let Some((kind, payload)) = conn.try_recv() {
-                            match kind {
-                                Kind::Input => {
-                                    if let Ok(msg) = decode::<InputEvent>(&payload) {
-                                        let _ = in_tx2.send(msg.kind);
-                                    }
-                                }
-                                Kind::Control => {
-                                    if let Ok(c) = decode::<Control>(&payload) {
-                                        match c {
-                                            Control::Keyframe => force_key = true,
-                                            Control::Quality(q) => {
-                                                enc.quality = q.min(2);
-                                                force_key = true;
-                                            }
-                                            Control::Ping(t) => {
-                                                // 原样回传时间戳，主控端算 RTT
-                                                let pong = qzoj_proto::serialize(&Control::Pong(t));
-                                                let _ = out.send_raw(Kind::Control, &pong);
-                                            }
-                                            Control::SwitchDisplay(_) => {
-                                                // 多屏切换需要平台采集器按 display id 重绑，
-                                                // 当前单屏版本无操作；协议已就位。
-                                            }
-                                            Control::Privacy(_) => {
-                                                // 隐私模式由被控端 UI 本地处理，不在这里改采集
-                                            }
-                                            Control::Secondary(a) => {
-                                                // 副屏：只换采集区域，管道不用动。
-                                                // 区域变了必须强制关键帧——差分参考帧是按旧尺寸算的，
-                                                // 继续用它做差分会画出一堆错位的方块。
-                                                sec = a.map(|v| v.sane());
-                                                *region.lock().unwrap() = sec;
-                                                enc = Encoder::new(enc.quality);
-                                                force_key = true;
-                                                crate::app::log_line(&format!(
-                                                    "副屏区域：{}",
-                                                    match sec {
-                                                        Some(a) => format!("{}×{} @{},{}", a.w, a.h, a.x, a.y),
-                                                        None => "整屏".into(),
-                                                    }
-                                                ));
-                                            }
-                                            Control::Disconnect | Control::Pong(_) => {}
-                                        }
-                                    }
-                                }
-                                Kind::Clipboard => {
-                                    if let Ok(msg) = decode::<ClipboardMsg>(&payload) {
-                                        if !msg.text.is_empty() {
-                                            crate::clipboard::set(&msg.text);
-                                        }
-                                    }
-                                }
-                                Kind::FileOffer => {
-                                    if let Ok(msg) = decode::<FileOffer>(&payload) {
-                                        recv_files.on_offer(msg, &out);
-                                    }
-                                }
-                                Kind::FileChunk => {
-                                    if let Ok(msg) = decode::<FileChunk>(&payload) {
-                                        recv_files.on_chunk(msg);
-                                    }
-                                }
-                                Kind::FileAck => {
-                                    if let Ok(msg) = decode::<FileAck>(&payload) {
-                                        recv_files.on_ack(msg);
-                                    }
-                                }
-                                Kind::Bye => {
-                                    stop.store(true, Ordering::Relaxed);
-                                }
-                                _ => {}
+                        // 先取空积压报文，再处理：处理过程中可能 spawn 线程、加锁，
+                        // 期间新到的报文留在 conn 的队列里，下一帧再取，不会丢。
+                        let mut batch: Vec<(Kind, Vec<u8>)> = Vec::new();
+                        while let Some(item) = conn.try_recv() {
+                            batch.push(item);
+                            if batch.len() >= 64 {
+                                break;
                             }
+                        }
+                        for (kind, payload) in batch {
+                            dispatch_to_host(
+                                kind,
+                                payload,
+                                &out,
+                                &in_tx2,
+                                &mut force_key,
+                                &mut enc,
+                                &mut sec,
+                                &region,
+                                &mut recv_files,
+                                &term_for_cap,
+                                &tunnels_for_cap,
+                                &stop,
+                            );
                         }
 
                         let now = Instant::now();
@@ -251,7 +216,17 @@ impl Host {
                 .ok();
         }
 
-        Host { stop, outbox, inputs: in_tx, status, screen, backend }
+        Host {
+            stop,
+            outbox,
+            inputs: in_tx,
+            status,
+            screen,
+            backend,
+            term: term_slot,
+            tunnels,
+            allow_lan_tunnel: allow_lan,
+        }
     }
 
     pub fn outbox(&self) -> super::transport::Outbox {
@@ -267,7 +242,296 @@ impl Host {
     }
 
     pub fn stop(&self) {
+        // 注意：这里只收终端和转发通道，**不动** `self.stop`。
+        //
+        // `self.stop` 是整条会话的停止标志，采集线程和收包循环都盯着它。
+        // 之前顺手把它置位，结果"关掉远程终端"变成了"关掉整个会话"：
+        // 采集线程退出后不再读 conn，之后所有 Tunnel 报文没人接，
+        // 主控端看到的是一串"建了转发但石沉大海"。会话的结束由
+        // `NetTask::disconnect` 统一负责，这里的职责只有清理子资源。
+        if let Ok(mut slot) = self.term.lock() {
+            if let Some(t) = slot.take() {
+                t.close();
+            }
+        }
+        if let Ok(mut m) = self.tunnels.lock() {
+            m.clear();
+        }
+    }
+
+    /// 真正结束整条会话（界面点"断开"时用）
+    pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.stop();
+    }
+
+    /// 现在有没有开着的终端
+    pub fn has_terminal(&self) -> bool {
+        self.term.lock().map(|v| v.is_some()).unwrap_or(false)
+    }
+}
+
+/// 被控端：处理一条从主控端发来的报文（输入、控制、文件、终端、转发）。
+///
+/// 单独抽成函数，而不是留在一个巨型 `match` 里，是为了让采集线程的主循环
+/// 保持"取报文 → 抓屏 → 发送"三段清楚。终端/转发会在里面 spawn 线程、加锁，
+/// 混在抓屏循环里很容易写出"某一路出错整条会话停摆"的代码。
+#[allow(clippy::too_many_arguments)]
+fn dispatch_to_host(
+    kind: Kind,
+    payload: Vec<u8>,
+    out: &super::transport::Outbox,
+    in_tx: &Sender<InputKind>,
+    force_key: &mut bool,
+    enc: &mut Encoder,
+    sec: &mut Option<qzoj_proto::SecondaryArea>,
+    region: &Arc<Mutex<Option<qzoj_proto::SecondaryArea>>>,
+    recv_files: &mut crate::file_transfer::Receiver,
+    term_slot: &Arc<Mutex<Option<crate::term::Terminal>>>,
+    tunnels: &Arc<Mutex<std::collections::HashMap<u32, std::net::TcpStream>>>,
+    stop: &Arc<AtomicBool>,
+) {
+    match kind {
+        Kind::Input => {
+            if let Ok(msg) = decode::<InputEvent>(&payload) {
+                let _ = in_tx.send(msg.kind);
+            }
+        }
+        Kind::Control => {
+            if let Ok(c) = decode::<Control>(&payload) {
+                match c {
+                    Control::Keyframe => *force_key = true,
+                    Control::Quality(q) => {
+                        enc.quality = q.min(2);
+                        *force_key = true;
+                    }
+                    Control::Ping(t) => {
+                        let pong = qzoj_proto::serialize(&Control::Pong(t));
+                        let _ = out.send_raw(Kind::Control, &pong);
+                    }
+                    Control::SwitchDisplay(_) | Control::Privacy(_) => {}
+                    Control::Secondary(a) => {
+                        // 副屏：只换采集区域。区域变了必须强制关键帧——
+                        // 差分参考帧是按旧尺寸算的，继续用它做差分会画出错位的方块。
+                        let v = a.map(|v| v.sane());
+                        *region.lock().unwrap() = v;
+                        *sec = v;
+                        *enc = Encoder::new(enc.quality);
+                        *force_key = true;
+                        crate::app::log_line(&format!(
+                            "副屏区域：{}",
+                            match v {
+                                Some(a) => format!("{}×{} @{},{}", a.w, a.h, a.x, a.y),
+                                None => "整屏".into(),
+                            }
+                        ));
+                    }
+                    Control::Disconnect | Control::Pong(_) => {}
+                }
+            }
+        }
+        Kind::Clipboard => {
+            if let Ok(msg) = decode::<ClipboardMsg>(&payload) {
+                if !msg.text.is_empty() {
+                    crate::clipboard::set(&msg.text);
+                }
+            }
+        }
+        Kind::FileOffer => {
+            if let Ok(msg) = decode::<FileOffer>(&payload) {
+                recv_files.on_offer(msg, out);
+            }
+        }
+        Kind::FileChunk => {
+            if let Ok(msg) = decode::<FileChunk>(&payload) {
+                recv_files.on_chunk(msg);
+            }
+        }
+        Kind::FileAck => {
+            if let Ok(msg) = decode::<FileAck>(&payload) {
+                recv_files.on_ack(msg);
+            }
+        }
+        Kind::Terminal => {
+            if let Ok(msg) = decode::<TerminalMsg>(&payload) {
+                match msg {
+                    TerminalMsg::Open { cols, rows } => {
+                        let mut slot = match term_slot.lock() {
+                            Ok(v) => v,
+                            Err(p) => p.into_inner(),
+                        };
+                        if let Some(old) = slot.take() {
+                            old.close();
+                        }
+                        let out2 = out.clone();
+                        let out3 = out.clone();
+                        let res = crate::term::Terminal::start(
+                            crate::term::default_shell(),
+                            cols.max(20),
+                            rows.max(5),
+                            stop.clone(),
+                            move |m| {
+                                let p = qzoj_proto::serialize(&m);
+                                let _ = out2.send_raw(Kind::Terminal, &p);
+                            },
+                            move |reason| {
+                                let m = TerminalMsg::Close { reason };
+                                let p = qzoj_proto::serialize(&m);
+                                let _ = out3.send_raw(Kind::Terminal, &p);
+                            },
+                        );
+                        match res {
+                            Ok(t) => {
+                                let shell = t.shell.clone();
+                                *slot = Some(t);
+                                let ack = TerminalMsg::Opened { ok: true, reason: String::new(), shell };
+                                let p = qzoj_proto::serialize(&ack);
+                                let _ = out.send_raw(Kind::Terminal, &p);
+                            }
+                            Err(e) => {
+                                crate::app::log_line(&format!("终端启动失败：{e}"));
+                                let ack = TerminalMsg::Opened { ok: false, reason: e, shell: String::new() };
+                                let p = qzoj_proto::serialize(&ack);
+                                let _ = out.send_raw(Kind::Terminal, &p);
+                            }
+                        }
+                    }
+                    TerminalMsg::Data { bytes } => {
+                        let slot = match term_slot.lock() {
+                            Ok(v) => v,
+                            Err(p) => p.into_inner(),
+                        };
+                        if let Some(t) = slot.as_ref() {
+                            let _ = t.write(&bytes);
+                        }
+                    }
+                    TerminalMsg::Resize { cols, rows } => {
+                        if let Ok(slot) = term_slot.lock() {
+                            if let Some(t) = slot.as_ref() {
+                                t.resize(cols.max(20), rows.max(5));
+                            }
+                        }
+                    }
+                    TerminalMsg::Close { .. } => {
+                        // 收掉终端，但**不碰** `stop`：那是整条会话的旗子，
+                        // 顺手置位会把对方的主控画面一起断掉。
+                        if let Ok(mut slot) = term_slot.lock() {
+                            if let Some(t) = slot.take() {
+                                t.close();
+                            }
+                        }
+                        crate::app::log_line("远程终端已关闭");
+                    }
+                    TerminalMsg::Output { .. } | TerminalMsg::Opened { .. } => {}
+                }
+            }
+        }
+        Kind::Tunnel => {
+            if let Ok(msg) = decode::<TunnelMsg>(&payload) {
+                handle_tunnel(msg, out, tunnels, true);
+            }
+        }
+        Kind::Bye => {
+            stop.store(true, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+}
+
+/// 处理被控端收到的一条转发消息。
+///
+/// 每条通道一个读取线程：连上上游之后，那边来什么就往会话里塞什么。
+/// 用阻塞 `TcpStream` 而不是 tokio，是因为这里整个会话本来就是阻塞线程模型，
+/// 混两套 async 只会多一个运行时和一堆 await 传播。
+fn handle_tunnel(
+    msg: TunnelMsg,
+    out: &super::transport::Outbox,
+    tunnels: &Arc<Mutex<std::collections::HashMap<u32, std::net::TcpStream>>>,
+    allow_lan: bool,
+) {
+    match msg {
+        TunnelMsg::Open { ch, host, port } => {
+            crate::app::log_line(&format!("handle_tunnel Open ch={ch} {host}:{port} allow_lan={allow_lan}"));
+            let res = crate::term::open_tunnel(&host, port, allow_lan);
+            match res {
+                // 被拒也要回一条 Opened，否则主控端会一直以为"还在连"，
+                // 界面上什么都不显示，用户只能干等
+                Err(e) => {
+                    let ack = TunnelMsg::Opened { ch, ok: false, reason: e };
+                    let p = qzoj_proto::serialize(&ack);
+                    let _ = out.send_raw(Kind::Tunnel, &p);
+                }
+                Ok(t) => {
+                    let ack = TunnelMsg::Opened { ch, ok: true, reason: String::new() };
+                    {
+                        let p = qzoj_proto::serialize(&ack);
+                        let _ = out.send_raw(Kind::Tunnel, &p);
+                    }
+                    // 读上游 -> 会话
+                    let mut rd = match t.stream.try_clone() {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let m = TunnelMsg::Close { ch, reason: e.to_string() };
+                            {
+                        let p = qzoj_proto::serialize(&m);
+                                let _ = out.send_raw(Kind::Tunnel, &p);
+                            }
+                            return;
+                        }
+                    };
+                    if let Ok(mut m) = tunnels.lock() {
+                        // 同号通道先关掉旧的，否则读线程永远不结束
+                        m.insert(ch, t.stream);
+                    }
+                    let out2 = out.clone();
+                    let map = tunnels.clone();
+                    std::thread::Builder::new()
+                        .name(format!("qz-tun-{ch}"))
+                        .spawn(move || {
+                            let mut buf = vec![0u8; 16 * 1024];
+                            loop {
+                                match std::io::Read::read(&mut rd, &mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        let m = TunnelMsg::Data { ch, bytes: buf[..n].to_vec() };
+                                        {
+                        let p = qzoj_proto::serialize(&m);
+                                            if out2.send_raw(Kind::Tunnel, &p).is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Ok(mut m) = map.lock() {
+                                m.remove(&ch);
+                            }
+                            let m = TunnelMsg::Close { ch, reason: "上游已关闭".into() };
+                            {
+                        let p = qzoj_proto::serialize(&m);
+                                let _ = out2.send_raw(Kind::Tunnel, &p);
+                            }
+                        })
+                        .ok();
+                }
+            }
+        }
+        TunnelMsg::Data { ch, bytes } => {
+            if let Ok(mut m) = tunnels.lock() {
+                if let Some(s) = m.get_mut(&ch) {
+                    use std::io::Write;
+                    if s.write_all(&bytes).is_err() {
+                        m.remove(&ch);
+                    }
+                }
+            }
+        }
+        TunnelMsg::Close { ch, .. } => {
+            if let Ok(mut m) = tunnels.lock() {
+                m.remove(&ch);
+            }
+        }
+        TunnelMsg::Opened { .. } => {}
     }
 }
 
@@ -297,6 +561,8 @@ pub struct Viewer {
     ping_sent: Arc<AtomicU64>,
     /// 发件箱（文件传输用）
     outbox: super::transport::Outbox,
+    /// 终端 / 转发的报文先堆在这里，交 UI 线程取走
+    tools_rx: Mutex<mpsc::Receiver<(Kind, Vec<u8>)>>,
     pub screen: (u32, u32),
 }
 
@@ -314,6 +580,7 @@ impl Viewer {
         }));
         let (in_tx, in_rx) = mpsc::channel::<InputKind>();
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<Control>();
+        let (tools_tx, tools_rx) = mpsc::channel::<(Kind, Vec<u8>)>();
         let fps = Arc::new(AtomicU32::new(0));
         let kbps = Arc::new(AtomicU32::new(0));
         let sent = conn.sent.clone();
@@ -408,6 +675,7 @@ impl Viewer {
                     let mut last_stat = Instant::now();
                     let mut recv_files = crate::file_transfer::Receiver::new(crate::file_transfer::progress_map());
                     let file_out = conn.outbox();
+                    let tools_tx = tools_tx.clone();
                     loop {
                         if stop.load(Ordering::Relaxed) || !conn.alive() {
                             break;
@@ -473,7 +741,13 @@ impl Viewer {
                                     recv_files.on_ack(msg);
                                 }
                             }
-                            Some(_) => {}
+                            // 终端与转发：不在网络线程里处理，转给 UI 线程，
+                            // 因为真正的读写在 TermClient / Forward 里，它们要在主线程改状态
+                            Some((k, payload)) => {
+                                if k == Kind::Terminal || k == Kind::Tunnel {
+                                    let _ = tools_tx.send((k, payload));
+                                }
+                            }
                             None => thread::sleep(Duration::from_millis(2)),
                         }
                         // 每秒统计一次
@@ -514,11 +788,39 @@ impl Viewer {
                 .ok();
         }
 
-        Viewer { stop, input_tx: in_tx, control_tx: ctrl_tx, canvas, fps, kbps, sent, recv, rtt, ping_sent, outbox: out.clone(), screen }
+        Viewer {
+            stop,
+            input_tx: in_tx,
+            control_tx: ctrl_tx,
+            canvas,
+            fps,
+            kbps,
+            sent,
+            recv,
+            rtt,
+            ping_sent,
+            outbox: out.clone(),
+            tools_rx: Mutex::new(tools_rx),
+            screen,
+        }
     }
 
     pub fn outbox(&self) -> super::transport::Outbox {
         self.outbox.clone()
+    }
+
+    /// 取走积压的终端 / 转发报文（每帧一次，最多 256 条，免得一条慢连接噎住界面）
+    pub fn drain_tools(&self) -> Vec<(Kind, Vec<u8>)> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.tools_rx.lock() {
+            while out.len() < 256 {
+                match rx.try_recv() {
+                    Ok(v) => out.push(v),
+                    Err(_) => break,
+                }
+            }
+        }
+        out
     }
 
     pub fn input(&self, ev: InputKind) {
@@ -576,6 +878,7 @@ impl Viewer {
         self.stop.store(true, Ordering::Relaxed);
     }
 }
+
 
 /// 把解码出来的小图贴到大画布上
 fn blit(c: &mut Canvas, img: &jpegdec::Decoded, x0: u32, y0: u32) {

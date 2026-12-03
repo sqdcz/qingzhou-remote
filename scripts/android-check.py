@@ -122,6 +122,39 @@ def main():
         px = open(paths, encoding="utf-8").read()
         check("file_paths 覆盖外部私有目录", "external-files-path" in px)
 
+    # 安卓收文件必须落系统「下载」，而不是只躺在 App 私有目录里。
+    # Android 10+ 分区存储下直接写路径会失败（EACCES），必须走 MediaStore；
+    # 这条路径错了不会在构建期报错，只会运行时静默失败，所以在这里盯住。
+    dl = os.path.join(AND, "app/src/main/java/com/qingzhou/remote/core/Downloads.kt")
+    dl_ok = os.path.exists(dl)
+    check("Downloads.kt 存在", dl_ok)
+    if dl_ok:
+        d = open(dl, encoding="utf-8").read()
+        check("走 MediaStore 写公共下载", "MediaStore.Downloads.EXTERNAL_CONTENT_URI" in d)
+        check("声明 RELATIVE_PATH=Downloads", "DIRECTORY_DOWNLOADS" in d)
+        check("用 IS_PENDING 避免半个文件可见", "IS_PENDING" in d)
+        check("旧版本走公共目录兜底", "getExternalStoragePublicDirectory" in d)
+        check("有 MIME 推断", "fun guessMime" in d)
+    app = open(os.path.join(AND, "app/src/main/java/com/qingzhou/remote/ui/App.kt"), encoding="utf-8").read()
+    check("收完调用 Downloads.saveToPublic", "saveToPublic(" in app)
+
+    # 本轮：画面黑边、假成功、控制完善、假直连自动切中继。
+    # 这些都是「构建能过、运行时才暴露」的问题，靠静态护栏钉住根因。
+    rv = open(os.path.join(AND, "app/src/main/java/com/qingzhou/remote/ui/RemoteView.kt"), encoding="utf-8").read()
+    check("RemoteView 有 FILL/FIT 显示模式（消黑边）", "enum class FitMode" in rv and "FILL" in rv)
+    check("onDraw 走统一 transform（坐标不再两套算法）", "transform(" in rv)
+    check("触控板语义：移动不误触左键", "touching = true" in rv and "moved = true" in rv and "if (!moved)" in rv)
+    check("有滚轮手势", "scroll(" in rv)
+    check("外部可触发右键/滚轮（控制板用）", "fun clickButton" in rv and "fun scroll" in rv)
+    check("控制板 UI 已挂到会话页", "showPad" in app and "控制板" in app)
+    check("显示模式切换入口存在", "cycleFitMode" in app)
+
+    core = open(os.path.join(ROOT, "client/android-core/src/lib.rs"), encoding="utf-8").read()
+    check("首帧到达才报 connected（不假成功）", "announced_connected" in core and "if frames > 0" in core)
+    check("首帧超时字段存在", "first_frame_deadline" in core)
+    check("假直连超时后自动切中继", "viewer_is_direct" in core and "RelayRequest" in core)
+    check("直连/中继分别标记", "open_viewer(conn, true)" in core and "open_viewer(conn, false)" in core)
+
     return summary()
 
 

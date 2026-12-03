@@ -57,6 +57,17 @@ pub struct NetTask {
     pub host_session: Option<SessionId>,
     /// 被控方：发起方的身份（ID + 名字）。incoming 被 take 后，建 Host 时还要用。
     pub host_peer: Option<(String, String)>,
+
+    /// 被控端走中继时，后台线程把配对好的 Conn 回传到这里
+    pub relay_host_rx: Option<std::sync::mpsc::Receiver<Result<Conn, String>>>,
+
+    /* ---------------- 主控端：终端与端口转发 ---------------- */
+    /// 远程终端（本机为主控时才有）
+    pub term: Option<crate::net::remote_tools::TermClient>,
+    /// 终端事件：UI 每帧取一次
+    pub term_rx: Option<std::sync::mpsc::Receiver<crate::net::remote_tools::TermEvent>>,
+    /// 已建立的端口转发
+    pub forwards: Vec<crate::net::remote_tools::Forward>,
 }
 
 pub enum Active {
@@ -94,6 +105,10 @@ impl NetTask {
             pwd_ok: false,
             host_session: None,
             host_peer: None,
+            relay_host_rx: None,
+            term: None,
+            term_rx: None,
+            forwards: Vec::new(),
         }
     }
 
@@ -207,12 +222,29 @@ impl NetTask {
         self.pump_answer(st);
         self.pump_signal(st, ctx);
         self.pump_listener(st);
+        self.pump_relay_host(st);
         // 信令读线程收到事件会 request_repaint()；这里的兜底只负责
         // 「在线时刷 RTT 显示」和「会话时刷画面」，不需要 5fps 那么勤。
         // 之前 200ms 一帧，让空闲界面白白占着 CPU。
-        let busy = self.active.is_some();
+        // 被控端在等对方接入时也要勤刷，让等待卡的进度条/文案动起来
+        let busy = self.active.is_some()
+            || self.relay_host_rx.is_some()
+            || st.host_wait.is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 900 }));
+        // 等待接入超时才报失败，别无限转圈。
+        // 40 秒：要给「假直连 7 秒检测 → 自动切中继 → 双方配对」留足时间，
+        // 太短会在中继还没配对好时就误报「对方已取消」，正是用户看到的错象。
+        let wait_timeout = st
+            .host_wait
+            .as_ref()
+            .map(|w| w.started.elapsed() > Duration::from_secs(40))
+            .unwrap_or(false);
+        if wait_timeout {
+            st.host_wait = None;
+            st.status.err = "等待对方接入超时，对方可能已取消".into();
+        }
         self.pump_session(st, ctx);
+        self.pump_tools(st);
         self.pump_connect(st);
         // 会话意外断开后的自动重连
         let retry = st.session_retry.clone();
@@ -292,6 +324,8 @@ impl NetTask {
                         ctx.request_repaint();
                         continue;
                     }
+                    // 新请求用全新的勾选状态，别把上一次的信任残留过来
+                    st.incoming_trust = false;
                     st.incoming = Some(IncomingReq {
                         session: inc.session,
                         from: inc.from,
@@ -341,13 +375,19 @@ impl NetTask {
             got = Some(s);
         }
         let Some(stream) = got else { return };
+        let conn = Conn::adopt(stream, transport::Path::Lan);
+        self.start_host_conn(st, conn);
+    }
+
+    /// 被控端：拿到一条数据通道（直连或中继）后起 Host 共享画面。
+    /// 直连和跨网中继共用这一条路径，避免两处逻辑走偏。
+    fn start_host_conn(&mut self, st: &mut State, mut conn: Conn) {
         // 已经有会话了就拒绝新连接，避免两路画面打架
         if self.active.is_some() {
-            crate::app::log_line("已有会话进行中，忽略新的直连");
-            drop(stream);
+            crate::app::log_line("已有会话进行中，忽略新的连接");
             return;
         }
-        let path = transport::Path::Lan;
+        let path = conn.path;
         // 确认框已经把 st.incoming take 掉了，身份从 NetTask 缓存里取。
         // host_peer 和 pending_peer 都是 (id, name) 顺序。
         let (peer_id, peer_name) = self
@@ -355,9 +395,8 @@ impl NetTask {
             .clone()
             .unwrap_or_else(|| st.pending_peer.clone());
         let peer_name = if peer_name.is_empty() { "未知设备".to_string() } else { peer_name };
-        crate::app::log_line(&format!("接受一个直连请求，开始共享画面（{}）", path.label()));
+        crate::app::log_line(&format!("开始共享画面（{}）", path.label()));
         crate::store::audit("开始共享屏幕", &format!("{} ({})", peer_name, peer_id));
-        let conn = Conn::adopt(stream, path);
         // 端到端加密：用对端发来的密码 + 会话号派生同一个密钥
         if st.toggles.e2ee {
             if let Some(sid) = self.host_session {
@@ -373,6 +412,8 @@ impl NetTask {
 
         // 被控端也要看到自己正在被控，否则用户完全不知道屏幕被人看着
         st.phase = None;
+        // 通道建起来了，等待状态功成身退，交给 st.session 显示"正在共享"
+        st.host_wait = None;
         crate::store::push_recent(&peer_id, &peer_name, 0, path.label());
         st.session = Some(Session {
             peer: peer_name.clone(),
@@ -391,6 +432,8 @@ impl NetTask {
     fn pump_session(&mut self, st: &mut State, ctx: &egui::Context) {
         // 用一个标记控制"要不要销毁会话"，避免在借用 active 的同时改 self.active
         let mut end_reason: Option<&'static str> = None;
+        let mut term_in: Vec<TerminalMsg> = Vec::new();
+        let mut tunnel_in: Vec<TunnelMsg> = Vec::new();
         let Some(active) = self.active.as_mut() else { return };
         match active {
             Active::Viewing { viewer, texture, uploaded, .. } => {
@@ -427,6 +470,23 @@ impl NetTask {
                     s.frames = stats.frames;
                     s.has_image = texture.is_some();
                 }
+                // 终端与转发的报文也要在这里收：它们是主控端的东西
+                let tools = viewer.drain_tools();
+                for (k, payload) in tools {
+                    match k {
+                        Kind::Terminal => {
+                            if let Ok(m) = qzoj_proto::decode::<TerminalMsg>(&payload) {
+                                term_in.push(m);
+                            }
+                        }
+                        Kind::Tunnel => {
+                            if let Ok(m) = qzoj_proto::decode::<TunnelMsg>(&payload) {
+                                tunnel_in.push(m);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 if !viewer_alive(viewer) {
                     end_reason = Some("对方已断开");
                 } else {
@@ -443,6 +503,13 @@ impl NetTask {
                 let _ = host;
             }
         }
+        // 借用结束，可以安全地改 self 了
+        for m in term_in {
+            self.on_terminal(m);
+        }
+        for m in tunnel_in {
+            self.on_tunnel(m);
+        }
         if let Some(msg) = end_reason {
             let was_hosting = self.host_session.is_some();
             crate::file_transfer::clear_current_outbox();
@@ -452,6 +519,7 @@ impl NetTask {
             self.host_peer = None;
             st.session = None;
             st.phase = None;
+            st.host_wait = None;
             // 主控端：记住对端，安排指数退避自动重连；被控端不重连（等对方再来）
             if !was_hosting && !st.pending_peer.0.is_empty() {
                 let (id, name) = st.pending_peer.clone();
@@ -579,6 +647,12 @@ impl NetTask {
     }
 
     fn on_relay_grant(&mut self, st: &mut State, g: RelayGrant) {
+        // 被控端收到的中继通知：它要以 initiator=false 连进中继，
+        // 和主控端配对后起 Host。之前服务端根本不发这条，导致跨网连接卡死。
+        if g.as_host {
+            self.on_relay_grant_host(st, g);
+            return;
+        }
         if g.session != st.pending_session {
             return;
         }
@@ -611,6 +685,66 @@ impl NetTask {
             }
             Err(e) => {
                 st.phase = Some(ConnectPhase::Failed(format!("中继连接失败：{e}")));
+            }
+        }
+    }
+
+    /// 被控端收到中继通知：后台线程用 initiator=false 连进中继等主控。
+    /// 连中继会阻塞最多 8 秒，绝不能放在 UI 帧里做。
+    fn on_relay_grant_host(&mut self, st: &mut State, g: RelayGrant) {
+        if !g.ok || self.active.is_some() || self.relay_host_rx.is_some() {
+            return;
+        }
+        let session = g.session;
+        // 用 Incoming 时的会话号核对，串号的中继通知不认
+        if self.host_session.map(|s| s != session).unwrap_or(true) {
+            return;
+        }
+        crate::app::log_line(&format!("被控端加入中继配对（会话 {session}）"));
+        // 直连没成，改走中继——把界面上的阶段文案同步过去
+        if let Some(w) = st.host_wait.as_mut() {
+            w.stage = "直连未通，正在通过中继配对".into();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.relay_host_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("qz-host-relay".into())
+            .spawn(move || {
+                let res = transport::join_relay(
+                    &g.relay,
+                    session,
+                    &g.token,
+                    false, // 被控端：非发起方
+                    Duration::from_secs(12),
+                );
+                let _ = tx.send(res);
+            })
+            .ok();
+    }
+
+    /// 每帧检查被控端中继配对结果，连上了就起 Host。
+    fn pump_relay_host(&mut self, st: &mut State) {
+        let Some(rx) = self.relay_host_rx.as_ref() else { return };
+        let got = match rx.try_recv() {
+            Ok(v) => Some(v),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("中继配对线程退出".into()))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        };
+        let Some(res) = got else { return };
+        self.relay_host_rx = None;
+        match res {
+            Ok(conn) => {
+                crate::app::log_line(&format!("中继已接通（{}），开始共享画面", conn.path.label()));
+                self.start_host_conn(st, conn);
+            }
+            Err(e) => {
+                crate::app::log_line(&format!("被控端中继配对失败：{e}"));
+                st.status.err = format!("中继配对失败：{e}");
+                if let Some(w) = st.host_wait.as_mut() {
+                    w.failed = Some(e.clone());
+                }
             }
         }
     }
@@ -686,6 +820,228 @@ impl NetTask {
         }
     }
 
+    /* ---------------- 终端与转发 ---------------- */
+
+    /// 当前会话还能用终端/转发吗（只有"我在看别人"时才能用）
+    pub fn can_use_tools(&self) -> bool {
+        matches!(self.active, Some(Active::Viewing { .. }))
+    }
+
+    /// 开一个远程终端。已经在开就直接复用
+    pub fn open_terminal(&mut self, st: &mut State) {
+        if !self.can_use_tools() {
+            st.toast("要连上对方才能打开终端");
+            return;
+        }
+        if self.term.is_some() {
+            st.term_open = true;
+            return;
+        }
+        let out = match self.active.as_ref() {
+            Some(Active::Viewing { viewer, .. }) => viewer.outbox(),
+            _ => return,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        // 80x24 是任何终端都认的保守尺寸，真要更大由窗口自己 resize
+        let client = crate::net::remote_tools::TermClient::open(out, 80, 24, tx);
+        self.term = Some(client);
+        self.term_rx = Some(rx);
+        st.term_open = true;
+        st.term_live = false;
+        st.term_state = "正在等对端起终端…".into();
+        st.term_port = 0;
+    }
+
+    /// 关掉终端（只关本机这一头，对端会收到 Close）
+    pub fn close_terminal(&mut self, st: &mut State) {
+        if let (Some(t), Some(Active::Viewing { viewer, .. })) = (self.term.as_ref(), self.active.as_ref()) {
+            t.close(&viewer.outbox());
+        }
+        self.term = None;
+        self.term_rx = None;
+        st.term_open = false;
+        st.term_live = false;
+        st.term_port = 0;
+        st.term_state.clear();
+    }
+
+    /// 新建一条端口转发。失败原因直接回给界面
+    pub fn add_forward(&mut self, st: &mut State, target: &str, local: &str) {
+        if !self.can_use_tools() {
+            st.fwd_msg = Some(("要连上对方才能建转发".into(), false));
+            return;
+        }
+        let target = target.trim();
+        // 只收 "host:port"，host 必须能解析成 IP
+        let (host, port) = match target.rsplit_once(':') {
+            Some((h, p)) => match p.trim().parse::<u16>() {
+                Ok(p) if p > 0 => (h.trim().to_string(), p),
+                _ => {
+                    st.fwd_msg = Some(("端口要写 1–65535 之间的数字".into(), false));
+                    return;
+                }
+            },
+            None => {
+                st.fwd_msg = Some(("格式是 主机:端口，例如 10.0.0.5:3306".into(), false));
+                return;
+            }
+        };
+        if host.is_empty() {
+            st.fwd_msg = Some(("主机不能为空".into(), false));
+            return;
+        }
+        if host.parse::<std::net::IpAddr>().is_err() {
+            // 不收域名：转发的上游由对端解析，写域名等于让对端帮你做 DNS 探测
+            st.fwd_msg = Some(("主机请写 IP 地址，不支持域名".into(), false));
+            return;
+        }
+        let bind_port = if local.trim().is_empty() {
+            0
+        } else {
+            match local.trim().parse::<u16>() {
+                Ok(p) => p,
+                Err(_) => {
+                    st.fwd_msg = Some(("本地端口要写数字，留空则自动分配".into(), false));
+                    return;
+                }
+            }
+        };
+        // 通道号从 1000 起，避开会话内部可能用到的小号
+        let base = 1000 + (self.forwards.len() as u32) * 32;
+        let out = match self.active.as_ref() {
+            Some(Active::Viewing { viewer, .. }) => viewer.outbox(),
+            _ => return,
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        match crate::net::remote_tools::Forward::start(out, base, bind_port, &host, port, tx) {
+            Ok(f) => {
+                st.fwd_msg = Some((format!("本机 127.0.0.1:{} 已打通", f.local_port), true));
+                self.sync_forwards(st);
+                self.forwards.push(f);
+                self.sync_forwards(st);
+            }
+            Err(e) => st.fwd_msg = Some((e, false)),
+        }
+    }
+
+    pub fn remove_forward(&mut self, st: &mut State, ch: u32) {
+        if let Some(pos) = self.forwards.iter().position(|f| f.base == ch) {
+            let f = self.forwards.remove(pos);
+            if let Some(Active::Viewing { viewer, .. }) = self.active.as_ref() {
+                f.close(&viewer.outbox());
+            }
+        }
+        self.sync_forwards(st);
+    }
+
+    /// 把内部列表刷到界面用的行上（每帧调一次，连接数会变）
+    fn sync_forwards(&mut self, st: &mut State) {
+        st.forwards = self
+            .forwards
+            .iter()
+            .map(|f| crate::app::FwdRow {
+                ch: f.base,
+                local_port: f.local_port,
+                remote: f.remote.clone(),
+                conns: f.conn_count(),
+            })
+            .collect();
+    }
+
+    /// 主控端收到终端 / 转发报文
+    pub fn on_terminal(&self, msg: TerminalMsg) {
+        match msg {
+            TerminalMsg::Output { bytes } => {
+                if let Some(t) = self.term.as_ref() {
+                    t.on_output(&bytes);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn on_tunnel(&mut self, msg: TunnelMsg) {
+        match msg {
+            TunnelMsg::Data { ch, bytes } => {
+                // 通道号落在哪条转发区间就交给谁
+                if let Some(f) = self.forwards.iter().find(|f| ch >= f.base && ch < f.base + 32) {
+                    f.on_data(ch, &bytes);
+                }
+            }
+            TunnelMsg::Close { ch, .. } => {
+                for f in self.forwards.iter() {
+                    if ch >= f.base && ch < f.base + 32 {
+                        f.on_remote_closed(ch);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 每帧处理界面点过的终端/转发动作
+    pub fn pump_tools(&mut self, st: &mut State) {
+        if st.term_launch {
+            st.term_launch = false;
+            if st.term_port > 0 {
+                match crate::net::remote_tools::TermClient::launch_local(st.term_port) {
+                    Ok(()) => st.term_state = format!("已拉起终端，正在连 127.0.0.1:{}", st.term_port),
+                    Err(e) => st.term_state = format!("拉不起本地终端：{e}"),
+                }
+            }
+        }
+        if st.term_close {
+            st.term_close = false;
+            self.close_terminal(st);
+        }
+        if st.fwd_add {
+            st.fwd_add = false;
+            let t = st.fwd_target_edit.clone();
+            let l = st.fwd_local_edit.clone();
+            self.add_forward(st, &t, &l);
+        }
+        if let Some(ch) = st.fwd_remove.take() {
+            self.remove_forward(st, ch);
+        }
+
+        // 收终端事件
+        let mut events = Vec::new();
+        if let Some(rx) = self.term_rx.as_ref() {
+            while let Ok(e) = rx.try_recv() {
+                if events.len() >= 64 {
+                    break;
+                }
+                events.push(e);
+            }
+        }
+        for e in events {
+            match e {
+                crate::net::remote_tools::TermEvent::LocalReady(port) => {
+                    st.term_port = port;
+                    st.term_state = format!("本机 127.0.0.1:{port} 已就绪，点「打开终端」");
+                }
+                crate::net::remote_tools::TermEvent::Opened { ok, reason, shell } => {
+                    if ok {
+                        st.term_state = format!("对端已起 {shell}");
+                    } else {
+                        st.term_state = format!("对端拒绝：{reason}");
+                    }
+                }
+                crate::net::remote_tools::TermEvent::Output(_) => {
+                    if !st.term_live {
+                        st.term_live = true;
+                        st.term_state = "终端已连上".into();
+                    }
+                }
+                crate::net::remote_tools::TermEvent::Closed(r) => {
+                    st.term_live = false;
+                    st.term_state = r;
+                }
+            }
+        }
+        self.sync_forwards(st);
+    }
+
     /// 断开当前会话
     pub fn disconnect(&mut self, st: &mut State) {
         crate::file_transfer::clear_current_outbox();
@@ -695,11 +1051,28 @@ impl NetTask {
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             Some(Active::Hosting { host, stop }) => {
-                host.stop();
+                // 断开要连会话标志一起停：stop() 本身只收终端与转发
+                host.shutdown();
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             None => {}
         }
+        // 终端与转发随会话一起结束，不能留到下一个会话里串线
+        if let Some(t) = self.term.take() {
+            if let Some(Active::Viewing { viewer, .. }) = self.active.as_ref() {
+                t.close(&viewer.outbox());
+            }
+        }
+        self.term_rx = None;
+        for f in self.forwards.drain(..) {
+            if let Some(Active::Viewing { viewer, .. }) = self.active.as_ref() {
+                f.close(&viewer.outbox());
+            }
+        }
+        st.term_open = false;
+        st.term_live = false;
+        st.term_port = 0;
+        st.forwards.clear();
         st.session = None;
         st.phase = None;
         st.pending_pwd.clear();
@@ -770,6 +1143,18 @@ pub fn pending_accept(st: &mut State, accept: bool) {
         );
         if accept {
             st.toast("已接受，正在建立画面");
+            // 记下等待状态：从现在起到数据通道真正建起来（start_host_conn），
+            // 界面要一直显示「谁在接入、走到哪一步了」，不能看着像没事。
+            st.host_wait = Some(crate::app::HostWait {
+                peer: req.from_name.clone(),
+                id: crate::widgets::fmt_id(&req.from),
+                stage: "正在建立直连".into(),
+                started: Instant::now(),
+                failed: None,
+            });
+            // 有人正在接入，切回首页让等待状态卡可见——
+            // 否则用户停在设置/传输页，完全不知道发生了什么。
+            st.view = crate::app::View::Home;
         }
     }
 }

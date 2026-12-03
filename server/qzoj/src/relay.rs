@@ -145,11 +145,13 @@ impl Relay {
                     .await?;
 
                 let (a, b) = (conn.into_stream(), p.stream);
+                let kbps = crate::access::speed_limit(&self.db);
                 log::info(&format!(
-                    "中继会话 {} 接通：{} <-> {}（{}）",
-                    req.session, from, p.from, if req.initiator { "主控先到" } else { "被控先到" }
+                    "中继会话 {} 接通：{} <-> {}（{}）{}",
+                    req.session, from, p.from, if req.initiator { "主控先到" } else { "被控先到" },
+                    if kbps > 0 { format!("，限速 {kbps} kbps") } else { String::new() }
                 ));
-                self.pipe(req.session, a, b).await
+                self.pipe(req.session, a, b, kbps).await
             }
             None => {
                 // 对方还没来：回一句"等着"，然后挂起
@@ -175,24 +177,35 @@ impl Relay {
     }
 
     /// 双向转发 + 计量
-    async fn pipe(&self, session: SessionId, a: TcpStream, b: TcpStream) -> Result<(), String> {
+    async fn pipe(
+        &self,
+        session: SessionId,
+        a: TcpStream,
+        b: TcpStream,
+        kbps: u32,
+    ) -> Result<(), String> {
         let (ar, aw) = a.into_split();
         let (br, bw) = b.into_split();
 
         let up = Arc::new(AtomicU64::new(0)); // a -> b
         let down = Arc::new(AtomicU64::new(0)); // b -> a
 
+        // 限速器按会话共享：两个方向合起来不超过设定码率。
+        // 拆成两个独立桶的话，实际会跑出两倍速，用户设 2Mbps 拿到 4Mbps。
+        let speed = Arc::new(crate::access::SpeedTable::new());
+        let s1 = speed.clone();
+        let s2 = speed.clone();
         let u2 = up.clone();
         let t1 = tokio::spawn(async move {
             let (mut ar, mut bw) = (ar, bw);
-            let n = copy_count(&mut ar, &mut bw, u2).await;
+            let n = copy_count(&mut ar, &mut bw, u2, s1, session, kbps).await;
             let _ = bw.shutdown().await;
             n
         });
         let d2 = down.clone();
         let t2 = tokio::spawn(async move {
             let (mut br, mut aw) = (br, aw);
-            let n = copy_count(&mut br, &mut aw, d2).await;
+            let n = copy_count(&mut br, &mut aw, d2, s2, session, kbps).await;
             let _ = aw.shutdown().await;
             n
         });
@@ -337,7 +350,14 @@ fn lookup_session(db: &Db, session: SessionId) -> Result<Option<(String, String)
 }
 
 /// 双向拷贝，边拷边计数。返回拷贝字节数。
-async fn copy_count<R, W>(r: &mut R, w: &mut W, counter: Arc<AtomicU64>) -> u64
+async fn copy_count<R, W>(
+    r: &mut R,
+    w: &mut W,
+    counter: Arc<AtomicU64>,
+    speed: Arc<crate::access::SpeedTable>,
+    session: SessionId,
+    kbps: u32,
+) -> u64
 where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
@@ -349,6 +369,16 @@ where
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
+
+        // 限速在多读之后、写之前做：读不能停（停了对方发送端会阻塞在 TCP 窗口上），
+        // 只能控制写出去的速度。这就是"中继限速"的语义——不改变协议，只改变节奏。
+        if kbps > 0 {
+            let wait = speed.charge(session, kbps, n);
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+        }
+
         if w.write_all(&buf[..n]).await.is_err() {
             break;
         }

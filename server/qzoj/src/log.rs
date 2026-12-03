@@ -68,3 +68,28 @@ pub fn error(msg: &str) {
 pub fn debug(msg: &str) {
     write(3, "DEBUG", msg);
 }
+
+/// 当前级别名，给后台展示用
+pub fn level_name() -> String {
+    match LEVEL.load(Ordering::Relaxed) {
+        0 => "error",
+        1 => "warn",
+        2 => "info",
+        _ => "debug",
+    }
+    .to_string()
+}
+
+/// 运行时改级别。后台点一下就能开 debug，不用重启进程——
+/// 排查"为什么连不上"这类问题时，重启往往就把现场丢了。
+pub fn set_level_name(name: &str) -> bool {
+    let lv = match name.to_ascii_lowercase().as_str() {
+        "error" => 0,
+        "warn" | "warning" => 1,
+        "info" => 2,
+        "debug" | "trace" => 3,
+        _ => return false,
+    };
+    LEVEL.store(lv, Ordering::Relaxed);
+    true
+}

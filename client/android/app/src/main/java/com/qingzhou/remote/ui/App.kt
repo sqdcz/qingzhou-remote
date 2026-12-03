@@ -82,6 +82,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.qingzhou.remote.BootHelper
 import com.qingzhou.remote.Prefs
+import android.widget.Toast
+import com.qingzhou.remote.core.Downloads
 import com.qingzhou.remote.core.Engine
 import com.qingzhou.remote.core.Event
 import kotlinx.coroutines.delay
@@ -171,15 +173,35 @@ private fun Root() {
                 is Event.FileBegin -> snack.showSnackbar(
                     if (e.dir == "up") "正在发送 ${e.name}" else "正在接收 ${e.name}"
                 )
-                is Event.FileDone -> snack.showSnackbar(
-                    if (e.dir == "up") "已发送 ${e.name}"
-                    else "已保存 ${e.name}",
-                    actionLabel = if (e.dir == "up") null else "打开",
-                    withDismissAction = e.dir != "up",
-                    duration = SnackbarDuration.Long,
-                ).also { r ->
-                    // 收完给一个直接打开的入口：文件在 Android/data 下面，用户自己翻很难找到
-                    if (e.dir != "up" && r == SnackbarResult.ActionPerformed) openFile(ctx, e.path)
+                is Event.FileDone -> {
+                    if (e.dir == "up") {
+                        snack.showSnackbar("已发送 ${e.name}")
+                    } else {
+                        // 收到的文件先落在 App 私有目录，这里搬到系统「下载」。
+                        // 搬完之后用户在任何文件管理器里都能直接看到，不用再翻 Android/data。
+                        scope.launch {
+                            val r = withContext(Dispatchers.IO) {
+                                Downloads.saveToPublic(ctx, File(e.path), e.name)
+                            }
+                            if (r.isSuccess) {
+                                val res = snack.showSnackbar(
+                                    "已存到「下载」：${e.name}",
+                                    actionLabel = "打开",
+                                    withDismissAction = true,
+                                    duration = SnackbarDuration.Long,
+                                )
+                                if (res == SnackbarResult.ActionPerformed) {
+                                    openUri(ctx, r.getOrNull(), Downloads.guessMime(e.name))
+                                }
+                            } else {
+                                // 搬不过去（存储满、被系统拦）也不丢文件，仍在私有目录里
+                                snack.showSnackbar(
+                                    "已收到 ${e.name}，但没能存到「下载」（${r.exceptionOrNull()?.message}），文件留在应用内",
+                                    duration = SnackbarDuration.Long,
+                                )
+                            }
+                        }
+                    }
                 }
                 is Event.FileFailed -> snack.showSnackbar("文件传输失败：${e.reason}")
                 is Event.Clipboard -> snack.showSnackbar("对方剪贴板：${e.text.take(40)}")
@@ -416,6 +438,7 @@ private fun SessionScreen(
     var stats by remember { mutableStateOf("") }
     var quality by remember { mutableStateOf(1) }
     var showMore by remember { mutableStateOf(false) }
+    var showPad by remember { mutableStateOf(false) }
     var tx by remember { mutableStateOf<Tx?>(null) }
     val clip = LocalClipboardManager.current
 
@@ -520,6 +543,13 @@ private fun SessionScreen(
                         fontSize = 11.sp,
                     )
                 }
+                TextButton(onClick = { showPad = !showPad }) {
+                    Text(
+                        "控制板",
+                        color = if (showPad) Brand else Color.White,
+                        fontSize = 11.sp,
+                    )
+                }
                 IconButton(onClick = onKeyboard) {
                     Icon(Icons.Default.Keyboard, contentDescription = "键盘", tint = Color.White)
                 }
@@ -546,6 +576,18 @@ private fun SessionScreen(
                             text = { Text("复位缩放") },
                             onClick = {
                                 view?.resetView()
+                                showMore = false
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(if (view?.fitMode == RemoteView.FitMode.FILL) "画面：铺满（点切整屏）" else "画面：整屏（点切铺满）")
+                            },
+                            onClick = {
+                                val mode = view?.cycleFitMode()
+                                scope.launch {
+                                    snack.showSnackbar(if (mode == RemoteView.FitMode.FILL) "画面铺满屏幕，双指可平移" else "整屏显示，可能留黑边")
+                                }
                                 showMore = false
                             },
                         )
@@ -590,11 +632,52 @@ private fun SessionScreen(
                 }
             }
         }
+
+        // 虚拟控制板：手机上精确右键/滚轮/中键很难用手指做，给一排显式按钮。
+        // 画布区双指上下滑也是滚轮，但有些人习惯点按钮，两种都留着。
+        if (showPad) {
+            Row(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 16.dp)
+                    .background(Color(0xDD1A1D24), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                PadButton("◉ 左键") { view?.clickButton(0) }
+                PadButton("◎ 右键") { view?.clickButton(1) }
+                PadButton("⬤ 中键") { view?.clickButton(2) }
+                VerticalDivider()
+                PadButton("↑ 滚") { view?.scroll(1) }
+                PadButton("↓ 滚") { view?.scroll(-1) }
+            }
+        }
     }
 
     DisposableEffect(Unit) {
         onDispose { view?.stopLoop() }
     }
+}
+
+@Composable
+private fun PadButton(label: String, onClick: () -> Unit) {
+    TextButton(
+        onClick = onClick,
+        modifier = Modifier.background(Color(0x33FFFFFF), RoundedCornerShape(8.dp)),
+    ) {
+        Text(label, color = Color.White, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun VerticalDivider() {
+    Box(
+        Modifier
+            .width(1.dp)
+            .height(24.dp)
+            .background(Color(0x55FFFFFF))
+    )
 }
 
 private data class Tx(
@@ -695,6 +778,24 @@ private fun KeyboardDialog(onClose: () -> Unit, onSend: (String) -> Unit) {
  * 所以收完给一个直达入口。没有能处理的应用（比如没装的 .zip）就回退
  * 到文件管理器定位，总比什么都不发生强。
  */
+/** 打开一个已保存的 uri（MediaStore 给的 content:// 或旧版 file://） */
+private fun openUri(ctx: android.content.Context, uri: Uri?, mime: String) {
+    if (uri == null) {
+        Toast.makeText(ctx, "打不开这个文件", Toast.LENGTH_SHORT).show()
+        return
+    }
+    try {
+        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(intent)
+    } catch (_: Exception) {
+        Toast.makeText(ctx, "没有能打开这种文件的应用", Toast.LENGTH_SHORT).show()
+    }
+}
+
 private fun openFile(ctx: android.content.Context, path: String) {
     if (path.isBlank()) return
     val f = File(path)

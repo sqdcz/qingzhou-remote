@@ -126,6 +126,13 @@ pub enum Kind {
     /// 文件传输确认/进度
     #[qzoj(index = 29)]
     FileAck = 29,
+    /// 远程终端：主控端发起的请求 / 被控端回的结果 / 双向字节流，共用这一个类型。
+    /// 方向靠内容区分（见 [`TerminalMsg`]），省两个编号。
+    #[qzoj(index = 30)]
+    Terminal = 30,
+    /// 端口转发：握手、开通道、通道数据、关闭
+    #[qzoj(index = 31)]
+    Tunnel = 31,
 }
 
 impl Kind {
@@ -158,13 +165,18 @@ impl Kind {
             27 => FileOffer,
             28 => FileChunk,
             29 => FileAck,
+            30 => Terminal,
+            31 => Tunnel,
             _ => return None,
         })
     }
 
     /// 中继要不要为这类消息记账
     pub fn billable(&self) -> bool {
-        matches!(self, Kind::Video | Kind::Input | Kind::Clipboard)
+        matches!(
+            self,
+            Kind::Video | Kind::Input | Kind::Clipboard | Kind::Terminal | Kind::Tunnel
+        )
     }
 }
 
@@ -333,6 +345,10 @@ pub struct RelayGrant {
     pub relay: String,
     /// 中继侧的一次性令牌，进中继时要先报
     pub token: String,
+    /// true = 发给被控端，它要以 initiator=false 进中继配对。
+    /// 之前服务端只通知主控，被控端从不连中继，跨网直连失败时主控只能干等。
+    #[serde(default)]
+    pub as_host: bool,
 }
 
 /// 中继把用量报给信令，最终落到配额
@@ -516,6 +532,50 @@ pub struct FileAck {
     pub id: u64,
     pub received: u64,
     pub accept: bool,
+}
+
+/* ==========================================================================
+   远程终端
+   ========================================================================== */
+
+/// 终端会话的消息。
+///
+/// 为什么不给"终端有多少字节"单开消息类型：一条会话里数据帧占绝大多数，
+/// 每种一条 `Kind` 会让 `Kind` 枚举迅速膨胀，而中继只要知道"这类要记账"就够了。
+/// 所以合成一个 `Kind::Terminal`，靠 `TerminalMsg` 的变体区分。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TerminalMsg {
+    /// 主控端请求开一个终端
+    Open { cols: u16, rows: u16 },
+    /// 被控端回应
+    Opened { ok: bool, reason: String, shell: String },
+    /// 主控端 → 被控端：按键（原样喂给 shell 的 stdin）
+    Data { bytes: Vec<u8> },
+    /// 被控端 → 主控端：输出
+    Output { bytes: Vec<u8> },
+    /// 窗口尺寸变了（改 shell 的 winsize，否则 vim/top 会画错）
+    Resize { cols: u16, rows: u16 },
+    /// 关闭
+    Close { reason: String },
+}
+
+/* ==========================================================================
+   端口转发
+   ========================================================================== */
+
+/// 一条转发通道的标识。同一次会话里可以开多条（比如同时转发 MySQL 和 Redis）
+pub type ChannelId = u32;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TunnelMsg {
+    /// 主控端请求：把被控端 `host:port` 连起来
+    Open { ch: ChannelId, host: String, port: u16 },
+    /// 被控端回应：连上了没有
+    Opened { ch: ChannelId, ok: bool, reason: String },
+    /// 双向数据
+    Data { ch: ChannelId, bytes: Vec<u8> },
+    /// 任一方向关闭
+    Close { ch: ChannelId, reason: String },
 }
 
 /* ==========================================================================
@@ -727,6 +787,8 @@ pub enum Msg {
     FileOffer(FileOffer),
     FileChunk(FileChunk),
     FileAck(FileAck),
+    Terminal(TerminalMsg),
+    Tunnel(TunnelMsg),
 }
 
 impl Msg {
@@ -758,6 +820,8 @@ impl Msg {
             Msg::FileOffer(_) => Kind::FileOffer,
             Msg::FileChunk(_) => Kind::FileChunk,
             Msg::FileAck(_) => Kind::FileAck,
+            Msg::Terminal(_) => Kind::Terminal,
+            Msg::Tunnel(_) => Kind::Tunnel,
         }
     }
 
@@ -789,6 +853,8 @@ impl Msg {
             FileOffer(m) => serialize(m),
             FileChunk(m) => serialize(m),
             FileAck(m) => serialize(m),
+            Terminal(m) => serialize(m),
+            Tunnel(m) => serialize(m),
             Heartbeat | Bye => Vec::new(),
         })
     }
@@ -823,6 +889,8 @@ impl Msg {
             FileOffer(m) => encode_msg(Kind::FileOffer, m),
             FileChunk(m) => encode_msg(Kind::FileChunk, m),
             FileAck(m) => encode_msg(Kind::FileAck, m),
+            Terminal(m) => encode_msg(Kind::Terminal, m),
+            Tunnel(m) => encode_msg(Kind::Tunnel, m),
         })
     }
 
@@ -862,6 +930,8 @@ impl Msg {
         d!(FileOffer, FileOffer, FileOffer);
         d!(FileChunk, FileChunk, FileChunk);
         d!(FileAck, FileAck, FileAck);
+        d!(Terminal, TerminalMsg, Terminal);
+        d!(Tunnel, TunnelMsg, Tunnel);
         if kind == Kind::Bye {
             return Ok(Msg::Bye);
         }
@@ -899,6 +969,8 @@ pub fn register_all() {
         register::<FileOffer>(Kind::FileOffer.enum_code());
         register::<FileChunk>(Kind::FileChunk.enum_code());
         register::<FileAck>(Kind::FileAck.enum_code());
+        register::<TerminalMsg>(Kind::Terminal.enum_code());
+        register::<TunnelMsg>(Kind::Tunnel.enum_code());
     });
 }
 
@@ -933,6 +1005,8 @@ mod registry_tests {
         assert_eq!(Kind::DataPortAck.enum_code(), 16);
         assert_eq!(Kind::Video.enum_code(), 22);
         assert_eq!(Kind::Bye.enum_code(), 26);
+        assert_eq!(Kind::Terminal.enum_code(), 30);
+        assert_eq!(Kind::Tunnel.enum_code(), 31);
         assert_eq!(Kind::from_u16(22), Some(Kind::Video));
         assert_eq!(Kind::from_u16(99), None);
     }
@@ -964,6 +1038,33 @@ mod registry_tests {
         let (kind, payload, _) = take_frame(&bytes).unwrap().unwrap();
         let msg = Msg::decode(kind, payload).unwrap();
         assert!(matches!(msg, Msg::FileChunk(c) if c.data == vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn terminal_roundtrip() {
+        let m = TerminalMsg::Data { bytes: b"ls -la\n".to_vec() };
+        let bytes = encode_msg(Kind::Terminal, &m);
+        let (kind, payload, _) = take_frame(&bytes).unwrap().unwrap();
+        let back: TerminalMsg = decode(payload).unwrap();
+        match back {
+            TerminalMsg::Data { bytes } => assert_eq!(bytes, b"ls -la\n"),
+            _ => panic!("类型变了"),
+        }
+        assert_eq!(kind, Kind::Terminal);
+    }
+
+    #[test]
+    fn tunnel_roundtrip() {
+        let m = TunnelMsg::Open { ch: 3, host: "127.0.0.1".into(), port: 3306 };
+        let bytes = encode_msg(Kind::Tunnel, &m);
+        let (_, payload, _) = take_frame(&bytes).unwrap().unwrap();
+        match decode::<TunnelMsg>(payload).unwrap() {
+            TunnelMsg::Open { ch, port, .. } => {
+                assert_eq!(ch, 3);
+                assert_eq!(port, 3306);
+            }
+            _ => panic!("类型变了"),
+        }
     }
 
     #[test]

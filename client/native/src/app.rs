@@ -146,6 +146,20 @@ impl Default for Status {
     }
 }
 
+/// 被控端等待对方接入的状态（点「接受」后 → 数据通道建立前）。
+#[derive(Clone)]
+pub struct HostWait {
+    /// 对方的设备名
+    pub peer: String,
+    /// 对方 ID（格式化后）
+    pub id: String,
+    /// 当前阶段文案，会随直连失败切中继而更新
+    pub stage: String,
+    pub started: Instant,
+    /// 失败原因（Some 时界面显示红色错误，不再转圈）
+    pub failed: Option<String>,
+}
+
 /// 连接进度。`Some(Connecting)` 时首页显示进度条
 #[derive(Clone)]
 pub enum ConnectPhase {
@@ -232,6 +246,14 @@ pub struct State {
     pub pending_session: qzoj_proto::SessionId,
     /// 有人请求连本机
     pub incoming: Option<crate::net_task::IncomingReq>,
+    /// 确认框里「信任这台设备」的勾选状态。
+    /// 必须放 State 里跨帧保存：放 views 里的局部变量会被每帧重置，
+    /// 点了对勾下一帧就没了，等点「接受」时永远是 false，信任存不上。
+    pub incoming_trust: bool,
+    /// 被控端已接受连接、但数据通道还没建起来时的等待状态。
+    /// 这段空档之前界面什么都不显示（弹窗关了、会话还没起），
+    /// 用户看着像没事，其实在等直连/中继配对，最长十几秒。
+    pub host_wait: Option<HostWait>,
     /// 服务器上的设备列表（"我的设备"里的"云端"分组）
     pub peers: Vec<PeerRow>,
     /// 分享开关：被控端是否允许别人连
@@ -281,6 +303,45 @@ pub struct State {
     /// 锁定引导是否已经在启动时自动弹过一次。
     /// 没这个标志，用户点「暂不设置」之后每帧都会被重新弹出来，永远困在锁屏页。
     pub lock_guide_asked: bool,
+
+    /* ---------------- 远程终端 ---------------- */
+    /// 终端面板是否展开
+    pub term_open: bool,
+    /// 终端本地端口（0 = 还没起来）
+    pub term_port: u16,
+    /// 终端状态文案：等待连接 / 已连上 / 失败原因
+    pub term_state: String,
+    /// 终端是否已真正打通（本地终端连进来了）
+    pub term_live: bool,
+    /// 用户点「打开终端窗口」，App 每帧消费一次
+    pub term_launch: bool,
+    /// 用户点「结束终端」，App 每帧消费一次
+    pub term_close: bool,
+
+    /* ---------------- 端口转发 ---------------- */
+    /// 已建好的转发
+    pub forwards: Vec<FwdRow>,
+    /// 设置页正在编辑的转发目标（"主机:端口"）
+    pub fwd_target_edit: String,
+    /// 设置页正在编辑的本地端口（空 = 自动分配）
+    pub fwd_local_edit: String,
+    /// 用户点了「添加转发」
+    pub fwd_add: bool,
+    /// 用户点了某条转发的「删除」
+    pub fwd_remove: Option<u32>,
+    /// 转发面板的提示（校验失败等）
+    pub fwd_msg: Option<(String, bool)>,
+}
+
+/// 一条端口转发在界面上的样子
+#[derive(Clone)]
+pub struct FwdRow {
+    pub ch: u32,
+    pub local_port: u16,
+    /// 远端 host:port
+    pub remote: String,
+    /// 当前这条转发上活着几个连接
+    pub conns: usize,
 }
 
 impl State {
@@ -416,6 +477,8 @@ impl Default for State {
             pending_pwd: String::new(),
             pending_session: 0,
             incoming: None,
+            incoming_trust: false,
+            host_wait: None,
             peers: Vec::new(),
             transfers: Vec::new(),
             sharing: true,
@@ -441,6 +504,18 @@ impl Default for State {
             lock_by_remote: false,
             lock_guide: false,
             lock_guide_asked: false,
+            term_open: false,
+            term_port: 0,
+            term_state: String::new(),
+            term_live: false,
+            term_launch: false,
+            term_close: false,
+            forwards: Vec::new(),
+            fwd_target_edit: String::new(),
+            fwd_local_edit: String::new(),
+            fwd_add: false,
+            fwd_remove: None,
+            fwd_msg: None,
         }
     }
 }
@@ -552,7 +627,9 @@ impl App {
         if let Some(t) = crate::START.get() {
             log_line(&format!("界面构建完成，耗时 {:.0} ms", t.elapsed().as_secs_f64() * 1000.0));
         }
-        // 托盘：关闭窗口只是隐藏，右键菜单可显示/锁定/退出
+        // 托盘：关闭窗口只是隐藏，右键菜单可显示/锁定/退出。
+        // 把 egui Context 交给托盘线程，点图标时能主动唤醒隐藏的主窗口。
+        crate::tray::attach_context(cc.egui_ctx.clone());
         crate::tray::init();
         App {
             st,
@@ -605,8 +682,8 @@ impl eframe::App for App {
         }
 
         // 托盘菜单动作。
-        // 注意：托盘事件来自 tray-icon 自己的 UI 线程，那一侧只往 channel 里塞一个枚举，
-        // 绝不做日志/IO —— 否则会卡住菜单本身，表现为「点了没反应」。
+        // 注意：托盘事件来自独立的 qz-tray 线程，那一侧只往 channel 里塞一个枚举，
+        // 并主动 request_repaint 唤醒本帧；绝不做日志/IO —— 否则会卡住菜单本身。
         while let Some(action) = crate::tray::try_recv() {
             match action {
                 crate::tray::TrayAction::Show | crate::tray::TrayAction::TrayClick => {

@@ -61,6 +61,73 @@ pub fn force_foreground() {
     }
 }
 
+/// 拉起本机终端程序，让它直接连 `127.0.0.1:port`。
+///
+/// 为什么不在 egui 里自绘终端：vim / htop / ssh 需要完整的 ANSI 解析和光标控制，
+/// 手写一个等于重写 alacritty。用系统终端打开一个本地回环连接，
+/// 用户体验和直接开终端完全一样（复制粘贴、滚轮、字体都原生）。
+pub fn launch_terminal(port: u16) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        // Windows Terminal 优先（win10 老版本可能没有），退到 cmd
+        let addr = format!("127.0.0.1:{port}");
+        let tries: [&[&str]; 2] = [
+            &["wt.exe", "nc", &addr],
+            &["cmd.exe", "/c", "start", "", "telnet", &addr],
+        ];
+        for args in tries {
+            let mut c = std::process::Command::new(args[0]);
+            for a in &args[1..] {
+                c.arg(a);
+            }
+            if c.spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        return Err("没找到可用的终端程序。可以用 PuTTY / nc 自己连 127.0.0.1:端口".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Terminal.app 走 `osascript` 最稳：不用装任何东西
+        let script = format!(
+            "tell application \"Terminal\" to do script \"nc 127.0.0.1 {port}\""
+        );
+        return std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("拉起终端失败：{e}"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // 逐个试常见终端，参数统一用 `-e sh -c "..."`
+        let inner = format!("nc 127.0.0.1 {port} || socat - TCP:127.0.0.1:{port}");
+        let cands: [&str; 5] = ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm", "alacritty"];
+        for t in cands {
+            let mut c = std::process::Command::new(t);
+            match t {
+                "gnome-terminal" | "alacritty" => {
+                    c.arg("--").arg("sh").arg("-c").arg(&inner);
+                }
+                _ => {
+                    c.arg("-e").arg("sh").arg("-c").arg(&inner);
+                }
+            }
+            // 输出重定向掉：找不到命令时的报错不该刷到我们的日志里
+            c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            if c.spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        return Err("没找到终端程序（试过 x-terminal-emulator/gnome-terminal/konsole/xterm/alacritty）。\
+可以直接执行：nc 127.0.0.1 端口"
+            .into());
+    }
+    #[allow(unreachable_code)]
+    Err("当前平台不支持自动拉起终端".into())
+}
+
 /// 本机显示器数量（0 表示未知/单屏）。多屏切换的协议已就位，
 /// 各平台可以逐步把真实枚举补上；当前默认单屏。
 pub fn display_count() -> u8 {

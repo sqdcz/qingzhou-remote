@@ -20,6 +20,12 @@ pub fn show(ui: &mut Ui, st: &mut State) {
         phase_card(ui, st);
         ui.add_space(10.0);
     }
+    // 被控端：已接受、还没真正连上（等直连 / 中继配对）时，
+    // 明确显示「谁在接入、走到哪一步了」，别看着像没事。
+    if st.host_wait.is_some() {
+        host_wait_card(ui, st);
+        ui.add_space(10.0);
+    }
     connect_card(ui, st);
     ui.add_space(10.0);
     recent_card(ui, st);
@@ -415,6 +421,89 @@ fn phase_card(ui: &mut Ui, st: &mut State) {
                         st.phase = None;
                     }
                 });
+            }
+        }
+    });
+}
+
+/* ---------------- 被控端等待对方接入 ---------------- */
+
+/// 被控端点了「接受」、但数据通道还没建起来时显示。
+/// 告诉用户「谁在接入、现在走到哪一步、已经等了多久」，失败时显示红色原因。
+fn host_wait_card(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
+    let Some(w) = st.host_wait.clone() else { return };
+    let failed = w.failed.clone();
+
+    card_ret(ui, &pal, Margin { left: 16, right: 16, top: 14, bottom: 14 }, |ui| {
+        let full = ui.available_width();
+
+        // 标题行：图标 + 「正在被接入」+ 用时
+        let (head, _) = ui.allocate_exact_size(vec2(full, 20.0), Sense::hover());
+        let p = ui.painter();
+        let tone = if failed.is_some() { pal.danger } else { pal.brand };
+        draw_icon(
+            p,
+            Rect::from_min_size(pos2(head.left(), head.center().y - 8.0), Vec2::splat(16.0)),
+            Icon::Monitor,
+            tone,
+            1.5,
+        );
+        let secs = w.started.elapsed().as_secs_f32();
+        text(
+            p,
+            pos2(head.left() + 24.0, head.center().y),
+            Align2::LEFT_CENTER,
+            if failed.is_some() { "接入未完成" } else { "正在被接入" },
+            theme::FONT_CARD_TITLE,
+            pal.text,
+        );
+        text(
+            p,
+            pos2(head.right(), head.center().y),
+            Align2::RIGHT_CENTER,
+            format!("{secs:.0} 秒"),
+            theme::FONT_SMALL,
+            pal.text_tertiary,
+        );
+
+        ui.add_space(6.0);
+        // 对方是谁：设备名 + ID
+        let (who, _) = ui.allocate_exact_size(vec2(full, 18.0), Sense::hover());
+        text(
+            ui.painter(),
+            pos2(who.left(), who.center().y),
+            Align2::LEFT_CENTER,
+            format!("对方：{} · ID {}", w.peer, w.id),
+            theme::FONT_SMALL,
+            pal.text_secondary,
+        );
+
+        ui.add_space(6.0);
+        // 阶段文案（失败时红色）
+        let (line, _) = ui.allocate_exact_size(vec2(full, 16.0), Sense::hover());
+        let stage = failed.clone().unwrap_or_else(|| w.stage.clone());
+        text(
+            ui.painter(),
+            pos2(line.left(), line.center().y),
+            Align2::LEFT_CENTER,
+            stage,
+            theme::FONT_SMALL,
+            if failed.is_some() { pal.danger } else { pal.text_secondary },
+        );
+
+        // 没失败时画一个进度条，让用户知道系统在动，不是卡死
+        if failed.is_none() {
+            ui.add_space(8.0);
+            let (bar, _) = ui.allocate_exact_size(vec2(full, 6.0), Sense::hover());
+            // 以 25 秒超时折算，最多 92%
+            let ratio = (secs / 25.0).min(0.92);
+            widgets::progress(ui.painter(), bar, ratio, &pal);
+        } else {
+            ui.add_space(8.0);
+            ui.allocate_exact_size(vec2(full, 28.0), Sense::hover());
+            if button(ui, &pal, "知道了", BtnKind::Ghost, vec2(80.0, 28.0)).clicked() {
+                st.host_wait = None;
             }
         }
     });

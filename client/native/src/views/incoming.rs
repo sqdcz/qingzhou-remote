@@ -21,7 +21,9 @@ use crate::widgets::{button, draw_icon, text, BtnKind, Icon};
 /// 请求超过这个时间就自动关掉，免得弹窗挂在那儿无人处理
 const AUTO_DISMISS: std::time::Duration = std::time::Duration::from_secs(180);
 
-const DIALOG: Vec2 = Vec2::new(360.0, 208.0);
+// 高度必须容得下：标题(40) + 身份(40) + ID(20) + 提示条(32) + 信任行(26) + 按钮(30) + 间距。
+// 之前 208 时信任行底 = top+166，按钮顶 = top+160，重叠 6px，视觉上「拒绝」压在信任文字下。
+const DIALOG: Vec2 = Vec2::new(360.0, 232.0);
 
 pub fn show(ctx: &egui::Context, st: &mut State) {
     let Some(req) = st.incoming.clone() else { return };
@@ -52,7 +54,9 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
 
     let mut accept = false;
     let mut reject = false;
-    let mut trust = false;
+    // 从 State 读，点击后写回 State —— 这样对勾能保住，
+    // 等用户点「接受」时（另一个帧）才拿得到正确的值。
+    let mut trust = st.incoming_trust;
 
     egui::Area::new(egui::Id::new("incoming-area"))
         .order(egui::Order::Foreground)
@@ -147,6 +151,9 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
             let tresp = ui.interact(trust_r, ui.id().with("trust-toggle"), Sense::click());
             if tresp.clicked() {
                 trust = !trust;
+                // 立刻写回 State：否则下一帧又被局部变量重置成 false，
+                // 用户看到的对勾会闪一下就消失，点「接受」时信任也存不上。
+                st.incoming_trust = trust;
             }
             if tresp.hovered() {
                 p.rect_filled(trust_r, CornerRadius::same(5), pal.bg_hover);

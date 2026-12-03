@@ -17,6 +17,7 @@ mod net_task;
 mod platform;
 mod single_instance;
 mod store;
+mod term;
 mod theme;
 mod tray;
 mod views;
@@ -103,6 +104,37 @@ fn main() -> eframe::Result<()> {
     // `--tray`：开机自启时静默进托盘，不弹窗口。
     // 只有在托盘真的挂上之后才会隐藏（见 App::update），
     // 否则会变成「进程在跑但谁也看不见」——那是最糟糕的形态。
+    // `--term-selftest`：只看远程终端能不能起来（CI 和排障用，不开窗口）
+    // `--tunnel-selftest <host:port>`：把一条转发通道跑通（CI 与排障用）
+    if let Some(pos) = std::env::args().position(|a| a == "--tunnel-selftest") {
+        let target = std::env::args().nth(pos + 1).unwrap_or_default();
+        match term::tunnel_selftest(&target) {
+            Ok(out) => {
+                println!("TUNNEL_SELFTEST_OK");
+                println!("{out}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("TUNNEL_SELFTEST_FAIL {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if std::env::args().any(|a| a == "--term-selftest") {
+        match term::selftest() {
+            Ok(out) => {
+                println!("TERM_SELFTEST_OK");
+                println!("{}", out.trim());
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("TERM_SELFTEST_FAIL {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if std::env::args().any(|a| a == "--tray" || a == "--minimized" || a == "-t") {
         crate::app::START_HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
     }

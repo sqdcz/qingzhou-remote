@@ -83,7 +83,32 @@ def main():
     check("shutdown 不靠固定 sleep 假装清理",
           not re.search(r"pub fn shutdown\(\)\s*\{\s*std::thread::sleep", src))
 
-    # 5) exe 必须带资源节（图标）
+    # 5) 长时间运行的健壮性：explorer 重启 / 任务栏刷新后托盘不能失效
+    #    这一组是实测「用久了打不开、点不了」的根因对应的护栏。
+    check("图标句柄缓存复用（不反复 LoadImage 泄漏 GDI）",
+          "TRAY_HICON" in src and "TRAY_HICON = load_app_icon()" in src)
+    check("重建图标带 h_icon（否则 explorer 重启后变空白图标）",
+          re.search(r"fn make_nid[\s\S]*?nid\.h_icon\s*=\s*unsafe\s*\{\s*TRAY_HICON\s*\}", src) is not None)
+    check("TaskbarCreated 走完整重装（删→加→SETVERSION）",
+          re.search(r"taskbar_created[\s\S]{0,200}?reinstall_icon\(", src) is not None
+          and "NIM_SETVERSION" in src)
+    check("有 60s 心跳兜底（TaskbarCreated 没来也能恢复图标）",
+          "SetTimer" in src and "WM_TIMER" in src
+          and re.search(r"WM_TIMER[\s\S]{0,120}?ensure_icon\(", src) is not None)
+    check("心跳探测用 NIM_MODIFY，失败才重装",
+          "NIM_MODIFY" in src
+          and re.search(r"fn ensure_icon[\s\S]{0,300}?NIM_MODIFY[\s\S]{0,200}?reinstall_icon\(", src) is not None)
+    check("退出时停心跳定时器（不空转）",
+          src.count("KillTimer(hwnd, TRAY_TIMER_ID)") >= 2)
+    # 隐藏窗口停了重绘时，托盘动作必须主动唤醒 egui，否则 update 里的 try_recv 跑不到
+    check("托盘动作主动 request_repaint（隐藏窗口可唤醒）",
+          "CTX" in src and "attach_context" in src
+          and re.search(r"fn wake\(\)[\s\S]{0,200}?request_repaint\(\)", src) is not None
+          and re.search(r"fn send\([\s\S]{0,300}?wake\(\)", src) is not None)
+    check("重复启动唤醒也走 wake（不靠被动重绘）",
+          re.search(r"WM_QZ_ACTIVATE[\s\S]{0,400}?wake\(\)", src) is not None)
+
+    # 6) exe 必须带资源节（图标）
     if os.path.exists(EXE):
         secs = sec_names(EXE)
         check("exe 带 .rsrc 节（图标已嵌入）", ".rsrc" in secs, f"节：{secs}")

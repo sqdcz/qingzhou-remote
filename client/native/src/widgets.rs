@@ -47,6 +47,8 @@ pub enum Icon {
     Upload,
     Lock,
     Globe,
+    /// 终端：一个方框 + 提示符
+    Term,
 }
 
 fn arc_points(center: Pos2, r: f32, from: f32, to: f32, n: usize) -> Vec<Pos2> {
@@ -275,6 +277,12 @@ pub fn draw_icon(p: &Painter, rect: Rect, kind: Icon, color: Color32, stroke: f3
             }
             line((3.0, 12.0), (21.0, 12.0));
             let _ = el;
+        }
+        Icon::Term => {
+            // 窗口 + 提示符 ">_"
+            poly(&[(3.0, 4.5), (21.0, 4.5), (21.0, 19.5), (3.0, 19.5), (3.0, 4.5)]);
+            poly(&[(6.5, 9.0), (9.5, 12.0), (6.5, 15.0)]);
+            line((11.5, 15.5), (17.0, 15.5));
         }
     }
 }

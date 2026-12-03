@@ -13,12 +13,17 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::log;
 use crate::db::{self, Db};
+use crate::log;
+use crate::ws;
 use crate::Config;
 
 /// 后台页面（编译期内嵌，部署时只要一个二进制）
 const ADMIN_HTML: &str = include_str!("../web/index.html");
+/// 网页被控端页面。和后台是两个独立的 HTML，互不影响
+const WEB_HTML: &str = include_str!("../../../web/index.html");
+/// 后台首页右上角的入口，替换 `<!--WEB_ENTRY-->` 占位
+const WEB_ENTRY: &str = r#"<a class="weblink" href="/web" target="_blank" rel="noopener" title="用浏览器作为被控端">网页被控</a>"#;
 
 pub async fn run(cfg: Config, db: Db) -> Result<(), String> {
     let addr = format!("{}:{}", cfg.listen_host, cfg.api_port);
@@ -30,6 +35,8 @@ pub async fn run(cfg: Config, db: Db) -> Result<(), String> {
     let ctx = Arc::new(Ctx {
         db,
         token: cfg.admin_token.clone(),
+        // 桥接固定走本机回环：信令可能只监听 127.0.0.1，走公网地址反而连不上
+        signal_port: cfg.signal_port,
     });
 
     loop {
@@ -47,6 +54,8 @@ pub async fn run(cfg: Config, db: Db) -> Result<(), String> {
 struct Ctx {
     db: Db,
     token: String,
+    /// 本机信令端口，WebSocket 桥接要往这里转
+    signal_port: u16,
 }
 
 struct Req {
@@ -58,6 +67,19 @@ struct Req {
 }
 
 async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result<(), String> {
+    // 白名单在最前面拦：连登录页都不给。放在路由里拦的话，静态资源已经吐出去了，
+    // 端口扫描还是能看出"这里有个管理后台"。
+    let raw_list = crate::access::whitelist_raw(&ctx.db);
+    if !crate::access::allow_admin(&raw_list, _peer.ip()) {
+        log::warn(&format!("后台访问被白名单拒绝：{}", _peer.ip()));
+        let body = serde_json::to_vec(&serde_json::json!({
+            "error": "此 IP 不在管理后台白名单内"
+        }))
+        .unwrap_or_default();
+        let _ = respond(&mut sock, 403, "application/json; charset=utf-8", &body).await;
+        return Ok(());
+    }
+
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
 
@@ -98,6 +120,24 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
             "authorization" => auth = value.to_string(),
             _ => {}
         }
+    }
+
+    // WebSocket 升级：浏览器被控端走这条路。
+    // 必须在读 body 之前拦下——升级请求没有 body，接着往下读会一直阻塞到超时。
+    if let Some(key) = ws::find_key(&head) {
+        let accept = ws::accept_key(&key);
+        // 不能用 Rust 的行续接（反斜杠换行）：续接会保留下一行的缩进，
+        // 响应头里就会冒出十几个空格，浏览器解析 Sec-WebSocket-Accept 时拿到空值直接断。
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.map_err(|e| e.to_string())?;
+        sock.flush().await.ok();
+        // 握手读完时可能已经把第一帧一起读进来了，必须原样交给桥接，
+        // 否则浏览器发的第一条 Hello 直接丢，表现是"连上了但一直不上线"
+        let leftover = raw[head_end..].to_vec();
+        let signal = format!("127.0.0.1:{}", ctx.signal_port);
+        return ws::bridge(sock, leftover, signal).await;
     }
 
     // 读 body
@@ -179,8 +219,17 @@ async fn route(ctx: &Ctx, req: Req) -> Result<(u16, String, Vec<u8>), String> {
     let json = "application/json; charset=utf-8".to_string();
     let html = "text/html; charset=utf-8".to_string();
 
-    // 静态页不需要令牌
+    // 网页被控端
+    if req.path == "/web" || req.path == "/web/" || req.path == "/web/index.html" {
+        return Ok((200, html, WEB_HTML.as_bytes().to_vec()));
+    }
+
+    // 后台首页。顺手把「网页被控」的入口塞进去，不然没人知道有这个页面
     if req.path == "/" || req.path == "/index.html" {
+        if ADMIN_HTML.contains("<!--WEB_ENTRY-->") {
+            let page = ADMIN_HTML.replace("<!--WEB_ENTRY-->", WEB_ENTRY);
+            return Ok((200, html, page.into_bytes()));
+        }
         return Ok((200, html, ADMIN_HTML.as_bytes().to_vec()));
     }
     if req.path == "/favicon.ico" {
@@ -202,7 +251,7 @@ async fn route(ctx: &Ctx, req: Req) -> Result<(u16, String, Vec<u8>), String> {
     }
 
     // 客户端查自己用量：不需要后台令牌，只按 ID 查（用量信息本身不敏感）
-    if let Some(rest) = req.path.strip_prefix("/api/client/usage") {
+    if let Some(_rest) = req.path.strip_prefix("/api/client/usage") {
         if req.method == "GET" {
             let id = req.query.get("id").cloned().unwrap_or_default();
             if id.is_empty() {
@@ -262,7 +311,9 @@ async fn route(ctx: &Ctx, req: Req) -> Result<(u16, String, Vec<u8>), String> {
             serde_json::json!({
                 "unlimited": db::unlimited(&ctx.db),
                 "trial_gb": qzoj_proto::TRIAL_QUOTA_BYTES as f64 / 1e9,
-                "log_level": std::env::var("QZOJ_LOG_LEVEL").unwrap_or_else(|_| "info".into()),
+                "log_level": log::level_name(),
+                "speed_kbps": crate::access::speed_limit(&ctx.db),
+                "admin_whitelist": crate::access::whitelist_raw(&ctx.db),
             })
         }
         ("POST", "/api/config") => {
@@ -271,7 +322,35 @@ async fn route(ctx: &Ctx, req: Req) -> Result<(u16, String, Vec<u8>), String> {
                 db::set_unlimited(&ctx.db, on);
                 log::info(&format!("后台切换流量策略：{}", if on { "无限" } else { "计费" }));
             }
-            serde_json::json!({"ok": true, "unlimited": db::unlimited(&ctx.db)})
+            if let Some(v) = req.query.get("log_level") {
+                let ok = log::set_level_name(v);
+                if ok {
+                    log::info(&format!("后台调整日志级别：{v}"));
+                }
+            }
+            if let Some(v) = req.query.get("speed_kbps") {
+                let kbps: u32 = v.parse().unwrap_or(0);
+                crate::access::set_speed_limit(&ctx.db, kbps);
+                log::info(&format!(
+                    "后台调整会话限速：{}",
+                    if kbps == 0 { "不限".to_string() } else { format!("{kbps} kbps") }
+                ));
+                db::add_event(&ctx.db, "info", "config", &format!("会话限速改为 {kbps} kbps"));
+            }
+            if let Some(v) = req.query.get("admin_whitelist") {
+                // 空串是合法输入，意思是"取消白名单"，所以不能用 unwrap_or 兜底
+                crate::access::set_whitelist(&ctx.db, v);
+                let now = crate::access::whitelist_raw(&ctx.db);
+                log::info(&format!("后台调整访问白名单：{}", if now.is_empty() { "不限".into() } else { now.clone() }));
+                db::add_event(&ctx.db, "warn", "config", &format!("访问白名单改为：{}", if now.is_empty() { "不限".into() } else { now }));
+            }
+            serde_json::json!({
+                "ok": true,
+                "unlimited": db::unlimited(&ctx.db),
+                "log_level": log::level_name(),
+                "speed_kbps": crate::access::speed_limit(&ctx.db),
+                "admin_whitelist": crate::access::whitelist_raw(&ctx.db),
+            })
         }
         // 单台设备详情
         ("GET", p) if p.starts_with("/api/devices/") && !p.ends_with("/ban") && !p.ends_with("/grant") && !p.ends_with("/quota") => {
@@ -347,6 +426,7 @@ async fn respond(
         200 => "OK",
         204 => "No Content",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         _ => "OK",
     };

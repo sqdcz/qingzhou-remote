@@ -30,6 +30,7 @@ pub fn show(ctx: &egui::Context, st: &mut State, net: &mut crate::net_task::NetT
     let mut close = false;
     let mut want_quality: Option<u8> = None;
     let mut want_keyframe = false;
+    let mut open_term: Option<bool> = None;
 
     egui::Area::new(egui::Id::new("session-area"))
         .order(egui::Order::Middle)
@@ -86,9 +87,10 @@ pub fn show(ctx: &egui::Context, st: &mut State, net: &mut crate::net_task::NetT
             widgets::pill(&p, pos2(x + nw + 8.0, bar.center().y), sess.path, tag_col, tag_bg, theme::FONT_TINY);
 
             // 右侧工具：断开 / 关键帧 / 画质
-            let tools: [(&str, Icon, f32, bool); 4] = [
+            let tools: [(&str, Icon, f32, bool); 5] = [
                 ("断开", Icon::Close, 62.0, true),
                 ("副屏", Icon::Tv, 46.0, true),
+                ("终端", Icon::Term, 46.0, true),
                 ("刷新", Icon::Refresh, 40.0, false),
                 ("画质", Icon::Monitor, 34.0, false),
             ];
@@ -97,6 +99,7 @@ pub fn show(ctx: &egui::Context, st: &mut State, net: &mut crate::net_task::NetT
                 let is_disconnect = *label == "断开";
                 let is_refresh = *label == "刷新";
                 let is_secondary = *label == "副屏";
+                let is_term = *label == "终端";
                 let sec_on = st.secondary.is_some();
                 let picking = st.sec_picking;
                 let r = Rect::from_min_size(pos2(tx - w, bar.center().y - 14.0), vec2(*w, 28.0));
@@ -108,7 +111,7 @@ pub fn show(ctx: &egui::Context, st: &mut State, net: &mut crate::net_task::NetT
                 if *as_text {
                     let col = if is_disconnect {
                         if resp.hovered() { Color32::WHITE } else { pal.danger }
-                    } else if picking || (is_secondary && sec_on) {
+                    } else if picking || (is_secondary && sec_on) || (is_term && st.term_open) {
                         pal.brand
                     } else {
                         pod_text(&pal, resp.hovered())
@@ -122,7 +125,7 @@ pub fn show(ctx: &egui::Context, st: &mut State, net: &mut crate::net_task::NetT
                         col,
                     );
                     // 副屏开启时加一个圆点在左上角，一眼看得出状态
-                    if is_secondary && sec_on {
+                    if (is_secondary && sec_on) || (is_term && st.term_open) {
                         p.circle_filled(pos2(r.left() + 7.0, r.top() + 7.0), 3.0, pal.brand);
                     }
                 } else {
@@ -139,6 +142,8 @@ pub fn show(ctx: &egui::Context, st: &mut State, net: &mut crate::net_task::NetT
                         close = true;
                     } else if is_refresh {
                         want_keyframe = true;
+                    } else if is_term {
+                        open_term = Some(!st.term_open);
                     } else if is_secondary {
                         if st.sec_picking {
                             // 再点一次取消框选
@@ -272,6 +277,18 @@ pub fn show(ctx: &egui::Context, st: &mut State, net: &mut crate::net_task::NetT
             1 => "画质：均衡（约 3 Mbps）",
             _ => "画质：清晰（约 6 Mbps）",
         });
+    }
+
+    if let Some(on) = open_term {
+        if on {
+            net.open_terminal(st);
+        } else {
+            net.close_terminal(st);
+        }
+    }
+    // 终端面板要盖在画面之上，单独一层
+    if st.term_open {
+        term_panel(ctx, st);
     }
 
     if close {
@@ -548,4 +565,136 @@ fn secondary_picker(ui: &egui::Ui, img: Rect, st: &mut State, pal: &Palette) {
 /// 工具栏文字色：悬停时亮一点
 fn pod_text(pal: &Palette, hovered: bool) -> Color32 {
     if hovered { pal.brand } else { pal.text_secondary }
+}
+
+/* ==========================================================================
+   远程终端面板
+   ========================================================================== */
+
+/// 终端不是一个嵌在窗口里的假终端，而是「本机端口 + 系统终端」。
+///
+/// 面板本身只做三件事：说清楚现在什么状态、给出可复制的一行命令、
+/// 提供「拉起终端」按钮。真的终端窗口由系统程序开，体验与本机终端一致。
+fn term_panel(ctx: &egui::Context, st: &mut crate::app::State) {
+    let pal = st.pal();
+    let screen = ctx.screen_rect();
+    let w = 460.0f32.min(screen.width() - 48.0);
+    let h = 236.0f32.min(screen.height() - 120.0);
+    let rect = Rect::from_center_size(screen.center(), vec2(w, h));
+
+    egui::Area::new(egui::Id::new("term-panel"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            ui.set_min_size(rect.size());
+            let p = ui.painter().clone();
+            p.rect_filled(rect, CornerRadius::same(10), pal.card);
+            p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+
+            let mut y = rect.top() + 16.0;
+            text(
+                &p,
+                pos2(rect.left() + 18.0, y + 8.0),
+                Align2::LEFT_CENTER,
+                "远程终端",
+                theme::FONT_CARD_TITLE,
+                pal.text,
+            );
+            // 关闭
+            let xr = Rect::from_min_size(pos2(rect.right() - 36.0, y - 2.0), vec2(24.0, 24.0));
+            let rresp = ui.interact(xr, ui.id().with("term-x"), Sense::click());
+            if rresp.hovered() {
+                p.rect_filled(xr, CornerRadius::same(6), pal.bg_hover);
+            }
+            draw_icon(
+                &p,
+                Rect::from_center_size(xr.center(), Vec2::splat(14.0)),
+                Icon::Close,
+                if rresp.hovered() { pal.text } else { pal.text_secondary },
+                1.6,
+            );
+            if rresp.clicked() {
+                st.term_open = false;
+            }
+            y += 34.0;
+
+            let state = if st.term_state.is_empty() { "正在准备…".to_string() } else { st.term_state.clone() };
+            text(
+                &p,
+                pos2(rect.left() + 18.0, y),
+                Align2::LEFT_CENTER,
+                &state,
+                theme::FONT_SMALL,
+                if st.term_live { pal.success } else { pal.text_secondary },
+            );
+            y += 28.0;
+
+            // 可复制的连接信息
+            if st.term_port > 0 {
+                let line = format!("telnet 127.0.0.1 {}", st.term_port);
+                let boxr = Rect::from_min_size(pos2(rect.left() + 18.0, y - 12.0), vec2(w - 36.0, 32.0));
+                p.rect_filled(boxr, CornerRadius::same(6), pal.bg);
+                text(
+                    &p,
+                    pos2(boxr.left() + 10.0, boxr.center().y),
+                    Align2::LEFT_CENTER,
+                    &line,
+                    theme::FONT_SMALL,
+                    pal.text_secondary,
+                );
+                let cr = Rect::from_min_size(pos2(boxr.right() - 56.0, boxr.center().y - 11.0), vec2(48.0, 22.0));
+                let cresp = ui.interact(cr, ui.id().with("term-copy"), Sense::click());
+                if cresp.hovered() {
+                    p.rect_filled(cr, CornerRadius::same(5), pal.bg_hover);
+                }
+                text(
+                    &p,
+                    cr.center(),
+                    Align2::CENTER_CENTER,
+                    "复制",
+                    theme::FONT_TINY,
+                    if cresp.hovered() { pal.brand } else { pal.text_tertiary },
+                );
+                if cresp.clicked() {
+                    ui.ctx().copy_text(line.clone());
+                    st.toast("命令已复制");
+                }
+                y += 36.0;
+            }
+
+            // 两个按钮：拉起终端 / 结束
+            y += 8.0;
+            let b1 = Rect::from_min_size(pos2(rect.left() + 18.0, y), vec2(132.0, 32.0));
+            let b1r = ui.interact(b1, ui.id().with("term-open"), Sense::click());
+            p.rect_filled(b1, CornerRadius::same(6), if b1r.hovered() { pal.brand_hover } else { pal.brand });
+            text(&p, b1.center(), Align2::CENTER_CENTER, "打开终端窗口", theme::FONT_SMALL, Color32::WHITE);
+            if b1r.clicked() && st.term_port > 0 {
+                st.term_launch = true;
+            }
+
+            let b2 = Rect::from_min_size(pos2(rect.left() + 158.0, y), vec2(88.0, 32.0));
+            let b2r = ui.interact(b2, ui.id().with("term-stop"), Sense::click());
+            p.rect_filled(b2, CornerRadius::same(6), if b2r.hovered() { pal.bg_hover } else { pal.bg });
+            text(
+                &p,
+                b2.center(),
+                Align2::CENTER_CENTER,
+                "结束终端",
+                theme::FONT_SMALL,
+                if b2r.hovered() { pal.danger } else { pal.text_secondary },
+            );
+            if b2r.clicked() {
+                st.term_close = true;
+            }
+
+            let note = "终端跑在对方机器上，你在这边敲的每个键都会到对方系统里。";
+            text(
+                &p,
+                pos2(rect.left() + 18.0, rect.bottom() - 18.0),
+                Align2::LEFT_CENTER,
+                note,
+                theme::FONT_TINY,
+                pal.text_tertiary,
+            );
+        });
 }

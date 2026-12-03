@@ -85,6 +85,21 @@ pub struct Outbox {
 const OUTBOX_CAP: usize = 8192;
 
 impl Outbox {
+    /// 一个"什么都发不出去"的发件箱，专给测试用。
+    ///
+    /// 直接构造一个真的需要整条 Conn（带 socket、读线程），测试里只关心
+    /// "能不能建出对象"时没必要背那套开销。
+    pub fn detached() -> Outbox {
+        // SyncSender 用 sync_channel 建；容量 1 且接收端立刻丢弃，
+        // 之后所有 send 都会失败——正好就是"对端已断"的语义
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        drop(rx);
+        Outbox {
+            tx,
+            cipher: Arc::new(Mutex::new(None)),
+        }
+    }
+
     pub fn send(&self, msg: &Msg) -> Result<(), String> {
         let kind = msg.kind();
         let bytes = {
