@@ -16,6 +16,9 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -314,9 +317,9 @@ internal fun SessionScreen(
                 Modifier
                     .align(Alignment.CenterEnd)
                     .windowInsetsPadding(WindowInsets.displayCutout)
-                    .padding(end = 8.dp)
-                    .background(Color(0xCC101216), RoundedCornerShape(16.dp))
-                    .padding(vertical = 6.dp),
+                    .padding(end = 6.dp)
+                    .background(Color(0x99101216), RoundedCornerShape(14.dp))
+                    .padding(vertical = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
@@ -339,16 +342,52 @@ internal fun SessionScreen(
     }
 
     if (showSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { showSheet = false },
-            sheetState = sheetState,
-            containerColor = Color(0xFF15171C),
-            contentColor = Color.White,
-        ) {
-            Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 28.dp)) {
-                SheetTitle("显示")
+        // 右侧抽屉，占屏幕约 1/3。之前是底部弹层 + 侧边一条大按钮，
+        // 横屏时挡画面、竖屏时又占掉一截，现在统一成这一块可读可调的面板。
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val panelW = maxWidth * 0.40f
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color(0x99000000))
+                    .clickable(
+                        indication = null,
+                        interactionSource = androidx.compose.foundation.interaction.MutableInteractionSource(),
+                    ) { showSheet = false }
+            )
+            Column(
+                Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight()
+                    .width(panelW)
+                    .background(Color(0xFF15171C))
+                    .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 14.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("操作", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.weight(1f))
+                    Text("关闭", fontSize = 12.sp, color = Color(0xFF8A8F98),
+                        modifier = Modifier.clickable(
+                            indication = null,
+                            interactionSource = androidx.compose.foundation.interaction.MutableInteractionSource(),
+                        ) { showSheet = false })
+                }
 
+                Spacer(Modifier.height(12.dp))
+                // 实时状态：分辨率/码率/帧率/延迟，让人知道当前到底什么规格
+                Column(
+                    Modifier.fillMaxWidth().background(Color(0xFF1E2128), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    val (rw, rh) = view?.remoteSize() ?: (0 to 0)
+                    InfoLine("画面", if (rw > 0) "$rw × $rh" else "—")
+                    InfoLine("传输", stats)
+                }
+
+                Spacer(Modifier.height(14.dp))
                 SheetLabel("画质")
                 SegRow(
                     options = listOf("流畅", "均衡", "清晰"),
@@ -360,10 +399,16 @@ internal fun SessionScreen(
                     engine.videoPref(quality, fps)
                 }
 
-                Spacer(Modifier.height(14.dp))
+                Text(
+                    listOf("码率上限 1.5 Mbps", "码率上限 3 Mbps", "码率上限 6 Mbps")[quality.coerceIn(0, 2)],
+                    color = Color(0xFF8A8F98), fontSize = 10.sp,
+                    modifier = Modifier.padding(start = 2.dp, top = 4.dp),
+                )
+
+                Spacer(Modifier.height(12.dp))
                 SheetLabel("帧率")
                 SegRow(
-                    options = listOf("30 帧", "60 帧"),
+                    options = listOf("30", "60"),
                     selected = if (fps >= 60) 1 else 0,
                     vip = emptyList(),
                 ) {
@@ -372,36 +417,32 @@ internal fun SessionScreen(
                     engine.videoPref(quality, fps)
                 }
 
-                Spacer(Modifier.height(14.dp))
-                SheetLabel("画面")
+                Spacer(Modifier.height(12.dp))
+                SheetLabel("显示比例")
                 SegRow(
-                    options = listOf("铺满屏幕", "整屏显示"),
-                    selected = if (view?.fitMode == RemoteView.FitMode.FIT) 1 else 0,
+                    options = listOf("适应", "铺满"),
+                    selected = if (view?.fitMode == RemoteView.FitMode.FILL) 1 else 0,
                     vip = emptyList(),
                 ) {
-                    val want = if (it == 0) RemoteView.FitMode.FILL else RemoteView.FitMode.FIT
+                    val want = if (it == 0) RemoteView.FitMode.FIT else RemoteView.FitMode.FILL
                     while (view?.fitMode != want) view?.cycleFitMode()
                 }
 
-                Spacer(Modifier.height(18.dp))
-                SheetTitle("其他")
-
-                SheetRow("重新请求画面", trailing = null) {
+                Spacer(Modifier.height(6.dp))
+                SheetRow("复位缩放", null) { view?.resetView() }
+                SheetRow("重新请求画面", null) {
                     engine.control(0)
                     showSheet = false
                 }
-                SheetRow("发送文件", trailing = null) {
-                    showSheet = false
-                    picker.launch(arrayOf("*/*"))
-                }
-                SheetRow(
-                    if (secondaryOn) "退出副屏" else "开启副屏",
-                    trailing = null,
-                ) {
+                SheetRow(if (secondaryOn) "退出副屏" else "开启副屏", null) {
                     onToggleSecondary(view)
                     showSheet = false
                 }
-                SheetRow("断开连接", trailing = null, danger = true) {
+                SheetRow("发送文件", null) {
+                    showSheet = false
+                    picker.launch(arrayOf("*/*"))
+                }
+                SheetRow("断开连接", null, danger = true) {
                     showSheet = false
                     onBack()
                 }
@@ -474,16 +515,14 @@ private fun SideDockItem(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     onClick: () -> Unit,
 ) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
+    Box(
         modifier = Modifier
-            .width(56.dp)
-            .clickable(indication = null, interactionSource = androidx.compose.foundation.interaction.MutableInteractionSource()) { onClick() }
-            .padding(vertical = 8.dp),
+            .width(44.dp)
+            .height(44.dp)
+            .clickable(indication = null, interactionSource = androidx.compose.foundation.interaction.MutableInteractionSource()) { onClick() },
+        contentAlignment = Alignment.Center,
     ) {
         Icon(icon, contentDescription = label, tint = Color(0xFFE8EAED), modifier = Modifier.size(20.dp))
-        Spacer(Modifier.height(2.dp))
-        Text(label, color = Color(0xFFE8EAED), fontSize = 9.sp)
     }
 }
 
@@ -552,7 +591,7 @@ private fun SegRow(
                 Text(
                     label + if (vip.getOrNull(i) == true) " VIP" else "",
                     color = if (on) Color.White else Color(0xFFC6CBD4),
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                     fontWeight = if (on) FontWeight.Medium else FontWeight.Normal,
                 )
             }
@@ -591,4 +630,19 @@ private fun queryName(ctx: Context, uri: Uri): String? {
             if (i >= 0 && c.moveToFirst()) c.getString(i) else null
         }
     }.getOrNull()
+}
+
+/** 抽屉里的一行「标签 + 值」 */
+@Composable
+private fun InfoLine(label: String, value: String) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, color = Color(0xFF8A8F98), fontSize = 10.sp)
+        Spacer(Modifier.width(8.dp))
+        Text(
+            value, color = Color(0xFFE6E8EC), fontSize = 10.sp,
+            maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+        )
+    }
 }

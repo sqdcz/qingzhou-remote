@@ -51,7 +51,7 @@ class RemoteView(context: Context) : View(context) {
 
     /** 显示模式：FILL=按宽度铺满（默认，消除大黑边），FIT=整屏装下（可能留黑边） */
     enum class FitMode { FILL, FIT }
-    var fitMode = FitMode.FILL
+    var fitMode = FitMode.FIT
         private set
 
     fun cycleFitMode(): FitMode {
@@ -123,6 +123,9 @@ class RemoteView(context: Context) : View(context) {
     fun stopLoop() {
         looping = false
     }
+
+    /** 远端分辨率，给侧边面板显示用 */
+    fun remoteSize(): Pair<Int, Int> = sw to sh
 
     fun resetView() {
         zoom = 1f
@@ -285,7 +288,7 @@ class RemoteView(context: Context) : View(context) {
                     if (kotlin.math.abs(d - pinchDist) > 12f) {
                         pinching = true
                         if (pinchDist > 1f) {
-                            zoom = (zoomStart * (d / pinchDist)).coerceIn(0.5f, 6f)
+                            zoom = (zoomStart * (d / pinchDist)).coerceIn(0.8f, 4f)
                         }
                         panX += cx - pinchCx
                         panY += cy - pinchCy
