@@ -49,6 +49,11 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("fps", 30).let { if (it >= 60) 60 else 30 }
         set(v) = sp.edit().putInt("fps", if (v >= 60) 60 else 30).apply()
 
+    /** 操作方式：true=触控板（相对移动），false=直接点击（绝对映射） */
+    var touchpad: Boolean
+        get() = sp.getBoolean("touchpad", true)
+        set(v) = sp.edit().putBoolean("touchpad", v).apply()
+
     /** 开机自启：开机后保持信令在线，打开 App 就能立刻连 */
     var autostart: Boolean
         get() = sp.getBoolean("autostart", false)

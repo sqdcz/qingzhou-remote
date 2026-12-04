@@ -212,6 +212,7 @@ class RemoteView(context: Context) : View(context) {
 
         canvas.drawColor(Color.BLACK)
         canvas.drawBitmap(bmp, null, RectF(left, top, left + dw, top + dh), paint)
+        if (touchpadMode && padInit) drawPadCursor(canvas, bmp)
     }
 
     /* ---------------- 触摸 ---------------- */
@@ -239,8 +240,13 @@ class RemoteView(context: Context) : View(context) {
 
     private fun send(kind: Int, button: Int = 0, arg: Int = 0) {
         val (rx, ry) = toRemote(lastX, lastY)
+        sendAbs(rx.toFloat(), ry.toFloat(), kind, button, arg)
+    }
+
+    /** 直接按远端坐标发事件（触控板模式用它，不经过视图坐标换算） */
+    private fun sendAbs(rx: Float, ry: Float, kind: Int, button: Int = 0, arg: Int = 0) {
         try {
-            NativeBridge.nativePointer(engine.handle(), rx, ry, kind, button, arg)
+            NativeBridge.nativePointer(engine.handle(), rx.toInt(), ry.toInt(), kind, button, arg)
         } catch (_: Throwable) {
         }
     }
@@ -259,6 +265,27 @@ class RemoteView(context: Context) : View(context) {
      * 之前的问题：ACTION_DOWN 就发左键 Down，导致想移动鼠标时
      * 一按下去就点了左键，拖选、移动全乱——用户觉得"控制不了"。
      */
+    /**
+     * 操作模式。
+     * - false = 直接点击：手指点哪儿，电脑光标就去哪儿（整屏适应时很难点准）
+     * - true  = 触控板：滑动是相对移动，轻点是左键，长按右键，手机上还有个可见光标
+     */
+    var touchpadMode = false
+        private set
+
+    fun setTouchpad(on: Boolean) {
+        touchpadMode = on
+        padInit = false
+        invalidate()
+    }
+
+    /** 触控板模式维护的远端光标位置（远端坐标系） */
+    private var padRx = 0f
+    private var padRy = 0f
+    private var padInit = false
+    private var padLastX = 0f
+    private var padLastY = 0f
+
     private var touching = false
     private var moved = false          // 本次触摸是否已经移动（区分点击与滑动）
     private var pinching = false       // 双指是否捏合/平移（而非滚动）
@@ -313,6 +340,11 @@ class RemoteView(context: Context) : View(context) {
             return true
         }
 
+        if (touchpadMode) {
+            handleTouchpad(e)
+            return true
+        }
+
         lastX = e.x
         lastY = e.y
         when (e.actionMasked) {
@@ -355,6 +387,87 @@ class RemoteView(context: Context) : View(context) {
             }
         }
         return true
+    }
+
+    /**
+     * 触控板模式：手指在屏幕上滑动 = 相对移动远端光标。
+     *
+     * 为什么需要它：整屏适应后电脑画面只占屏幕中间一条，直接点按几乎不可能
+     * 点准目标，手感完全失控。触控板模式不要求点准——滑动靠近，轻点确认。
+     */
+    private fun handleTouchpad(e: MotionEvent) {
+        lastX = e.x
+        lastY = e.y
+        if (!padInit) {
+            val m = screen
+            if (m != null) {
+                padRx = m.width / 2f
+                padRy = m.height / 2f
+            }
+            padInit = true
+        }
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downAt = SystemClock.uptimeMillis()
+                downX = e.x
+                downY = e.y
+                padLastX = e.x
+                padLastY = e.y
+                touching = true
+                moved = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = e.x - padLastX
+                val dy = e.y - padLastY
+                padLastX = e.x
+                padLastY = e.y
+                if (abs(e.x - downX) + abs(e.y - downY) > 6f) moved = true
+                if (!moved) return
+                // 换算倍率只跟"远端宽 / 视图宽"有关，**刻意不含缩放**：
+                // 早先按画面缩放算，一放大光标就飞，手感完全没法用。
+                // 0.9 让一整屏宽度的滑动大约走完 90% 桌面，正好够用又不飘。
+                val m = screen ?: return
+                if (width <= 0) return
+                val k = (m.width / width.toFloat()).coerceIn(0.5f, 6f) * 0.9f
+                padRx = (padRx + dx * k).coerceIn(0f, (m.width - 1).toFloat())
+                padRy = (padRy + dy * k).coerceIn(0f, (m.height - 1).toFloat())
+                sendAbs(padRx, padRy, 0)
+                invalidate()
+            }
+            MotionEvent.ACTION_UP -> {
+                if (touching && !moved) {
+                    val held = SystemClock.uptimeMillis() - downAt
+                    sendAbs(padRx, padRy, 0)
+                    if (held >= 420L) {
+                        sendAbs(padRx, padRy, 1, 1)
+                        sendAbs(padRx, padRy, 2, 1)
+                    } else {
+                        sendAbs(padRx, padRy, 1, 0)
+                        sendAbs(padRx, padRy, 2, 0)
+                    }
+                }
+                touching = false
+                moved = false
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                touching = false
+                moved = false
+            }
+        }
+    }
+
+    /** 触控板模式下画一个本地光标，让人知道点在哪 */
+    private fun drawPadCursor(canvas: Canvas, bmp: Bitmap) {
+        val t = transform(bmp)
+        val x = t[1] + padRx * t[0]
+        val y = t[2] + padRy * t[0]
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xCCFFFFFF.toInt() }
+        val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x99000000.toInt(); style = Paint.Style.STROKE; strokeWidth = 3f
+        }
+        canvas.drawCircle(x, y, 14f, fill)
+        canvas.drawCircle(x, y, 14f, edge)
+        canvas.drawCircle(x, y, 3f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF1A1D24.toInt() })
     }
 
     // 双指滚动累计量

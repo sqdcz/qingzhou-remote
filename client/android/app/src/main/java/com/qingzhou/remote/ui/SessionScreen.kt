@@ -112,6 +112,7 @@ internal fun SessionScreen(
 
     var quality by remember { mutableStateOf(prefs.quality) }
     var fps by remember { mutableStateOf(prefs.fps) }
+    var touchpad by remember { mutableStateOf(prefs.touchpad) }
 
     // 首次进入就把偏好推给被控端，别等用户去调
     LaunchedEffect(Unit) {
@@ -196,9 +197,15 @@ internal fun SessionScreen(
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val dockOnSide = maxWidth > maxHeight
         AndroidView(
-            factory = { c -> RemoteView(c).also { view = it; it.startLoop() } },
+            factory = { c ->
+                RemoteView(c).also {
+                    view = it
+                    it.setTouchpad(touchpad)
+                    it.startLoop()
+                }
+            },
             modifier = Modifier.fillMaxSize(),
-            update = { v -> view = v; v.startLoop() },
+            update = { v -> view = v; v.setTouchpad(touchpad); v.startLoop() },
         )
 
         // 注意：这里**不能**放全屏的点击层。上一版为了"点画面收起浮层"盖了一层
@@ -427,6 +434,24 @@ internal fun SessionScreen(
                     val want = if (it == 0) RemoteView.FitMode.FIT else RemoteView.FitMode.FILL
                     while (view?.fitMode != want) view?.cycleFitMode()
                 }
+
+                Spacer(Modifier.height(12.dp))
+                SheetLabel("操作方式")
+                SegRow(
+                    options = listOf("触控板", "直接点"),
+                    selected = if (touchpad) 0 else 1,
+                    vip = emptyList(),
+                ) {
+                    touchpad = it == 0
+                    prefs.touchpad = touchpad
+                    view?.setTouchpad(touchpad)
+                }
+                Text(
+                    if (touchpad) "滑动=移动光标，轻点=左键，长按=右键"
+                    else "点到哪，光标就跳到哪（整屏适应时不容易点准）",
+                    color = Color(0xFF8A8F98), fontSize = 10.sp,
+                    modifier = Modifier.padding(start = 2.dp, top = 4.dp),
+                )
 
                 Spacer(Modifier.height(6.dp))
                 SheetRow("复位缩放", null) { view?.resetView() }
