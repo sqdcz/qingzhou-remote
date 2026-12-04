@@ -34,13 +34,15 @@ pub struct Encoder {
     pub quality: u8,
     /// 实际使用的编码（由握手协商决定）：`CODEC_JPEG` 或 `CODEC_H264`
     pub codec: u8,
+    /// 目标帧率。抓屏循环按它算间隔，主控端可以实时调
+    pub fps: u32,
     /// H.264 编码器（懒创建：切到 H.264 才付这份开销）
     h264: Option<H264Enc>,
 }
 
 impl Encoder {
     pub fn with_codec(codec: u8, quality: u8) -> Self {
-        Self { prev: None, seq: 0, quality, codec, h264: None }
+        Self { prev: None, seq: 0, quality, codec, fps: 30, h264: None }
     }
 
     /// 尺寸变了就扔掉参考帧，下次一定发关键帧

@@ -977,6 +977,24 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeControl<
     }
 }
 
+/// 画面偏好：画质档位 + 目标帧率。
+/// 单独一个入口而不是塞进 nativeControl 的魔数表——那张表已经够难读了。
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeVideoPref<'l>(
+    _env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    h: jlong,
+    quality: jint,
+    fps: jint,
+) {
+    let Some(c) = take(h) else { return };
+    let Some(v) = c.viewer.as_ref() else { return };
+    v.control(Control::VideoPref {
+        quality: quality.clamp(0, 2) as u8,
+        fps: fps.clamp(10, 60) as u8,
+    });
+}
+
 /// 发剪贴板给对方
 #[no_mangle]
 pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeClipboard<'l>(

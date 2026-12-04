@@ -39,6 +39,16 @@ class Prefs(ctx: Context) {
         get() = sp.getString("last_pwd", "") ?: ""
         set(v) = sp.edit().putString("last_pwd", v).apply()
 
+    /** 画质档位：0=流畅 1=均衡 2=清晰。下次连上会自动推给被控端 */
+    var quality: Int
+        get() = sp.getInt("quality", 1).coerceIn(0, 2)
+        set(v) = sp.edit().putInt("quality", v.coerceIn(0, 2)).apply()
+
+    /** 目标帧率：30 或 60。局域网下 60 明显更跟手，跨网建议留 30 */
+    var fps: Int
+        get() = sp.getInt("fps", 30).let { if (it >= 60) 60 else 30 }
+        set(v) = sp.edit().putInt("fps", if (v >= 60) 60 else 30).apply()
+
     /** 开机自启：开机后保持信令在线，打开 App 就能立刻连 */
     var autostart: Boolean
         get() = sp.getBoolean("autostart", false)

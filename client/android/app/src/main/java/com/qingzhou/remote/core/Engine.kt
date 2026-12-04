@@ -80,6 +80,9 @@ class Engine private constructor() {
 
     fun control(what: Int) = NativeBridge.nativeControl(handle(), what)
 
+    /** 下发画质与目标帧率（被控端据此调编码参数与采集节奏） */
+    fun videoPref(quality: Int, fps: Int) = NativeBridge.nativeVideoPref(handle(), quality, fps)
+
     fun text(t: String) = NativeBridge.nativeText(handle(), t)
 
     fun clipboard(t: String) = NativeBridge.nativeClipboard(handle(), t)

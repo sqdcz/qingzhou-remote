@@ -133,8 +133,6 @@ impl Host {
                     let mut force_key = true;
                     let mut next = Instant::now();
                     let mut recv_files = crate::file_transfer::Receiver::new(crate::file_transfer::progress_map());
-                    // 目标 30 fps，但按"到点才抓"控速，抓屏本身不占满 CPU
-                    let frame_gap = Duration::from_millis(33);
 
                     while !stop.load(Ordering::Relaxed) && conn.alive() {
                         // 先看有没有控制指令（请求关键帧 / 改画质 / 断开）
@@ -164,6 +162,8 @@ impl Host {
                             );
                         }
 
+                        // 帧率可被主控端实时调整（Control::VideoPref），每轮重算
+                        let frame_gap = Duration::from_millis((1000 / enc.fps.max(10) as u64).max(1));
                         let now = Instant::now();
                         if now < next {
                             thread::sleep((next - now).min(Duration::from_millis(8)));
@@ -312,6 +312,13 @@ fn dispatch_to_host(
                     Control::Keyframe => *force_key = true,
                     Control::Quality(q) => {
                         enc.quality = q.min(2);
+                        *force_key = true;
+                    }
+                    Control::VideoPref { quality, fps } => {
+                        enc.quality = quality.min(2);
+                        // 帧率上限放宽到 60：局域网下 60 帧明显更跟手；
+                        // 太低（<10）就没法操作了，下限兜到 10
+                        enc.fps = fps.clamp(10, 60) as u32;
                         *force_key = true;
                     }
                     Control::Ping(t) => {

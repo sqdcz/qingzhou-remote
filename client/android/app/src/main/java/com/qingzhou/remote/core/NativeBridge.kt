@@ -44,6 +44,9 @@ object NativeBridge {
     /** 0=关键帧 1=断开 2=隐私开 3=隐私关 */
     external fun nativeControl(h: Long, what: Int)
 
+    /** 画面偏好：画质 0/1/2、目标帧率 10~60 */
+    external fun nativeVideoPref(h: Long, quality: Int, fps: Int)
+
     external fun nativeClipboard(h: Long, text: String)
 
     /** 设置接收文件的保存目录 */
