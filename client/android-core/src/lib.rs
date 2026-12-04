@@ -318,7 +318,20 @@ impl Core {
             &format!("\"stage\":{}", jstr("正在通过中继连接")),
         );
         match transport::join_relay(&relay, session, &token, true, Duration::from_secs(8)) {
-            Ok(conn) => self.open_viewer(conn, false),
+            Ok(mut conn) => {
+                // 中继只把两条 TCP 接起来，配上的不一定是我们要的那台机器，
+                // 仍然要握手验身份；握手不过直接判失败，不能进画面
+                match transport::handshake_viewer(
+                    &mut conn,
+                    session,
+                    &self.pwd,
+                    &self.device_name,
+                    Duration::from_millis(2500),
+                ) {
+                    Ok(_) => self.open_viewer(conn, false),
+                    Err(e) => self.fail(&format!("中继握手失败：{e}")),
+                }
+            }
             Err(e) => self.fail(&format!("中继连接失败：{e}")),
         }
     }
@@ -332,8 +345,10 @@ impl Core {
         // 跨网时服务端报的公网地址可能打到 NAT 上别的端口，连上了却永远没帧。
         // 这段时间没首帧就判定假连接，直连的自动切中继，中继的判失败。
         self.first_frame_deadline = Some(Instant::now() + Duration::from_secs(7));
-        let e2ee = Some((self.pwd.clone(), self.session));
-        let v = Viewer::start(conn, e2ee, self.files.clone());
+        // 加密器已经在握手（transport::handshake_viewer）里装好了。
+        // 这里再传 Some 会用一个全新的 Cipher 覆盖掉，序号从 0 重来，双方立刻对不上，
+        // 症状是一帧都解不出来——所以必须传 None。
+        let v = Viewer::start(conn, None, self.files.clone());
         self.viewer = Some(v);
         self.phase = Phase::Viewing;
         self.deadline = None;
@@ -510,20 +525,31 @@ impl Core {
                     self.direct_wait_until = None;
                     let mut cands: Vec<String> = Vec::new();
                     if let Some(a) = self.peer_data_addr.take() {
-                        cands.push(a);
+                        // 对方回的可能是一串：内网地址在前，公网地址在后（逗号分隔）
+                        for one in a.split(',') {
+                            let one = one.trim();
+                            if !one.is_empty() {
+                                cands.push(one.to_string());
+                            }
+                        }
                     }
                     cands.extend(self.pending_cands.iter().cloned());
                     // 去重：同一个地址试两次纯属浪费
                     let mut seen = std::collections::HashSet::new();
                     cands.retain(|c| seen.insert(c.clone()));
+                    // 内网地址优先：同网段第一个就命中，省掉两次 1.2 秒的失败拨号
+                    cands.sort_by_key(|c| if transport::is_private(c) { 0 } else { 1 });
 
                     let (tx, rx) = mpsc::channel();
                     self.direct_rx = Some(rx);
+                    let sid = self.session;
+                    let pwd = self.pwd.clone();
+                    let me = self.device_name.clone();
                     std::thread::Builder::new()
                         .name("qz-a-direct".into())
                         .spawn(move || {
-                            let res = match transport::try_direct(&cands) {
-                                Some((conn, _)) => DirectResult::Ok(conn),
+                            let res = match transport::try_direct(&cands, sid, &pwd, &me) {
+                                Some((conn, _, _)) => DirectResult::Ok(conn),
                                 None => DirectResult::Fail("直连失败".into()),
                             };
                             let _ = tx.send(res);

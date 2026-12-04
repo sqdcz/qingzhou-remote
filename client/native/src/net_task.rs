@@ -60,6 +60,15 @@ pub struct NetTask {
 
     /// 被控端走中继时，后台线程把配对好的 Conn 回传到这里
     pub relay_host_rx: Option<std::sync::mpsc::Receiver<Result<Conn, String>>>,
+    /// 被控端：直连接入后在后台做握手，结果回这里。
+    /// 握手要等对方发 Auth，绝不能放在 UI 帧里阻塞。
+    pub host_hs_rx: Option<std::sync::mpsc::Receiver<Result<Conn, String>>>,
+    /// 主控端：后台线程做「拨号 + 握手」，结果回这里。
+    /// 拨号 1.2 秒 + 握手 1.5 秒，几个候选叠起来能到好几秒，
+    /// 放 UI 帧里就是界面整个冻住——这正是老版本"点连接就卡死"的观感来源。
+    pub connect_rx: Option<std::sync::mpsc::Receiver<Result<(Conn, (u32, u32)), String>>>,
+    /// 上面那次尝试是不是直连（失败后要决定切中继还是直接报错）
+    pub connect_was_direct: bool,
 
     /* ---------------- 主控端：终端与端口转发 ---------------- */
     /// 远程终端（本机为主控时才有）
@@ -78,6 +87,10 @@ pub enum Active {
         texture: Option<egui::TextureHandle>,
         /// 上次贴图的画面版本，没变就不重复上传
         uploaded: u64,
+        /// 会话建立时刻。首帧超时判定要用：连上了却一直没画面＝假连接。
+        opened_at: Instant,
+        /// 这条链路是不是直连。直连没画面要自动切中继，中继没画面只能报错。
+        via_direct: bool,
     },
     /// 别人在看我
     Hosting {
@@ -106,6 +119,9 @@ impl NetTask {
             host_session: None,
             host_peer: None,
             relay_host_rx: None,
+            host_hs_rx: None,
+            connect_rx: None,
+            connect_was_direct: false,
             term: None,
             term_rx: None,
             forwards: Vec::new(),
@@ -222,6 +238,8 @@ impl NetTask {
         self.pump_answer(st);
         self.pump_signal(st, ctx);
         self.pump_listener(st);
+        self.pump_host_handshake(st);
+        self.pump_connect_attempt(st);
         self.pump_relay_host(st);
         // 信令读线程收到事件会 request_repaint()；这里的兜底只负责
         // 「在线时刷 RTT 显示」和「会话时刷画面」，不需要 5fps 那么勤。
@@ -229,6 +247,8 @@ impl NetTask {
         // 被控端在等对方接入时也要勤刷，让等待卡的进度条/文案动起来
         let busy = self.active.is_some()
             || self.relay_host_rx.is_some()
+            || self.host_hs_rx.is_some()
+            || self.connect_rx.is_some()
             || st.host_wait.is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 900 }));
         // 等待接入超时才报失败，别无限转圈。
@@ -337,11 +357,14 @@ impl NetTask {
                     ctx.request_repaint();
                 }
                 SignalEvent::DataPortQuery(q) => {
-                    // 对方想直连我：把本机的实际端口告他
-                    let addr = match (self.public_ip.clone(), self.listener.as_ref()) {
-                        (Some(ip), Some(l)) if !ip.is_empty() => format!("{ip}:{}", l.port),
-                        _ => String::new(),
-                    };
+                    // 对方想直连我：把本机的可用地址告他。
+                    // 内网地址排前面（同网段直接命中），公网地址兜底。
+                    // 旧实现只回 "公网IP:端口"，NAT 后面这个地址根本不可达，
+                    // 对方拨过去只会连到别人家的设备上，这就是"假直连"的来源。
+                    let addr = transport::data_addr_list(
+                        self.listener.as_ref().map(|l| l.port).unwrap_or(crate::net::DATA_PORT),
+                        self.public_ip.as_deref(),
+                    );
                     if let Some(sig) = self.signal.as_ref() {
                         sig.send(Msg::DataPortAck(DataPortAck { id: q.id, addr }));
                     }
@@ -375,13 +398,79 @@ impl NetTask {
             got = Some(s);
         }
         let Some(stream) = got else { return };
-        let conn = Conn::adopt(stream, transport::Path::Lan);
-        self.start_host_conn(st, conn);
+        if self.active.is_some() || self.host_hs_rx.is_some() {
+            crate::app::log_line("已有会话或正在握手，忽略新的直连");
+            return;
+        }
+        // 握手里要核对会话号和密码摘要，所以必须知道"本机正在等谁"。
+        // 没有待接入的会话就一律不开屏——数据端口是监听在 0.0.0.0 上的，
+        // 谁都能连进来，不校验等于把屏幕公开。
+        let expect = self.host_session;
+        let pwd = if self.offer_pwd.is_empty() {
+            st.pwd.clone()
+        } else {
+            self.offer_pwd.clone()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.host_hs_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("qz-hs-host".into())
+            .spawn(move || {
+                let mut conn = Conn::adopt(stream, transport::Path::Lan);
+                // 抓屏器在握手线程里建：只在真正要开屏时才付这份开销，
+                // 而且握手应答里要带真实屏幕尺寸
+                let mut cap = crate::platform::capturer();
+                let screen = cap.size();
+                drop(cap);
+                let r = crate::net::session::handshake_host(
+                    &mut conn,
+                    expect,
+                    &pwd,
+                    screen,
+                    Duration::from_secs(3),
+                );
+                let _ = tx.send(match r {
+                    Ok(()) => Ok(conn),
+                    Err(e) => Err(e),
+                });
+            })
+            .ok();
+    }
+
+    /// 被控端：等后台握手结果，通过了才真正开始共享画面。
+    fn pump_host_handshake(&mut self, st: &mut State) {
+        let Some(rx) = self.host_hs_rx.as_ref() else { return };
+        let got = match rx.try_recv() {
+            Ok(v) => Some(v),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("握手线程异常退出".to_string()))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        };
+        let Some(res) = got else { return };
+        self.host_hs_rx = None;
+        match res {
+            Ok(conn) => {
+                if self.host_session.is_some() {
+                    self.start_host_conn(st, conn);
+                } else {
+                    // 握手期间会话被取消/超时了，别再开屏
+                    let mut c = conn;
+                    c.close();
+                    crate::app::log_line("会话已失效，丢弃握手通过的连接");
+                }
+            }
+            Err(e) => {
+                // 端口被扫描、或者对方拿错密码：不开屏，只留一条日志
+                crate::app::log_line(&format!("直连接入被拒：{e}"));
+                crate::store::audit("拒绝未通过握手的直连", &e);
+            }
+        }
     }
 
     /// 被控端：拿到一条数据通道（直连或中继）后起 Host 共享画面。
     /// 直连和跨网中继共用这一条路径，避免两处逻辑走偏。
-    fn start_host_conn(&mut self, st: &mut State, mut conn: Conn) {
+    fn start_host_conn(&mut self, st: &mut State, conn: Conn) {
         // 已经有会话了就拒绝新连接，避免两路画面打架
         if self.active.is_some() {
             crate::app::log_line("已有会话进行中，忽略新的连接");
@@ -397,14 +486,8 @@ impl NetTask {
         let peer_name = if peer_name.is_empty() { "未知设备".to_string() } else { peer_name };
         crate::app::log_line(&format!("开始共享画面（{}）", path.label()));
         crate::store::audit("开始共享屏幕", &format!("{} ({})", peer_name, peer_id));
-        // 端到端加密：用对端发来的密码 + 会话号派生同一个密钥
-        if st.toggles.e2ee {
-            if let Some(sid) = self.host_session {
-                let key = qzoj_proto::crypto::derive_key(&self.offer_pwd, sid);
-                conn.enable_e2ee(&key, false);
-                crate::app::log_line("数据通道已启用端到端加密");
-            }
-        }
+        // 端到端加密已经在数据通道握手（session::handshake_host）里开好了：
+        // 握手要通过密码摘要校验，密钥只能在那之后启用，这里不再重复设置。
         let stop = Arc::new(AtomicBool::new(false));
         let host = Host::start(conn, 1, stop.clone());
         crate::file_transfer::set_current_outbox(host.outbox());
@@ -432,11 +515,12 @@ impl NetTask {
     fn pump_session(&mut self, st: &mut State, ctx: &egui::Context) {
         // 用一个标记控制"要不要销毁会话"，避免在借用 active 的同时改 self.active
         let mut end_reason: Option<&'static str> = None;
+        let mut switch_relay = false;
         let mut term_in: Vec<TerminalMsg> = Vec::new();
         let mut tunnel_in: Vec<TunnelMsg> = Vec::new();
         let Some(active) = self.active.as_mut() else { return };
         match active {
-            Active::Viewing { viewer, texture, uploaded, .. } => {
+            Active::Viewing { viewer, texture, uploaded, opened_at, via_direct, .. } => {
                 let stats = viewer.stats();
                 let ver = viewer.version();
                 if ver != *uploaded {
@@ -489,9 +573,24 @@ impl NetTask {
                 }
                 if !viewer_alive(viewer) {
                     end_reason = Some("对方已断开");
+                } else if stats.frames == 0 && opened_at.elapsed() > Duration::from_secs(10) {
+                    // 握手过了、链路也活着，但十秒一帧画面都没有——不是画面慢，
+                    // 而是这条路上根本没人推流（典型：中继配对上了但被控端没起来，
+                    // 或者握手通过后被控端立刻关了会话）。
+                    if *via_direct {
+                        end_reason = Some("直连已建立但收不到画面，切换中继");
+                        switch_relay = true;
+                    } else {
+                        end_reason = Some("中继已连接但收不到画面");
+                    }
                 } else {
                     // 30 fps 的画面，请求重绘才能跟上
                     ctx.request_repaint_after(Duration::from_millis(16));
+                }
+                // 会话要收了，必须显式叫停后台线程：Viewer 被 drop 只是丢掉句柄，
+                // 收帧/发输入那几个线程还持着 stop 的 clone，不置位就一直空转。
+                if end_reason.is_some() {
+                    viewer.stop();
                 }
             }
             Active::Hosting { host, stop } => {
@@ -521,7 +620,22 @@ impl NetTask {
             st.phase = None;
             st.host_wait = None;
             // 主控端：记住对端，安排指数退避自动重连；被控端不重连（等对方再来）
-            if !was_hosting && !st.pending_peer.0.is_empty() {
+            if switch_relay {
+                // 直连是假的：同一个会话号立刻申请中继重新配对，不走"重连"那条路——
+                // 重连会重新发一次 Connect，对端得再点一次接受，用户会以为被踢了。
+                st.phase = Some(ConnectPhase::Connecting {
+                    peer: st.pending_peer.1.clone(),
+                    stage: "直连收不到画面，正在切换中继".into(),
+                    started: Instant::now(),
+                });
+                if let Some(sig) = self.signal.as_ref() {
+                    sig.send(Msg::RelayRequest(RelayRequest {
+                        session: st.pending_session,
+                        target: st.pending_peer.0.clone(),
+                    }));
+                }
+                st.toast(msg);
+            } else if !was_hosting && !st.pending_peer.0.is_empty() {
                 let (id, name) = st.pending_peer.clone();
                 let attempt = st.session_retry.as_ref().map(|r| r.attempt + 1).unwrap_or(1);
                 if attempt <= 5 {
@@ -590,8 +704,8 @@ impl NetTask {
             started: Instant::now(),
         });
 
-        // 候选地址：信令给的公网地址 + 问对方要的真实端口
-        let mut cands: Vec<String> = ab.candidates.iter().map(|c| c.addr.clone()).collect();
+        // 候选地址：先问对方要真实端口（内网优先），再用信令给的公网地址兜底
+        let mut cands: Vec<String> = Vec::new();
         if let Some(sig) = self.signal.as_ref() {
             sig.send(Msg::DataPortQuery(DataPortQuery { id: peer_id.clone() }));
         }
@@ -604,10 +718,10 @@ impl NetTask {
                     match ev {
                         SignalEvent::DataPortAck(a) => self.peer_data_addr = Some(a.addr),
                         SignalEvent::DataPortQuery(q) => {
-                            let addr = match (self.public_ip.clone(), self.listener.as_ref()) {
-                                (Some(ip), Some(l)) if !ip.is_empty() => format!("{ip}:{}", l.port),
-                                _ => String::new(),
-                            };
+                            let addr = transport::data_addr_list(
+                                self.listener.as_ref().map(|l| l.port).unwrap_or(crate::net::DATA_PORT),
+                                self.public_ip.as_deref(),
+                            );
                             sig.send(Msg::DataPortAck(DataPortAck { id: q.id, addr }));
                         }
                         _ => {}
@@ -616,35 +730,92 @@ impl NetTask {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        // 对方回的可能是一串（内网地址在前），全收下
         if let Some(addr) = self.peer_data_addr.clone() {
-            if !addr.is_empty() {
-                cands.insert(0, addr);
+            for a in addr.split(',') {
+                let a = a.trim();
+                if !a.is_empty() {
+                    cands.push(a.to_string());
+                }
             }
         }
-        cands.push(format!("{peer_id}:{}", crate::net::DATA_PORT));
-        cands.dedup();
-
-        match crate::net::session::try_direct(&cands) {
-            Some((conn, _t)) => {
-                crate::app::log_line(&format!("P2P 直连成功（{}）", conn.path.label()));
-                self.open_viewer(st, conn, ab, peer_name);
+        // 信令给的候选（只有公网地址）放后面兜底
+        for c in ab.candidates.iter() {
+            let a = c.addr.trim();
+            if !a.is_empty() && !cands.iter().any(|x| x == a) {
+                cands.push(a.to_string());
             }
-            None => {
-                // 直连失败，申请中继
-                if let Some(s) = st.phase.as_mut() {
-                    if let ConnectPhase::Connecting { stage, .. } = s {
-                        *stage = "直连失败，切换到中继".to_string();
+        }
+        // 内网地址优先：同网段时第一个就命中，省掉两次 1.2 秒的失败拨号
+        cands.sort_by_key(|a| if crate::net::session::is_private(a) { 0 } else { 1 });
+
+        // 拨号 + 握手加起来可能要好几秒，全部挪到后台线程：
+        // 放 UI 帧里就是"点了连接界面就冻住"，用户只会以为程序死了。
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.connect_rx = Some(rx);
+        self.connect_was_direct = true;
+        let session = ab.session;
+        let pwd = st.pending_pwd.clone();
+        let my_name = st.device_name.clone();
+        std::thread::Builder::new()
+            .name("qz-direct".into())
+            .spawn(move || {
+                let r = crate::net::session::try_direct(&cands, session, &pwd, &my_name)
+                    .map(|(conn, screen, _)| (conn, screen))
+                    .ok_or_else(|| "直连没有可用地址（或握手未通过）".to_string());
+                let _ = tx.send(r);
+            })
+            .ok();
+    }
+
+    /// 主控端：取后台「拨号 + 握手」的结果。
+    ///
+    /// 成功才算真连上（握手过了说明对面确实是那台机器、密码也对），
+    /// 直连失败自动转中继，中继失败才报错——这条链的顺序就是用户感知到的
+    /// "先试直连，不行再兜底"，不能反过来。
+    fn pump_connect_attempt(&mut self, st: &mut State) {
+        let Some(rx) = self.connect_rx.as_ref() else { return };
+        let got = match rx.try_recv() {
+            Ok(v) => Some(v),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("连接线程异常退出".to_string()))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        };
+        let Some(res) = got else { return };
+        self.connect_rx = None;
+        let was_direct = self.connect_was_direct;
+        match res {
+            Ok((conn, screen)) => {
+                let path = conn.path;
+                crate::app::log_line(&format!("数据通道已接通（{} {}×{}）", path.label(), screen.0, screen.1));
+                let name = st.pending_peer.1.clone();
+                self.open_viewer(st, conn, screen, name);
+            }
+            Err(e) => {
+                crate::app::log_line(&format!(
+                    "{}：{e}",
+                    if was_direct { "直连不通" } else { "中继不通" }
+                ));
+                if was_direct {
+                    if let Some(s) = st.phase.as_mut() {
+                        if let ConnectPhase::Connecting { stage, .. } = s {
+                            *stage = "直连不通，切换到中继".to_string();
+                        }
                     }
-                }
-                if let Some(sig) = self.signal.as_ref() {
-                    sig.send(Msg::RelayRequest(RelayRequest {
-                        session: ab.session,
-                        target: peer_id,
-                    }));
+                    if let Some(sig) = self.signal.as_ref() {
+                        sig.send(Msg::RelayRequest(RelayRequest {
+                            session: st.pending_session,
+                            target: st.pending_peer.0.clone(),
+                        }));
+                    }
+                } else {
+                    st.phase = Some(ConnectPhase::Failed(format!("中继连接失败：{e}")));
                 }
             }
         }
     }
+
 
     fn on_relay_grant(&mut self, st: &mut State, g: RelayGrant) {
         // 被控端收到的中继通知：它要以 initiator=false 连进中继，
@@ -665,28 +836,42 @@ impl NetTask {
         let relay = g.relay.clone();
         let token = g.token.clone();
         st.phase = Some(ConnectPhase::Connecting {
-            peer: peer_name.clone(),
+            peer: peer_name,
             stage: "正在通过中继连接".into(),
             started: Instant::now(),
         });
 
-        match transport::join_relay(&relay, session, &token, true, Duration::from_secs(8)) {
-            Ok(conn) => {
-                crate::app::log_line(&format!("中继已接通（{relay}）"));
-                let ab = AnswerBack {
-                    session,
-                    accept: true,
-                    reason: String::new(),
-                    peer_name: peer_name.clone(),
-                    peer_platform: Platform::Unknown,
-                    candidates: vec![],
-                };
-                self.open_viewer(st, conn, ab, peer_name);
-            }
-            Err(e) => {
-                st.phase = Some(ConnectPhase::Failed(format!("中继连接失败：{e}")));
-            }
-        }
+        // 连中继最多等 8 秒，进中继后还要握手，全部放后台线程。
+        // 中继和直连一样不可信：配对成功的只是"两条 TCP 被接在一起"，
+        // 对面到底是不是那台机器、密码对不对，仍然要靠握手说话。
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.connect_rx = Some(rx);
+        self.connect_was_direct = false;
+        let pwd = st.pending_pwd.clone();
+        let my_name = st.device_name.clone();
+        std::thread::Builder::new()
+            .name("qz-relay".into())
+            .spawn(move || {
+                let r = (|| {
+                    let mut conn = transport::join_relay(
+                        &relay,
+                        session,
+                        &token,
+                        true,
+                        Duration::from_secs(8),
+                    )?;
+                    let screen = crate::net::session::handshake_viewer(
+                        &mut conn,
+                        session,
+                        &pwd,
+                        &my_name,
+                        Duration::from_millis(2500),
+                    )?;
+                    Ok((conn, screen))
+                })();
+                let _ = tx.send(r);
+            })
+            .ok();
     }
 
     /// 被控端收到中继通知：后台线程用 initiator=false 连进中继等主控。
@@ -707,16 +892,36 @@ impl NetTask {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         self.relay_host_rx = Some(rx);
+        let pwd = if self.offer_pwd.is_empty() {
+            st.pwd.clone()
+        } else {
+            self.offer_pwd.clone()
+        };
         std::thread::Builder::new()
             .name("qz-host-relay".into())
             .spawn(move || {
-                let res = transport::join_relay(
-                    &g.relay,
-                    session,
-                    &g.token,
-                    false, // 被控端：非发起方
-                    Duration::from_secs(12),
-                );
+                let res = (|| {
+                    let mut conn = transport::join_relay(
+                        &g.relay,
+                        session,
+                        &g.token,
+                        false, // 被控端：非发起方
+                        Duration::from_secs(12),
+                    )?;
+                    // 中继只负责把两条 TCP 接在一起，谁都能来配这一对，
+                    // 必须握手确认对方身份后才开屏
+                    let mut cap = crate::platform::capturer();
+                    let screen = cap.size();
+                    drop(cap);
+                    crate::net::session::handshake_host(
+                        &mut conn,
+                        Some(session),
+                        &pwd,
+                        screen,
+                        Duration::from_secs(4),
+                    )?;
+                    Ok(conn)
+                })();
                 let _ = tx.send(res);
             })
             .ok();
@@ -749,15 +954,12 @@ impl NetTask {
         }
     }
 
-    fn open_viewer(&mut self, st: &mut State, conn: Conn, ab: AnswerBack, name: String) {
+    fn open_viewer(&mut self, st: &mut State, conn: Conn, screen: (u32, u32), name: String) {
         let path = conn.path;
-        let screen = (1920, 1080);
-        // 端到端加密：用会话密码派生密钥，中继看不到画面内容
-        if st.toggles.e2ee {
-            let key = qzoj_proto::crypto::derive_key(&st.pending_pwd, st.pending_session);
-            conn.enable_e2ee(&key, true);
-            crate::app::log_line("数据通道已启用端到端加密");
-        }
+        // 屏幕尺寸来自握手应答（AuthAck），不再硬编码 1920×1080：
+        // 被控机不是 1080p 时，硬编码会让首帧按错尺寸建纹理，画面糊成一片。
+        // 端到端加密也已经在握手（session::handshake_viewer）里启用了，
+        // 必须在发 Auth 之前就装好，否则对方回的第一批加密帧会被当成解密失败丢掉。
         let stop = Arc::new(AtomicBool::new(false));
         let viewer = Viewer::start(conn, screen, stop.clone());
         crate::file_transfer::set_current_outbox(viewer.outbox());
@@ -766,14 +968,17 @@ impl NetTask {
             stop,
             texture: None,
             uploaded: u64::MAX,
+            opened_at: Instant::now(),
+            via_direct: path != transport::Path::Relay,
         });
         st.phase = None;
-        // 记一笔最近连接，重启后还在（要在 name 被 move 进 Session 之前）
-        crate::store::push_recent(&name, &ab.peer_name, 0, path.label());
-        crate::store::audit("连接到设备", &format!("{} ({})", ab.peer_name, name));
+        // 记一笔最近连接，重启后还在
+        let id = st.pending_peer.0.clone();
+        crate::store::push_recent(&id, &name, 0, path.label());
+        crate::store::audit("连接到设备", &format!("{name} ({id})"));
         st.session = Some(Session {
-            peer: ab.peer_name.clone(),
-            name,
+            peer: name,
+            name: id,
             started: Instant::now(),
             path: path.label(),
             fps: 0.0,
@@ -1080,14 +1285,17 @@ impl NetTask {
         // 清掉被控端标记，避免下一轮角色判断错乱
         self.host_session = None;
         self.host_peer = None;
+        // 后台的握手/拨号线程可能还在跑，句柄先扔掉，结果到了也没人认领
+        self.host_hs_rx = None;
+        self.connect_rx = None;
     }
 }
 
 fn viewer_alive(v: &Viewer) -> bool {
-    // Viewer 内部线程断开会把 stop 置位；这里通过版本号长期不变来判活不够准，
-    // 直接看统计里"是否有帧"：没有帧且版本为 0 说明还没连上，不算断
-    let s = v.stats();
-    s.frames > 0 || v.version() > 0 || !v.expired()
+    // 旧实现里 `frames > 0` 是"或"的第一项：只要收到过一帧，就永远判定存活。
+    // 结果是对方断开后画面定格、界面一直显示连接中，用户只能自己点断开。
+    // 存活的唯一判据是后台线程还在跑（stop 未被置位）。
+    !v.expired()
 }
 
 /// 会话 ID：时间戳 + 随机数，冲突概率可以忽略

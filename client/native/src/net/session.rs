@@ -903,11 +903,142 @@ fn blit(c: &mut Canvas, img: &jpegdec::Decoded, x0: u32, y0: u32) {
    连接建立：先试直连，再退中继
    ========================================================================== */
 
-/// 尝试直连的候选地址，按顺序试，全部失败返回 `None`
+/// 握手用的密码摘要。实现放在 `shared`，安卓端用的是同一份，
+/// 两端算法必须逐字节一致，各写一份迟早对不上。
+pub fn auth_digest(pwd: &str, session: SessionId) -> [u8; 32] {
+    qzoj_proto::crypto::auth_digest(pwd, session)
+}
+
+/// 主控端握手：证明"我知道这次会话的密码"，顺便拿到被控端真实屏幕尺寸。
 ///
-/// 每一步都限 1.2 秒——三次都失败也只花 3.6 秒，
-/// 用户感知是"卡一下然后切中继"，比一直转圈好。
-pub fn try_direct(candidates: &[String]) -> Option<(Conn, Instant)> {
+/// 这一步是**假直连的唯一可靠判据**。只验证 TCP 能不能连上是不够的：
+/// 服务端给的公网地址在 NAT 后面，端口往往指向别人家的设备，
+/// TCP 三次握手照样成功，但对面根本不是轻舟——旧代码就是这么"连上了"然后黑屏。
+pub fn handshake_viewer(
+    conn: &mut Conn,
+    session: SessionId,
+    pwd: &str,
+    viewer_name: &str,
+    timeout: Duration,
+) -> Result<(u32, u32), String> {
+    // 先装加密器再发 Auth：被控端一通过校验就会立刻发加密帧，
+    // 等 UI 线程回头再装就晚了，头几帧会被当成解密失败丢掉。
+    let key = qzoj_proto::crypto::derive_key(pwd, session);
+    conn.enable_e2ee(&key, true);
+
+    conn.send(&Msg::Auth(Auth {
+        session,
+        digest: auth_digest(pwd, session),
+        viewer_name: viewer_name.to_string(),
+        viewer_platform: Platform::current(),
+    }))?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if Instant::now() > deadline {
+            return Err("握手超时：对方没有回应认证".into());
+        }
+        match conn.try_recv() {
+            Some((Kind::AuthAck, payload)) => {
+                let ack: AuthAck = decode(&payload).map_err(|e| format!("认证应答解析失败：{e}"))?;
+                if !ack.ok {
+                    return Err(if ack.reason.is_empty() {
+                        "对方拒绝了本次连接".into()
+                    } else {
+                        ack.reason
+                    });
+                }
+                return Ok(ack.screen);
+            }
+            Some((Kind::Bye, _)) => return Err("对方已断开".into()),
+            // 握手期间混进来的其他报文直接丢掉，不能当成功
+            Some(_) => continue,
+            None => {
+                if !conn.alive() {
+                    return Err("握手期间连接断开".into());
+                }
+                thread::sleep(Duration::from_millis(4));
+            }
+        }
+    }
+}
+
+/// 被控端握手：确认连上来的人就是本次会话的主控端，否则一律不开屏。
+///
+/// 旧实现在 `Listener` 收到**任何** TCP 连接后直接起 `Host` 抓屏发送，
+/// 既没有校验密码也没有校验会话号——任何人 telnet 到 21118 就能看屏幕，
+/// 而且会抢占 `active`，让真正的主控端收到"已有会话进行中，忽略新的连接"。
+pub fn handshake_host(
+    conn: &mut Conn,
+    expect_session: Option<SessionId>,
+    pwd: &str,
+    screen: (u32, u32),
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let auth: Auth = loop {
+        if Instant::now() > deadline {
+            return Err("握手超时：对方没有发认证".into());
+        }
+        match conn.try_recv() {
+            Some((Kind::Auth, payload)) => {
+                break decode::<Auth>(&payload).map_err(|e| format!("认证报文解析失败：{e}"))?
+            }
+            Some(_) => continue,
+            None => {
+                if !conn.alive() {
+                    return Err("握手期间连接断开".into());
+                }
+                thread::sleep(Duration::from_millis(4));
+            }
+        }
+    };
+
+    // 会话号必须对得上。数据端口是公开监听的，只有本机正在等的那个会话才放行。
+    if let Some(want) = expect_session {
+        if auth.session != want {
+            let _ = conn.send(&Msg::AuthAck(AuthAck {
+                ok: false,
+                reason: "会话号不符".into(),
+                screen: (0, 0),
+            }));
+            return Err(format!("会话号不符（收到 {}，本机等 {}）", auth.session, want));
+        }
+    }
+
+    if auth.digest != auth_digest(pwd, auth.session) {
+        let _ = conn.send(&Msg::AuthAck(AuthAck {
+            ok: false,
+            reason: "密码不正确".into(),
+            screen: (0, 0),
+        }));
+        return Err("对方密码摘要不正确".into());
+    }
+
+    // 校验通过才启用加密，之后双向都是密文
+    let key = qzoj_proto::crypto::derive_key(pwd, auth.session);
+    conn.enable_e2ee(&key, false);
+
+    // 顺手把真实屏幕尺寸告诉主控端（由调用方传入，测试里可以塞假值）。
+    // 主控端原来硬编码 1920×1080，非 1080p 的被控机上首帧会被按错尺寸建纹理，画面糊成一片。
+    conn.send(&Msg::AuthAck(AuthAck {
+        ok: true,
+        reason: String::new(),
+        screen,
+    }))?;
+    Ok(())
+}
+
+/// 尝试直连的候选地址，按顺序试，全部失败返回 `None`。
+///
+/// 每个候选都在 `dial` 之后**必须**做一次握手：TCP 通只说明有人在那监听，
+/// 不说明对面是轻舟。握手失败立刻关掉换下一个，绝不能当成功返回。
+pub fn try_direct(
+    candidates: &[String],
+    session: SessionId,
+    pwd: &str,
+    viewer_name: &str,
+) -> Option<(Conn, (u32, u32), Instant)> {
     for addr in candidates {
         let a = addr.trim();
         // 只连真正的 IP:port。`设备ID:21118` 这种会被 DNS 解析卡住十几秒，
@@ -916,20 +1047,27 @@ pub fn try_direct(candidates: &[String]) -> Option<(Conn, Instant)> {
             continue;
         }
         let t0 = Instant::now();
-        if let Ok(stream) = super::transport::dial(addr, Duration::from_millis(1200)) {
-            let path = if is_private(addr) {
+        if let Ok(stream) = super::transport::dial(a, Duration::from_millis(1200)) {
+            let path = if is_private(a) {
                 super::transport::Path::Lan
             } else {
                 super::transport::Path::P2p
             };
-            return Some((Conn::adopt(stream, path), t0));
+            let mut conn = Conn::adopt(stream, path);
+            match handshake_viewer(&mut conn, session, pwd, viewer_name, Duration::from_millis(1500)) {
+                Ok(screen) => return Some((conn, screen, t0)),
+                Err(e) => {
+                    crate::app::log_line(&format!("{a} 握手未通过（{e}），丢弃这条候选"));
+                    conn.close();
+                }
+            }
         }
     }
     None
 }
 
 /// 粗判一个地址是不是内网。只用于给链路贴标签，不参与逻辑
-fn is_private(addr: &str) -> bool {
+pub fn is_private(addr: &str) -> bool {
     let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
     let host = host.trim_matches(['[', ']']);
     if host == "localhost" {
@@ -960,4 +1098,143 @@ fn now_millis() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/* ==========================================================================
+   数据通道握手的回归护栏
+   ========================================================================== */
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+    use crate::net::transport::Path;
+    use std::net::{TcpListener, TcpStream};
+
+    /// 建一对回环连接：第一个是主控端（发起方），第二个是被控端
+    fn pair() -> (Conn, Conn) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || l.accept().unwrap().0);
+        let c = TcpStream::connect(addr).unwrap();
+        let s = t.join().unwrap();
+        (Conn::adopt(c, Path::Lan), Conn::adopt(s, Path::Lan))
+    }
+
+    const SID: SessionId = 0x5A5A_1234_5678;
+
+    #[test]
+    fn handshake_passes_with_right_password() {
+        let (mut viewer, mut host) = pair();
+        let host_thread = std::thread::spawn(move || {
+            handshake_host(&mut host, Some(SID), "abc123", (1280, 720), Duration::from_secs(2))
+        });
+        let screen =
+            handshake_viewer(&mut viewer, SID, "abc123", "测试机", Duration::from_secs(2)).unwrap();
+        // 屏幕尺寸必须由被控端如实回报，主控端不再自己瞎猜
+        assert_eq!(screen, (1280, 720));
+        assert!(host_thread.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn handshake_rejects_wrong_password() {
+        let (mut viewer, mut host) = pair();
+        let host_thread = std::thread::spawn(move || {
+            handshake_host(&mut host, Some(SID), "right-pwd", (1024, 768), Duration::from_secs(2))
+        });
+        let err = handshake_viewer(&mut viewer, SID, "wrong-pwd", "测试机", Duration::from_secs(2))
+            .unwrap_err();
+        assert!(err.contains("密码"), "实际错误：{err}");
+        assert!(host_thread.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn handshake_rejects_session_mismatch() {
+        let (mut viewer, mut host) = pair();
+        let host_thread = std::thread::spawn(move || {
+            handshake_host(&mut host, Some(SID), "abc123", (1024, 768), Duration::from_secs(2))
+        });
+        // 端口是公开监听的，拿别的会话号来连必须被拒
+        let err = handshake_viewer(&mut viewer, SID ^ 1, "abc123", "陌生设备", Duration::from_secs(2))
+            .unwrap_err();
+        assert!(err.contains("会话号"), "实际错误：{err}");
+        assert!(host_thread.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn host_times_out_when_peer_says_nothing() {
+        // 模拟端口扫描：TCP 连上了但一个字节都不发
+        let (_viewer, mut host) = pair();
+        let r = handshake_host(&mut host, Some(SID), "abc123", (1024, 768), Duration::from_millis(300));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn digest_is_bound_to_session() {
+        // 同一密码在不同会话下必须算出不同摘要，否则跨会话重放就成立了
+        assert_ne!(auth_digest("abc123", 1), auth_digest("abc123", 2));
+        assert_ne!(auth_digest("abc123", 1), qzoj_proto::crypto::derive_key("abc123", 1));
+    }
+}
+
+/// 会话层端到端：真实抓屏 → 差分编码 → 传输 → 解码 → 画布。
+/// 不起信令、不开界面，直接把 Host 和 Viewer 用一条回环连接对接。
+#[cfg(test)]
+mod session_e2e_tests {
+    use super::*;
+    use crate::net::transport::Path;
+    use std::net::{TcpListener, TcpStream};
+
+    fn pair() -> (Conn, Conn) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || l.accept().unwrap().0);
+        let c = TcpStream::connect(addr).unwrap();
+        let s = t.join().unwrap();
+        (Conn::adopt(c, Path::Lan), Conn::adopt(s, Path::Lan))
+    }
+
+    #[test]
+    fn host_streams_a_real_frame_to_viewer() {
+        let (mut viewer_conn, mut host_conn) = pair();
+        let sid: SessionId = 0x0BAD_C0DE;
+        let pwd = "e2e-pwd";
+
+        let mut cap = crate::platform::capturer();
+        let screen = cap.size();
+        drop(cap);
+        assert!(screen.0 > 0 && screen.1 > 0, "抓不到屏幕尺寸：{screen:?}");
+
+        std::thread::spawn(move || {
+            let _ = handshake_host(&mut host_conn, Some(sid), pwd, screen, Duration::from_secs(3));
+            // 握手函数的 Conn 交出去后必须继续留在 Host 手里，否则连接会被关掉
+            let stop = Arc::new(AtomicBool::new(false));
+            let host = Host::start(host_conn, 1, stop.clone());
+            std::thread::sleep(Duration::from_secs(12));
+            host.shutdown();
+        });
+
+        let got =
+            handshake_viewer(&mut viewer_conn, sid, pwd, "测试主控", Duration::from_secs(3)).unwrap();
+        assert_eq!(got, screen, "握手回报的屏幕尺寸与实际不符");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let viewer = Viewer::start(viewer_conn, got, stop.clone());
+
+        let started = Instant::now();
+        let mut frames = 0;
+        while started.elapsed() < Duration::from_secs(10) {
+            frames = viewer.stats().frames;
+            if frames > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        viewer.stop();
+
+        assert!(frames > 0, "10 秒内一帧画面都没收到");
+        let (w, h) = viewer.with_canvas(|c| (c.width, c.height)).unwrap();
+        assert_eq!((w, h), screen);
+        let has_pixels = viewer.with_canvas(|c| c.pixels.len()).unwrap_or(0);
+        assert_eq!(has_pixels, (w * h * 4) as usize, "画布尺寸与像素缓冲区不一致");
+    }
 }

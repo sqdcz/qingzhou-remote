@@ -23,8 +23,13 @@ use qzoj_proto::crypto::Cipher;
 use qzoj_proto::{encode, take_frame, Kind, Msg, SessionId};
 
 /// 是否需要端到端加密（kind 保持明文，中继据此计费）
+///
+/// `Auth` / `AuthAck` 必须排除在外。握手要在"双方还没谈好密钥"的阶段完成：
+/// 主控端连上就发 Auth，被控端校验通过才启用加密。如果这两条也加密，
+/// 先开加密的一方发出去的对端解不开，握手会永远失败。
+/// 握手报文体里只有密码摘要（sha256），没有明文密码，明文传输是可接受的。
 fn needs_e2ee(kind: Kind) -> bool {
-    matches!(kind, Kind::Video | Kind::Input | Kind::Clipboard | Kind::Control | Kind::Auth | Kind::AuthAck)
+    matches!(kind, Kind::Video | Kind::Input | Kind::Clipboard | Kind::Control)
 }
 
 /// 这条会话实际走的链路
@@ -332,6 +337,48 @@ impl Conn {
 /// 判断是不是 `IP:port` 字面量（不查 DNS）
 pub fn is_ip_port(s: &str) -> bool {
     s.parse::<SocketAddr>().is_ok()
+}
+
+/// 本机出口网卡的 IPv4 地址。
+///
+/// 这是局域网直连的关键：同网段的两台机器，服务端只知道彼此的公网 IP，
+/// 而公网 IP + 内网端口在 NAT 后面根本连不通（这是"局域网也连不上"的真因）。
+/// 用 UDP connect 让内核挑出口网卡，不实际发包。
+pub fn local_ipv4() -> Option<String> {
+    for probe in ["223.5.5.5:80", "8.8.8.8:80"] {
+        let Ok(s) = std::net::UdpSocket::bind("0.0.0.0:0") else { continue };
+        if s.connect(probe).is_err() {
+            continue;
+        }
+        if let Ok(a) = s.local_addr() {
+            let ip = a.ip();
+            if !ip.is_loopback() && !ip.is_unspecified() {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 把本机可用的直连地址拼成一串，用逗号分隔交给对端：内网在前，公网在后。
+///
+/// 对方拿到后按顺序拨，内网地址优先命中（同网段时一次就中），
+/// 公网地址仅在中继型 NAT / 端口映射存在时才有用，放最后兜底。
+pub fn data_addr_list(port: u16, public_ip: Option<&str>) -> String {
+    let mut v: Vec<String> = Vec::new();
+    if let Some(ip) = local_ipv4() {
+        v.push(format!("{ip}:{port}"));
+    }
+    if let Some(ip) = public_ip {
+        let ip = ip.trim();
+        if !ip.is_empty() {
+            let a = format!("{ip}:{port}");
+            if !v.contains(&a) {
+                v.push(a);
+            }
+        }
+    }
+    v.join(",")
 }
 
 pub fn dial(addr: &str, timeout: Duration) -> Result<TcpStream, String> {

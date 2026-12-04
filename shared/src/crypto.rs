@@ -26,6 +26,26 @@ pub fn derive_key(password: &str, session: SessionId) -> [u8; 32] {
     key
 }
 
+/// 数据通道握手用的密码摘要。
+///
+/// 和 `derive_key` 分开派生，原因有两条：
+/// 1. 这条摘要在数据通道上**明文**传输（握手时双方还没谈好密钥），
+///    如果直接拿加密密钥当摘要，等于把密钥送给任何抓包的人；
+/// 2. 绑定会话号，换个会话同一条摘要就失效，防跨会话重放。
+///
+/// 桌面端与安卓端都用这一个实现，保证两端算出来的字节完全一致——
+/// 各写一份必然会在某次改动后对不上，症状是"莫名其妙握不上手"。
+pub fn auth_digest(password: &str, session: SessionId) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"qingzhou-auth-v1");
+    h.update(session.to_be_bytes());
+    h.update(password.trim().as_bytes());
+    let out = h.finalize();
+    let mut d = [0u8; 32];
+    d.copy_from_slice(&out);
+    d
+}
+
 /// 有状态的加密器：加密时自动编号，解密时校验编号
 pub struct Cipher {
     enc: ChaCha20Poly1305,

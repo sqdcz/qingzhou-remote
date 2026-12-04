@@ -22,9 +22,12 @@ use std::time::Duration;
 use qzoj_proto::crypto::Cipher;
 use qzoj_proto::{encode, take_frame, Kind, Msg, SessionId};
 
-/// 是否需要端到端加密（kind 保持明文，中继据此计费）
+/// 是否需要端到端加密（kind 保持明文，中继据此计费）。
+///
+/// `Auth`/`AuthAck` 必须排除：握手要在双方还没谈好密钥时完成，
+/// 这两条报文被加密就没人解得开，握手永远失败。报文体里只有密码摘要，无明文密码。
 fn needs_e2ee(kind: Kind) -> bool {
-    matches!(kind, Kind::Video | Kind::Input | Kind::Clipboard | Kind::Control | Kind::Auth | Kind::AuthAck)
+    matches!(kind, Kind::Video | Kind::Input | Kind::Clipboard | Kind::Control)
 }
 
 /// 这条会话实际走的链路
@@ -455,7 +458,69 @@ pub const DATA_PORT: u16 = 21118;
 ///
 /// 每个地址限 1.2 秒：三个候选全失败也只用 3.6 秒，
 /// 用户感知是"卡一下然后切中继"，比一直转圈好。
-pub fn try_direct(candidates: &[String]) -> Option<(Conn, std::time::Instant)> {
+/// 数据通道握手（主控端）。
+///
+/// 只验证 TCP 通是不够的：跨网时服务端给的公网地址在 NAT 后面，端口往往指向
+/// 别人家的设备，TCP 三次握手照样成功，但对面根本不是轻舟。
+/// 握手用"会话号 + 密码摘要"确认身份，也能拿到被控端真实屏幕尺寸。
+pub fn handshake_viewer(
+    conn: &mut Conn,
+    session: SessionId,
+    pwd: &str,
+    viewer_name: &str,
+    timeout: Duration,
+) -> Result<(u32, u32), String> {
+    // 先装加密器再发 Auth：被控端校验通过后会立刻开始发加密帧
+    let key = qzoj_proto::crypto::derive_key(pwd, session);
+    conn.enable_e2ee(&key, true);
+
+    conn.send(&Msg::Auth(qzoj_proto::Auth {
+        session,
+        digest: qzoj_proto::crypto::auth_digest(pwd, session),
+        viewer_name: viewer_name.to_string(),
+        viewer_platform: qzoj_proto::Platform::current(),
+    }))?;
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if std::time::Instant::now() > deadline {
+            return Err("握手超时：对方没有回应认证".into());
+        }
+        match conn.try_recv() {
+            Some((Kind::AuthAck, payload)) => {
+                let ack: qzoj_proto::AuthAck =
+                    qzoj_proto::decode(&payload).map_err(|e| format!("认证应答解析失败：{e}"))?;
+                if !ack.ok {
+                    return Err(if ack.reason.is_empty() {
+                        "对方拒绝了本次连接".into()
+                    } else {
+                        ack.reason
+                    });
+                }
+                return Ok(ack.screen);
+            }
+            Some((Kind::Bye, _)) => return Err("对方已断开".into()),
+            Some(_) => continue,
+            None => {
+                if !conn.alive() {
+                    return Err("握手期间连接断开".into());
+                }
+                thread::sleep(Duration::from_millis(4));
+            }
+        }
+    }
+}
+
+/// 尝试直连的候选地址，按顺序试，全部失败返回 `None`。
+///
+/// 每个候选拨通后都要握手，握手不过立刻丢弃换下一个——
+/// 这正是"假直连"的判据，不能只看 TCP 连没连上。
+pub fn try_direct(
+    candidates: &[String],
+    session: SessionId,
+    pwd: &str,
+    viewer_name: &str,
+) -> Option<(Conn, (u32, u32), std::time::Instant)> {
     for addr in candidates {
         let a = addr.trim();
         // 只认真实的 IP:port。
@@ -470,7 +535,11 @@ pub fn try_direct(candidates: &[String]) -> Option<(Conn, std::time::Instant)> {
         let t0 = std::time::Instant::now();
         if let Ok(stream) = dial(a, Duration::from_millis(1200)) {
             let path = if is_private(a) { Path::Lan } else { Path::P2p };
-            return Some((Conn::adopt(stream, path), t0));
+            let mut conn = Conn::adopt(stream, path);
+            match handshake_viewer(&mut conn, session, pwd, viewer_name, Duration::from_millis(1500)) {
+                Ok(screen) => return Some((conn, screen, t0)),
+                Err(_) => conn.close(),
+            }
         }
     }
     None
@@ -484,7 +553,7 @@ pub fn is_ip_port(s: &str) -> bool {
 }
 
 /// 粗判内网地址，只用于给链路贴标签，不参与逻辑
-fn is_private(addr: &str) -> bool {
+pub fn is_private(addr: &str) -> bool {
     let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
     let host = host.trim_matches(['[', ']']);
     if host == "localhost" {
