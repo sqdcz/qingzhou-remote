@@ -19,7 +19,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
@@ -310,69 +312,91 @@ private fun HomeScreen(
 ) {
     val clip = LocalClipboardManager.current
     val ctx = LocalContext.current
+    val prefs = remember { Prefs(ctx) }
+    val recent = remember { prefs.lastPeer }
+    val surface = MaterialTheme.colorScheme.surface
 
     Column(
         Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // ── 标题栏 ────────────────────────────────────────────────
         Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            Modifier.fillMaxWidth().padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column {
-                Text("轻舟远程", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                Text(
-                    if (online) "● 已连接服务器" else "○ 未连接",
-                    fontSize = 12.sp,
-                    color = if (online) Color(0xFF18A058) else Color(0xFF9AA0AC),
-                )
-            }
+            Text("轻舟远程", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.width(8.dp))
+            StatusChip(online)
+            Spacer(Modifier.weight(1f))
             IconButton(onClick = onOpenSettings) {
-                Icon(Icons.Default.Settings, contentDescription = "设置")
+                Icon(Icons.Default.Settings, contentDescription = "设置", tint = Color(0xFF6B7280))
             }
         }
 
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("本机 ID", fontSize = 12.sp, color = Color(0xFF8A90A0))
+        // ── 本机设备卡片：ID 是这台机器的"电话号码"，放最大 ──────────
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Brand.copy(alpha = 0.08f)),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("本机 ID", fontSize = 12.sp, color = Color(0xFF6B7280))
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        if (online) "可被连接" else "等待上线",
+                        fontSize = 11.sp,
+                        color = if (online) Color(0xFF18A058) else Color(0xFF9AA0AC),
+                    )
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         deviceId,
-                        fontSize = 30.sp,
+                        fontSize = 32.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = Brand,
+                        modifier = Modifier.weight(1f),
                     )
-                    Spacer(Modifier.width(10.dp))
-                    IconButton(onClick = {
-                        clip.setText(AnnotatedString(deviceId))
-                    }) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "复制", modifier = Modifier.size(18.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Brand,
+                        modifier = Modifier.clickable {
+                            clip.setText(AnnotatedString(deviceId))
+                        },
+                    ) {
+                        Text(
+                            "复制",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        )
                     }
                 }
-                Text("把这个 ID 告诉对方，他就能连到你", fontSize = 11.sp, color = Color(0xFF8A90A0))
+                Text(
+                    "把这个 ID 告诉对方，对方就能看到并控制这台设备",
+                    fontSize = 11.sp,
+                    color = Color(0xFF8A90A0),
+                )
             }
         }
 
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        // ── 连接其他设备 ──────────────────────────────────────────
+        Card(
+            colors = CardDefaults.cardColors(containerColor = surface),
+            shape = RoundedCornerShape(16.dp),
+        ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("连接到电脑", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                OutlinedTextField(
-                    value = server,
-                    onValueChange = onServerChange,
-                    label = { Text("服务器地址") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text("1.2.3.4:21116") },
-                )
+                Text("连接其他设备", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+
                 OutlinedTextField(
                     value = peer,
                     onValueChange = { v -> onPeerChange(v.filter { it.isDigit() }.take(9)) },
                     label = { Text("对方 ID") },
+                    placeholder = { Text("9 位数字") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(),
@@ -380,7 +404,8 @@ private fun HomeScreen(
                 OutlinedTextField(
                     value = pwd,
                     onValueChange = onPwdChange,
-                    label = { Text("密码") },
+                    label = { Text("临时密码") },
+                    placeholder = { Text("对方首页上显示的那串") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -389,9 +414,9 @@ private fun HomeScreen(
 
                 if (connecting != null) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Brand)
                         Spacer(Modifier.width(10.dp))
-                        Text(connecting, fontSize = 13.sp)
+                        Text(connecting, fontSize = 12.sp, color = Color(0xFF6B7280))
                     }
                 }
 
@@ -399,25 +424,90 @@ private fun HomeScreen(
                     onClick = onConnect,
                     enabled = connecting == null && peer.length >= 6,
                     modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Brand),
                 ) {
-                    Text(if (connecting == null) "连接" else "连接中…")
+                    Text(if (connecting == null) "开始远控" else "连接中…", fontSize = 15.sp)
                 }
             }
         }
 
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("提示", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                Text(
-                    "• 手机版是主控端：用手机看电脑、操作电脑\n" +
-                        "• 电脑上需要运行客户端，并填同一个服务器地址\n" +
-                        "• 电脑的 ID 和临时密码在它首页上",
-                    fontSize = 12.sp,
-                    color = Color(0xFF8A90A0),
-                    lineHeight = 18.sp,
+        // ── 最近连接：一条就够，省得每次重新输 ──────────────────────
+        if (recent.isNotBlank() && recent != peer) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = surface),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.clickable {
+                    onPeerChange(recent)
+                },
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Default.History, contentDescription = null, tint = Color(0xFF9AA0AC), modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("上次连接", fontSize = 11.sp, color = Color(0xFF8A90A0))
+                        Text(recent, fontSize = 14.sp, fontFamily = FontFamily.Monospace)
+                    }
+                    Text("填入", fontSize = 12.sp, color = Brand)
+                }
+            }
+        }
+
+        // 服务器地址折到最下面：改了才用得上，平时不该占注意力
+        Card(
+            colors = CardDefaults.cardColors(containerColor = surface),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("服务器", fontSize = 12.sp, color = Color(0xFF8A90A0))
+                OutlinedTextField(
+                    value = server,
+                    onValueChange = onServerChange,
+                    singleLine = true,
+                    placeholder = { Text("1.2.3.4:21116") },
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
+        }
+
+        Text(
+            "手机是主控端：可以看电脑、操作电脑。电脑端需要运行轻舟远程，并连同一台服务器。",
+            fontSize = 11.sp,
+            color = Color(0xFF9AA0AC),
+            lineHeight = 16.sp,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+        )
+    }
+}
+
+/** 顶部状态胶囊 */
+@Composable
+private fun StatusChip(online: Boolean) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = if (online) Color(0xFF18A058).copy(alpha = 0.12f) else Color(0xFF9AA0AC).copy(alpha = 0.15f),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .size(6.dp)
+                    .background(
+                        if (online) Color(0xFF18A058) else Color(0xFF9AA0AC),
+                        RoundedCornerShape(3.dp),
+                    )
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(
+                if (online) "在线" else "离线",
+                fontSize = 11.sp,
+                color = if (online) Color(0xFF18A058) else Color(0xFF9AA0AC),
+            )
         }
     }
 }

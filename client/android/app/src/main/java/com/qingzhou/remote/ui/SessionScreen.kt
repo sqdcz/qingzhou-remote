@@ -12,6 +12,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -187,21 +188,19 @@ internal fun SessionScreen(
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    // 横屏时工具栏放右侧竖排：手机横过来屏幕高度只有 ~360dp，
+    // 底部再压一条工具栏会把画面挤掉一大截，横向反而有富余。
+    BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
+        val dockOnSide = maxWidth > maxHeight
         AndroidView(
             factory = { c -> RemoteView(c).also { view = it; it.startLoop() } },
             modifier = Modifier.fillMaxSize(),
             update = { v -> view = v; v.startLoop() },
         )
 
-        // 点画面：切换指标浮层（同时收起虚拟鼠标板，符合"点一下就干净"的直觉）
-        Box(
-            Modifier
-                .fillMaxSize()
-                .clickable(indication = null, interactionSource = androidx.compose.foundation.interaction.MutableInteractionSource()) {
-                    showStats = !showStats
-                }
-        )
+        // 注意：这里**不能**放全屏的点击层。上一版为了"点画面收起浮层"盖了一层
+        // Box(clickable)，结果所有触摸都被它吃掉，RemoteView 一个事件都收不到——
+        // 手机端完全没法控制电脑。收起浮层改为点胶囊自己。
 
         // ── 顶部指标浮层：避开刘海，不挡画面中心 ──────────────────────────
         if (showStats) {
@@ -211,17 +210,34 @@ internal fun SessionScreen(
                     .windowInsetsPadding(WindowInsets.displayCutout)
                     .padding(8.dp)
                     .background(Color(0xB3000000), RoundedCornerShape(8.dp))
+                    .clickable(indication = null, interactionSource = androidx.compose.foundation.interaction.MutableInteractionSource()) {
+                        showStats = false
+                    }
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
-                    Text(
-                        if (chain.isBlank()) stats else "$chain · $stats",
-                        color = Color.White,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
+                Text(
+                    if (chain.isBlank()) stats else "$chain · $stats",
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        } else {
+            // 收起来后留一个小圆点，点它再展开展开，不占画面
+            Box(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .windowInsetsPadding(WindowInsets.displayCutout)
+                    .padding(10.dp)
+                    .size(22.dp)
+                    .background(Color(0x66000000), RoundedCornerShape(11.dp))
+                    .clickable(indication = null, interactionSource = androidx.compose.foundation.interaction.MutableInteractionSource()) {
+                        showStats = true
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(Modifier.size(6.dp).background(Color(0xCCFFFFFF), RoundedCornerShape(3.dp)))
             }
         }
 
@@ -238,7 +254,7 @@ internal fun SessionScreen(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .windowInsetsPadding(WindowInsets.displayCutout)
-                .padding(8.dp),
+                .padding(end = if (dockOnSide) 72.dp else 8.dp, top = 8.dp, bottom = 8.dp),
         ) { onBack() }
 
         // ── 传输进度 ──────────────────────────────────────────────────
@@ -270,7 +286,7 @@ internal fun SessionScreen(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(bottom = 78.dp)
+                    .padding(bottom = if (dockOnSide) 10.dp else 78.dp)
                     .background(Color(0xDD1A1D24), RoundedCornerShape(12.dp))
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -285,21 +301,40 @@ internal fun SessionScreen(
             }
         }
 
-        // ── 底部工具栏 ────────────────────────────────────────────────
-        Row(
-            Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(Color(0xE6101216))
-                .navigationBarsPadding()
-                .padding(top = 6.dp, bottom = 10.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            DockItem("键盘", Icons.Default.Keyboard) { onKeyboard() }
-            DockItem("鼠标", Icons.Default.Mouse) { showPad = !showPad }
-            DockItem("副屏", Icons.Default.Star) { onToggleSecondary(view) }
-            DockItem("操作", Icons.Default.MoreHoriz) { showSheet = true }
+        // ── 工具栏：竖屏在底部，横屏在右侧 ────────────────────────────
+        val tools: List<Triple<String, androidx.compose.ui.graphics.vector.ImageVector, () -> Unit>> = listOf(
+            Triple("键盘", Icons.Default.Keyboard, { onKeyboard() }),
+            Triple("鼠标", Icons.Default.Mouse, { showPad = !showPad }),
+            Triple("副屏", Icons.Default.Star, { onToggleSecondary(view) }),
+            Triple("操作", Icons.Default.MoreHoriz, { showSheet = true }),
+        )
+
+        if (dockOnSide) {
+            Column(
+                Modifier
+                    .align(Alignment.CenterEnd)
+                    .windowInsetsPadding(WindowInsets.displayCutout)
+                    .padding(end = 8.dp)
+                    .background(Color(0xCC101216), RoundedCornerShape(16.dp))
+                    .padding(vertical = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                tools.forEach { (label, icon, act) -> SideDockItem(label, icon, act) }
+            }
+        } else {
+            Row(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(Color(0xE6101216))
+                    .navigationBarsPadding()
+                    .padding(top = 6.dp, bottom = 10.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                tools.forEach { (label, icon, act) -> DockItem(label, icon, act) }
+            }
         }
     }
 
@@ -429,6 +464,26 @@ private fun DockItem(label: String, icon: androidx.compose.ui.graphics.vector.Im
         Icon(icon, contentDescription = label, tint = Color(0xFFE8EAED), modifier = Modifier.size(22.dp))
         Spacer(Modifier.height(3.dp))
         Text(label, color = Color(0xFFE8EAED), fontSize = 10.sp)
+    }
+}
+
+/** 横屏侧边栏条目：图标在上、小字在下，宽度固定 */
+@Composable
+private fun SideDockItem(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .width(56.dp)
+            .clickable(indication = null, interactionSource = androidx.compose.foundation.interaction.MutableInteractionSource()) { onClick() }
+            .padding(vertical = 8.dp),
+    ) {
+        Icon(icon, contentDescription = label, tint = Color(0xFFE8EAED), modifier = Modifier.size(20.dp))
+        Spacer(Modifier.height(2.dp))
+        Text(label, color = Color(0xFFE8EAED), fontSize = 9.sp)
     }
 }
 
