@@ -40,6 +40,11 @@ import kotlin.math.min
 @SuppressLint("ViewConstructor")
 class RemoteView(context: Context) : View(context) {
 
+    companion object {
+        /** 已发出的指针事件数。用于区分"没发出去"和"发了没生效" */
+        val sentEvents = java.util.concurrent.atomic.AtomicLong()
+    }
+
     private val engine = Engine.instance
 
     /** 整屏画布。尺寸变化（切分辨率、开副屏）时重建 */
@@ -245,6 +250,7 @@ class RemoteView(context: Context) : View(context) {
 
     /** 直接按远端坐标发事件（触控板模式用它，不经过视图坐标换算） */
     private fun sendAbs(rx: Float, ry: Float, kind: Int, button: Int = 0, arg: Int = 0) {
+        sentEvents.incrementAndGet()
         try {
             NativeBridge.nativePointer(engine.handle(), rx.toInt(), ry.toInt(), kind, button, arg)
         } catch (_: Throwable) {
@@ -456,18 +462,33 @@ class RemoteView(context: Context) : View(context) {
         }
     }
 
-    /** 触控板模式下画一个本地光标，让人知道点在哪 */
+    /**
+     * 触控板模式的本地光标指示。
+     *
+     * 之前画了个大白圆，用户直接问"你操控个光圈干什么"——确实蠢。
+     * 改成指针形状的小箭头：它只是"告诉你现在指在哪"，不该抢画面。
+     */
     private fun drawPadCursor(canvas: Canvas, bmp: Bitmap) {
         val t = transform(bmp)
         val x = t[1] + padRx * t[0]
         val y = t[2] + padRy * t[0]
-        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xCCFFFFFF.toInt() }
-        val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0x99000000.toInt(); style = Paint.Style.STROKE; strokeWidth = 3f
+        val path = android.graphics.Path().apply {
+            moveTo(x, y)
+            lineTo(x, y + 16f)
+            lineTo(x + 4.5f, y + 12f)
+            lineTo(x + 7.5f, y + 18f)
+            lineTo(x + 10f, y + 16.8f)
+            lineTo(x + 7f, y + 11f)
+            lineTo(x + 12f, y + 10.5f)
+            close()
         }
-        canvas.drawCircle(x, y, 14f, fill)
-        canvas.drawCircle(x, y, 14f, edge)
-        canvas.drawCircle(x, y, 3f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF1A1D24.toInt() })
+        canvas.drawPath(path, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xEEFFFFFF.toInt() })
+        canvas.drawPath(
+            path,
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xCC000000.toInt(); style = Paint.Style.STROKE; strokeWidth = 1.4f
+            },
+        )
     }
 
     // 双指滚动累计量

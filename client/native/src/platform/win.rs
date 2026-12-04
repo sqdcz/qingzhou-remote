@@ -243,15 +243,19 @@ impl Injector for WinInjector {
                     let ny = ((*y as i64 * 65535) / vh as i64).clamp(0, 65535) as u32;
                     let abs = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
                     match action {
-                        MouseKind::Move => send(Input {
-                            kind: INPUT_MOUSE,
-                            u: InputUnion { mouse: MouseInput { dx: nx as i32, dy: ny as i32, mouse_data: 0, flags: abs, time: 0, extra: 0 } },
-                        }),
+                        // 移动用 SetCursorPos 而不是 SendInput。
+                        //
+                        // SendInput 受 UIPI 限制：当前前台窗口如果是管理员权限进程，
+                        // 非提权的我们会注入失败，而且是**静默失败**——手机这边照常
+                        // 画光标，电脑那边一动不动，看起来就是"控制不了"。
+                        // SetCursorPos 是直接设光标位置，不受这条限制。
+                        MouseKind::Move => {
+                            SetCursorPos(*x, *y);
+                        }
                         MouseKind::Down(b) | MouseKind::Up(b) => {
-                            send(Input {
-                                kind: INPUT_MOUSE,
-                                u: InputUnion { mouse: MouseInput { dx: nx as i32, dy: ny as i32, mouse_data: 0, flags: abs, time: 0, extra: 0 } },
-                            });
+                            // 先确保光标在目标位置，再发按键
+                            SetCursorPos(*x, *y);
+                            let _ = (nx, ny, abs);
                             let f = match (b, matches!(action, MouseKind::Down(_))) {
                                 (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
                                 (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,

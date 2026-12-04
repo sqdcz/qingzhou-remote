@@ -392,6 +392,8 @@ internal fun SessionScreen(
                     val (rw, rh) = view?.remoteSize() ?: (0 to 0)
                     InfoLine("画面", if (rw > 0) "$rw × $rh" else "—")
                     InfoLine("传输", stats)
+                    // 已发送的触控事件数：手机上不动时，看这个就知道是没发出去还是发了没生效
+                    InfoLine("触控", "${RemoteView.sentEvents.get()} 次")
                 }
 
                 Spacer(Modifier.height(14.dp))
