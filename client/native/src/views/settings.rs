@@ -297,7 +297,6 @@ fn fwd_row_widths(avail: f32) -> (f32, f32, f32) {
     const GAP: f32 = 8.0;
     const ADD_W: f32 = 72.0;
     const LOCAL_W: f32 = 96.0;
-    const EDIT_PAD: f32 = 20.0; // TextEdit 左右 margin 各 10
     let target_w = (avail - ADD_W - LOCAL_W - GAP * 2.0).max(100.0);
     (target_w, LOCAL_W, ADD_W)
 }

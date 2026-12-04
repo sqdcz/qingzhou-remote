@@ -13,6 +13,7 @@
 
 pub mod codec;
 pub mod jpegdec;
+pub mod nat;
 pub mod remote_tools;
 pub mod session;
 pub mod signal;

@@ -402,3 +402,61 @@ pub fn force_foreground() {
         SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
+
+/// 把本进程的窗口从屏幕采集里排除掉。
+///
+/// 不这样做会出一个很难看的问题：被控端一旦开始共享，界面会切到一块
+/// 黑底的「正在共享」面板，而采集器抓的是整个屏幕——于是主控端看到的
+/// 就是这块黑面板本身，等于看黑屏。实测（手机连电脑）就是这么黑掉的。
+///
+/// `WDA_EXCLUDEFROMCAPTURE` 是 Win10 2004+ 的能力：窗口对用户照常显示，
+/// 但 DWM 在 BitBlt / DXGI 捕获时会把它当透明。旧系统上会失败（返回 0），
+/// 这里不报错也不影响主流程——那时至少还能看见桌面，只是多一块面板。
+pub fn exclude_self_from_capture(on: bool) {
+    use std::ffi::c_void;
+    extern "system" {
+        fn EnumWindows(
+            cb: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+            lparam: *mut c_void,
+        ) -> i32;
+        fn GetWindowThreadProcessId(h: *mut c_void, pid: *mut u32) -> u32;
+        fn IsWindowVisible(h: *mut c_void) -> i32;
+        fn SetWindowDisplayAffinity(h: *mut c_void, affinity: u32) -> i32;
+    }
+    const WDA_NONE: u32 = 0x0;
+    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
+
+    let me = std::process::id();
+
+    unsafe extern "system" fn pick(h: *mut c_void, data: *mut c_void) -> i32 {
+        // data 指向 [u64; 2]：第 0 格是本进程 pid，第 1 格用来回填 hwnd
+        let p = data as *mut u64;
+        let me = *p;
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(h, &mut pid);
+        }
+        if pid as u64 == me && IsWindowVisible(h) != 0 {
+            unsafe {
+                *p.add(1) = h as u64;
+            }
+            return 0; // 找到即停止枚举
+        }
+        1
+    }
+
+    // data 前 4 字节放 pid，后面 8 字节放找到的 hwnd
+    let mut buf = [0u64; 2];
+    buf[0] = me as u64;
+    unsafe {
+        EnumWindows(pick, buf.as_mut_ptr() as *mut c_void);
+    }
+    let hwnd = buf[1] as *mut c_void;
+    if hwnd.is_null() {
+        return;
+    }
+    let aff = if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    unsafe {
+        SetWindowDisplayAffinity(hwnd, aff);
+    }
+}

@@ -69,6 +69,15 @@ pub struct NetTask {
     pub connect_rx: Option<std::sync::mpsc::Receiver<Result<(Conn, (u32, u32)), String>>>,
     /// 上面那次尝试是不是直连（失败后要决定切中继还是直接报错）
     pub connect_was_direct: bool,
+    /// UPnP 端口映射拿到的公网地址（形如 1.2.3.4:21118）。这个地址是真的能连的，
+    /// 和"服务端看到的公网 IP + 内网端口"完全不同
+    pub nat_mapped: Option<String>,
+    /// 本机全局 IPv6 数据地址（形如 [2408:...]:21118）
+    pub nat_v6: Option<String>,
+    /// NAT 探测线程的结果：(IPv6 地址, UPnP 映射地址, STUN 观察地址)
+    nat_rx: Option<std::sync::mpsc::Receiver<(Option<String>, Option<String>, Option<String>)>>,
+    /// 探测只跑一次
+    nat_started: bool,
 
     /* ---------------- 主控端：终端与端口转发 ---------------- */
     /// 远程终端（本机为主控时才有）
@@ -122,9 +131,65 @@ impl NetTask {
             host_hs_rx: None,
             connect_rx: None,
             connect_was_direct: false,
+            nat_mapped: None,
+            nat_v6: None,
+            nat_rx: None,
+            nat_started: false,
             term: None,
             term_rx: None,
             forwards: Vec::new(),
+        }
+    }
+
+    /// 后台探测"我在公网上怎么被看到"，并争取一条真能连进来的直连地址。
+    ///
+    /// 数据面是 TCP，UDP 打洞打通的端口对 TCP 没用，所以这里只做两件对 TCP 有效的事：
+    /// UPnP 让路由器把端口映射出去，以及拿到本机的公网 IPv6 地址。
+    /// STUN 仅用于诊断：知道自己在 NAT 后面长什么样，失败时日志里能说清原因。
+    fn start_nat(&mut self, port: u16) {
+        if self.nat_started {
+            return;
+        }
+        self.nat_started = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.nat_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("qz-nat".into())
+            .spawn(move || {
+                let v6 = crate::net::nat::local_ipv6().map(|ip| format!("[{ip}]:{port}"));
+                let mapped = crate::net::nat::upnp_map(port).map(|m| m.addr);
+                let stun = crate::net::nat::stun_probe().map(|a| a.to_string());
+                let _ = tx.send((v6, mapped, stun));
+            })
+            .ok();
+    }
+
+    /// 每帧取一次 NAT 探测结果
+    fn pump_nat(&mut self) {
+        let Some(rx) = self.nat_rx.as_ref() else { return };
+        let got = match rx.try_recv() {
+            Ok(v) => Some(v),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some((None, None, None))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        };
+        let Some((v6, mapped, stun)) = got else { return };
+        self.nat_rx = None;
+        self.nat_v6 = v6.clone();
+        self.nat_mapped = mapped.clone();
+        if let Some(a) = v6 {
+            crate::app::log_line(&format!("IPv6 直连地址 {a}"));
+        }
+        match (&mapped, &stun) {
+            (Some(m), _) => crate::app::log_line(&format!("UPnP 端口映射成功 {m}，跨网可直连")),
+            (None, Some(s)) => crate::app::log_line(&format!(
+                "UPnP 未成功（路由器可能关了 UPnP）。STUN 看到本机在公网上是 {s}，\
+                 若与 UPnP 地址不同，说明端口未映射，跨网将走中继"
+            )),
+            (None, None) => crate::app::log_line(
+                "既没有 IPv6 也没有端口映射，跨网只能走中继（同网段仍可直连）",
+            ),
         }
     }
 
@@ -163,7 +228,11 @@ impl NetTask {
                     match l {
                         Ok(l) => {
                             crate::app::log_line(&format!("数据端口 {} 已就绪", l.port));
+                            let port = l.port;
                             self.listener = Some(l);
+                            // 端口一就绪就去争取"能被外面连上"：UPnP 映射 + IPv6 探测。
+                            // 这两件事都要几百毫秒到几秒，绝不能放在 UI 帧里。
+                            self.start_nat(port);
                         }
                         Err(e) => crate::app::log_line(&format!("{e}（只能走中继）")),
                     }
@@ -237,6 +306,7 @@ impl NetTask {
         self.last_tick = Some(t0);
         self.pump_answer(st);
         self.pump_signal(st, ctx);
+        self.pump_nat();
         self.pump_listener(st);
         self.pump_host_handshake(st);
         self.pump_connect_attempt(st);
@@ -249,6 +319,7 @@ impl NetTask {
             || self.relay_host_rx.is_some()
             || self.host_hs_rx.is_some()
             || self.connect_rx.is_some()
+            || self.nat_rx.is_some()
             || st.host_wait.is_some();
         ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 900 }));
         // 等待接入超时才报失败，别无限转圈。
@@ -364,6 +435,8 @@ impl NetTask {
                     let addr = transport::data_addr_list(
                         self.listener.as_ref().map(|l| l.port).unwrap_or(crate::net::DATA_PORT),
                         self.public_ip.as_deref(),
+                        self.nat_mapped.as_deref(),
+                        self.nat_v6.as_deref(),
                     );
                     if let Some(sig) = self.signal.as_ref() {
                         sig.send(Msg::DataPortAck(DataPortAck { id: q.id, addr }));
@@ -486,6 +559,9 @@ impl NetTask {
         let peer_name = if peer_name.is_empty() { "未知设备".to_string() } else { peer_name };
         crate::app::log_line(&format!("开始共享画面（{}）", path.label()));
         crate::store::audit("开始共享屏幕", &format!("{} ({})", peer_name, peer_id));
+        // 共享期间必须把本程序窗口从采集里摘掉。界面这时会切成黑底的
+        // 「正在共享」面板，不摘掉的话主控端看到的就是这块黑面板（真机实测如此）。
+        crate::platform::exclude_self_from_capture(true);
         // 端到端加密已经在数据通道握手（session::handshake_host）里开好了：
         // 握手要通过密码摘要校验，密钥只能在那之后启用，这里不再重复设置。
         let stop = Arc::new(AtomicBool::new(false));
@@ -611,6 +687,8 @@ impl NetTask {
         }
         if let Some(msg) = end_reason {
             let was_hosting = self.host_session.is_some();
+            // 会话结束，恢复"自己能被抓"的状态（否则截图/录屏里永远少这个窗口）
+            crate::platform::exclude_self_from_capture(false);
             crate::file_transfer::clear_current_outbox();
             self.active = None;
             // 会话结束，清掉被控端标记；否则下次主控连接会被误判成被控
@@ -721,6 +799,8 @@ impl NetTask {
                             let addr = transport::data_addr_list(
                                 self.listener.as_ref().map(|l| l.port).unwrap_or(crate::net::DATA_PORT),
                                 self.public_ip.as_deref(),
+                                self.nat_mapped.as_deref(),
+                                self.nat_v6.as_deref(),
                             );
                             sig.send(Msg::DataPortAck(DataPortAck { id: q.id, addr }));
                         }
@@ -1259,6 +1339,7 @@ impl NetTask {
                 // 断开要连会话标志一起停：stop() 本身只收终端与转发
                 host.shutdown();
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                crate::platform::exclude_self_from_capture(false);
             }
             None => {}
         }

@@ -360,22 +360,38 @@ pub fn local_ipv4() -> Option<String> {
     None
 }
 
-/// 把本机可用的直连地址拼成一串，用逗号分隔交给对端：内网在前，公网在后。
+/// 把本机可用的直连地址拼成一串，用逗号分隔交给对端。
 ///
-/// 对方拿到后按顺序拨，内网地址优先命中（同网段时一次就中），
-/// 公网地址仅在中继型 NAT / 端口映射存在时才有用，放最后兜底。
-pub fn data_addr_list(port: u16, public_ip: Option<&str>) -> String {
+/// 顺序就是"对方该按什么顺序拨"：
+/// 1. 内网地址——同网段一次就中，最快
+/// 2. IPv6 全局地址——有公网 v6 时跨网也能直接连上，不需要穿透
+/// 3. UPnP 映射出来的公网地址——真的可达（不是服务端猜的那个）
+/// 4. 服务端观察到的公网地址——NAT 后通常不可达，只作兜底
+pub fn data_addr_list(
+    port: u16,
+    public_ip: Option<&str>,
+    mapped: Option<&str>,
+    v6: Option<&str>,
+) -> String {
     let mut v: Vec<String> = Vec::new();
+    let mut push = |a: String| {
+        if !a.is_empty() && !v.contains(&a) {
+            v.push(a);
+        }
+    };
     if let Some(ip) = local_ipv4() {
-        v.push(format!("{ip}:{port}"));
+        push(format!("{ip}:{port}"));
+    }
+    if let Some(a) = v6 {
+        push(a.to_string());
+    }
+    if let Some(a) = mapped {
+        push(a.to_string());
     }
     if let Some(ip) = public_ip {
         let ip = ip.trim();
         if !ip.is_empty() {
-            let a = format!("{ip}:{port}");
-            if !v.contains(&a) {
-                v.push(a);
-            }
+            push(format!("{ip}:{port}"));
         }
     }
     v.join(",")
@@ -461,34 +477,65 @@ pub struct Listener {
 
 impl Listener {
     /// 绑定数据端口。`port` 传 0 表示由系统分配（多开时用）。
+    ///
+    /// **必须同时监听 IPv6。** 原来只绑 `0.0.0.0`，等于只有 IPv4 入站；
+    /// 而跨网直连在国内最靠谱的一条路就是 IPv6（公网 v6 不需要穿透），
+    /// 只绑 v4 等于把这条路自己堵死，白拿了 IPv6 地址对方也连不进来。
+    ///
+    /// 顺序有讲究：先绑 `[::]`。Windows 默认 `IPV6_V6ONLY=0`，一个 socket
+    /// 同时收 v4/v6；若再绑 `0.0.0.0` 会报「地址已被占用」，正好当作"已是双栈"的信号。
+    /// Linux 上若 `bindv6only=1`，v4 那边能单独绑成功，两条一起用。
     pub fn bind(port: u16) -> Result<Self, String> {
-        let listener = std::net::TcpListener::bind(("0.0.0.0", port))
-            .map_err(|e| format!("数据端口 {port} 绑定失败：{e}"))?;
-        listener.set_nonblocking(true).ok();
-        let actual = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+        let mut socks: Vec<std::net::TcpListener> = Vec::new();
+        let mut actual = port;
+        let mut last_err = String::new();
+
+        match std::net::TcpListener::bind(("::", port)) {
+            Ok(l) => {
+                actual = l.local_addr().map(|a| a.port()).unwrap_or(port);
+                socks.push(l);
+            }
+            Err(e) => last_err = format!("[::]:{port} 绑定失败：{e}"),
+        }
+        match std::net::TcpListener::bind(("0.0.0.0", actual)) {
+            Ok(l) => socks.push(l),
+            Err(e) => {
+                if socks.is_empty() {
+                    return Err(format!("数据端口 {actual} 绑定失败：{e}（{last_err}）"));
+                }
+                // 双栈 socket 已经覆盖 v4，这里报占用是正常的
+            }
+        }
+
+        for l in &socks {
+            l.set_nonblocking(true).ok();
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
 
-        let s2 = stop.clone();
-        thread::Builder::new()
-            .name("qz-listen".into())
-            .spawn(move || {
-                while !s2.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((s, _addr)) => {
-                            s.set_nonblocking(false).ok();
-                            if tx.send(s).is_err() {
-                                break;
+        for l in socks {
+            let tx = tx.clone();
+            let s2 = stop.clone();
+            thread::Builder::new()
+                .name("qz-listen".into())
+                .spawn(move || {
+                    while !s2.load(Ordering::Relaxed) {
+                        match l.accept() {
+                            Ok((s, _addr)) => {
+                                s.set_nonblocking(false).ok();
+                                if tx.send(s).is_err() {
+                                    break;
+                                }
                             }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(80));
+                            }
+                            Err(_) => thread::sleep(Duration::from_millis(200)),
                         }
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(80));
-                        }
-                        Err(_) => thread::sleep(Duration::from_millis(200)),
                     }
-                }
-            })
-            .ok();
+                })
+                .ok();
+        }
 
         Ok(Self { stop, port: actual, rx })
     }
