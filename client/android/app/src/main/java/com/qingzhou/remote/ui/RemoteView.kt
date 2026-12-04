@@ -154,17 +154,14 @@ class RemoteView(context: Context) : View(context) {
         val nsw = u32(24)
         val nsh = u32(28)
         val key = b[32].toInt() and 1 == 1
+        // 33 是编码标记，34 起才是码流。两种编码的头一样长
+        val codec = b[33].toInt() and 0xFF
+        val payload = 34
         if (w == 0 || h == 0 || nsw == 0 || nsh == 0) return false
-
-        val jpeg = try {
-            BitmapFactory.decodeByteArray(b, 33, b.size - 33)
-        } catch (_: Throwable) {
-            null
-        } ?: return false
 
         // 画布尺寸变了（切分辨率 / 开副屏）：重建，旧内容作废
         if (screen == null || sw != nsw || sh != nsh) {
-            screen?.recycle()
+            // 不 recycle：H.264 路径下 screen 可能是解码器的双缓冲位图，回收了会把解码线程写崩
             screen = Bitmap.createBitmap(nsw, nsh, Bitmap.Config.ARGB_8888)
             Canvas(screen!!).drawColor(Color.BLACK)
             sw = nsw
@@ -173,6 +170,17 @@ class RemoteView(context: Context) : View(context) {
             panX = 0f
             panY = 0f
         }
+
+        // 注意：codec 字节留着不用。安卓端目前只声明 JPEG（见 android-core/transport.rs），
+        // 被控端会按声明挑 JPEG；真要做 H.264 得改成 Surface 输出 + TextureView，
+        // 走 ByteBuffer 读 Image.planes 会在解码线程 SIGSEGV（真机踩过）。
+
+        val jpeg = try {
+            BitmapFactory.decodeByteArray(b, payload, b.size - payload)
+        } catch (_: Throwable) {
+            null
+        } ?: return false
+
         val c = Canvas(screen!!)
         if (key && x == 0 && y == 0 && w == nsw && h == nsh) {
             // 整屏关键帧：直接盖掉，不用按矩形贴

@@ -88,7 +88,7 @@ enum Phase {
 
 /// 直连线程的结果
 enum DirectResult {
-    Ok(Conn),
+    Ok(Conn, u8),
     Fail(String),
 }
 
@@ -328,7 +328,7 @@ impl Core {
                     &self.device_name,
                     Duration::from_millis(2500),
                 ) {
-                    Ok(_) => self.open_viewer(conn, false),
+                    Ok((_, _, codec)) => self.open_viewer(conn, false, codec),
                     Err(e) => self.fail(&format!("中继握手失败：{e}")),
                 }
             }
@@ -336,7 +336,7 @@ impl Core {
         }
     }
 
-    fn open_viewer(&mut self, conn: Conn, is_direct: bool) {
+    fn open_viewer(&mut self, conn: Conn, is_direct: bool, codec: u8) {
         let path = conn.path.label().to_string();
         // 记住链路，第一帧到了上报 connected 时一起带出去
         self.pending_path = path;
@@ -348,7 +348,7 @@ impl Core {
         // 加密器已经在握手（transport::handshake_viewer）里装好了。
         // 这里再传 Some 会用一个全新的 Cipher 覆盖掉，序号从 0 重来，双方立刻对不上，
         // 症状是一帧都解不出来——所以必须传 None。
-        let v = Viewer::start(conn, None, self.files.clone());
+        let v = Viewer::start(conn, None, codec, self.files.clone());
         self.viewer = Some(v);
         self.phase = Phase::Viewing;
         self.deadline = None;
@@ -549,7 +549,7 @@ impl Core {
                         .name("qz-a-direct".into())
                         .spawn(move || {
                             let res = match transport::try_direct(&cands, sid, &pwd, &me) {
-                                Some((conn, _, _)) => DirectResult::Ok(conn),
+                                Some((conn, _, codec, _)) => DirectResult::Ok(conn, codec),
                                 None => DirectResult::Fail("直连失败".into()),
                             };
                             let _ = tx.send(res);
@@ -569,7 +569,7 @@ impl Core {
             if let Some(r) = got {
                 self.direct_rx = None;
                 match r {
-                    DirectResult::Ok(conn) => self.open_viewer(conn, true),
+                    DirectResult::Ok(conn, codec) => self.open_viewer(conn, true, codec),
                     DirectResult::Fail(_) => {
                         // 直连不行就走中继
                         self.phase = Phase::WaitRelay;
@@ -858,7 +858,8 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativePoll<'l>
 ///  24  screenW u32
 ///  28  screenH u32
 ///  32  flags   u8   bit0 = 关键帧
-///  33  ...         JPEG
+///  33  codec   u8   1 = JPEG，2 = H.264
+///  34  ...         码流（JPEG 或 Annex-B H.264）
 /// ```
 #[no_mangle]
 pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeTakeFrame<'l>(
@@ -878,7 +879,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeTakeFram
 }
 
 fn pack(f: &Frame) -> Vec<u8> {
-    let mut v = Vec::with_capacity(33 + f.jpeg.len());
+    let mut v = Vec::with_capacity(34 + f.data.len());
     v.extend_from_slice(&0x515A_4652u32.to_be_bytes());
     v.extend_from_slice(&f.seq.to_be_bytes());
     v.extend_from_slice(&f.x.to_be_bytes());
@@ -888,7 +889,8 @@ fn pack(f: &Frame) -> Vec<u8> {
     v.extend_from_slice(&f.screen_w.to_be_bytes());
     v.extend_from_slice(&f.screen_h.to_be_bytes());
     v.push(if f.key { 1 } else { 0 });
-    v.extend_from_slice(&f.jpeg);
+    v.push(f.codec);
+    v.extend_from_slice(&f.data);
     v
 }
 

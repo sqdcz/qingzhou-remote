@@ -3,8 +3,9 @@
 //! ```text
 //!   signal.rs     信令长连接（注册 / 查询 / 撮合 / 中继申请）
 //!   transport.rs  数据通道（直连 / 中继），帧读写、字节计数
-//!   codec.rs      抓屏差分 + JPEG 编码
+//!   codec.rs      抓屏差分 + JPEG / H.264 编码
 //!   jpegdec.rs    JPEG 解码
+//!   videodec.rs   按协商结果选 JPEG / H.264 解码
 //!   session.rs    被控端 Host、主控端 Viewer
 //! ```
 //!
@@ -18,6 +19,7 @@ pub mod remote_tools;
 pub mod session;
 pub mod signal;
 pub mod transport;
+pub mod videodec;
 
 /// 默认信令地址。正式版会在设置里可改
 pub const DEFAULT_SIGNAL: &str = "127.0.0.1:21116";

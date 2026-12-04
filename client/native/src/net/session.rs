@@ -60,7 +60,7 @@ impl Host {
     /// 起一个被控端会话
     ///
     /// `quality` 0/1/2；`on_denied` 在上层已经校验过密码，这里只负责跑
-    pub fn start(mut conn: Conn, quality: u8, stop: Arc<AtomicBool>) -> Host {
+    pub fn start(mut conn: Conn, quality: u8, codec: u8, stop: Arc<AtomicBool>) -> Host {
         let outbox = conn.outbox();
         let mut cap0 = platform::capturer();
         let screen = cap0.size();
@@ -127,7 +127,7 @@ impl Host {
                 .name("qz-capture".into())
                 .spawn(move || {
                     let mut cap: Box<dyn Capturer> = platform::capturer();
-                    let mut enc = Encoder::new(quality);
+                    let mut enc = Encoder::with_codec(codec, quality);
                     // 副屏区域（None = 整屏）
                     let mut sec: Option<qzoj_proto::SecondaryArea> = None;
                     let mut force_key = true;
@@ -325,7 +325,7 @@ fn dispatch_to_host(
                         let v = a.map(|v| v.sane());
                         *region.lock().unwrap() = v;
                         *sec = v;
-                        *enc = Encoder::new(enc.quality);
+                        *enc = Encoder::with_codec(enc.codec, enc.quality);
                         *force_key = true;
                         crate::app::log_line(&format!(
                             "副屏区域：{}",
@@ -577,7 +577,7 @@ pub struct Viewer {
 
 impl Viewer {
     /// 起一个主控端会话。`conn` 已经建好（P2P 或中继都行）。
-    pub fn start(conn: Conn, screen: (u32, u32), stop: Arc<AtomicBool>) -> Viewer {
+    pub fn start(conn: Conn, screen: (u32, u32), codec: u8, stop: Arc<AtomicBool>) -> Viewer {
         let canvas = Arc::new(Mutex::new(Canvas {
             width: screen.0.max(1),
             height: screen.1.max(1),
@@ -682,6 +682,8 @@ impl Viewer {
                 .spawn(move || {
                     let mut got = 0u32;
                     let mut last_stat = Instant::now();
+                    // 解码器（特别是 H.264）必须一直活着：帧间参考靠它保存上一帧
+                    let mut dec = super::videodec::Decoder::new(codec);
                     let mut recv_files = crate::file_transfer::Receiver::new(crate::file_transfer::progress_map());
                     let file_out = conn.outbox();
                     let tools_tx = tools_tx.clone();
@@ -692,7 +694,8 @@ impl Viewer {
                         match conn.try_recv() {
                             Some((Kind::Video, payload)) => {
                                 let Ok(vf) = decode::<VideoFrame>(&payload) else { continue };
-                                let Ok(img) = jpegdec::decode(&vf.data) else { continue };
+                                // H.264 需要连续喂，解码器要在循环外持住
+                                let Ok(Some(img)) = dec.decode(&vf.data) else { continue };
                                 let mut c = canvas.lock().unwrap();
                                 // 尺寸变了（被控端切了分辨率）就重开画布
                                 if c.width != vf.screen_w || c.height != vf.screen_h || c.pixels.is_empty() {
@@ -928,8 +931,9 @@ pub fn handshake_viewer(
     session: SessionId,
     pwd: &str,
     viewer_name: &str,
+    codecs: u8,
     timeout: Duration,
-) -> Result<(u32, u32), String> {
+) -> Result<(u32, u32, u8), String> {
     // 先装加密器再发 Auth：被控端一通过校验就会立刻发加密帧，
     // 等 UI 线程回头再装就晚了，头几帧会被当成解密失败丢掉。
     let key = qzoj_proto::crypto::derive_key(pwd, session);
@@ -940,6 +944,8 @@ pub fn handshake_viewer(
         digest: auth_digest(pwd, session),
         viewer_name: viewer_name.to_string(),
         viewer_platform: Platform::current(),
+        // 老实报出本方会解哪些编码，被控端挑一个能解的
+        codecs,
     }))?;
 
     let deadline = Instant::now() + timeout;
@@ -957,7 +963,12 @@ pub fn handshake_viewer(
                         ack.reason
                     });
                 }
-                return Ok(ack.screen);
+                let codec = if ack.codec == qzoj_proto::CODEC_H264 {
+                    qzoj_proto::CODEC_H264
+                } else {
+                    qzoj_proto::CODEC_JPEG
+                };
+                return Ok((ack.screen.0, ack.screen.1, codec));
             }
             Some((Kind::Bye, _)) => return Err("对方已断开".into()),
             // 握手期间混进来的其他报文直接丢掉，不能当成功
@@ -983,7 +994,7 @@ pub fn handshake_host(
     pwd: &str,
     screen: (u32, u32),
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<u8, String> {
     let deadline = Instant::now() + timeout;
     let auth: Auth = loop {
         if Instant::now() > deadline {
@@ -1010,6 +1021,7 @@ pub fn handshake_host(
                 ok: false,
                 reason: "会话号不符".into(),
                 screen: (0, 0),
+                codec: qzoj_proto::CODEC_JPEG,
             }));
             return Err(format!("会话号不符（收到 {}，本机等 {}）", auth.session, want));
         }
@@ -1020,6 +1032,7 @@ pub fn handshake_host(
             ok: false,
             reason: "密码不正确".into(),
             screen: (0, 0),
+            codec: qzoj_proto::CODEC_JPEG,
         }));
         return Err("对方密码摘要不正确".into());
     }
@@ -1030,12 +1043,22 @@ pub fn handshake_host(
 
     // 顺手把真实屏幕尺寸告诉主控端（由调用方传入，测试里可以塞假值）。
     // 主控端原来硬编码 1920×1080，非 1080p 的被控机上首帧会被按错尺寸建纹理，画面糊成一片。
+    // 编码协商：主控端说它支持什么，这里挑一个双方都能用的。
+    // 之所以要协商而不是直接换 H.264——不协商的话，老客户端收到 H.264 码流
+    // 会解码失败，表现就是"连上了但全黑"。
+    let codec = if auth.codecs & qzoj_proto::CODEC_H264 != 0 {
+        qzoj_proto::CODEC_H264
+    } else {
+        qzoj_proto::CODEC_JPEG
+    };
+
     conn.send(&Msg::AuthAck(AuthAck {
         ok: true,
         reason: String::new(),
         screen,
+        codec,
     }))?;
-    Ok(())
+    Ok(codec)
 }
 
 /// 尝试直连的候选地址，按顺序试，全部失败返回 `None`。
@@ -1047,7 +1070,7 @@ pub fn try_direct(
     session: SessionId,
     pwd: &str,
     viewer_name: &str,
-) -> Option<(Conn, (u32, u32), Instant)> {
+) -> Option<(Conn, (u32, u32), u8, Instant)> {
     for addr in candidates {
         let a = addr.trim();
         // 只连真正的 IP:port。`设备ID:21118` 这种会被 DNS 解析卡住十几秒，
@@ -1063,8 +1086,8 @@ pub fn try_direct(
                 super::transport::Path::P2p
             };
             let mut conn = Conn::adopt(stream, path);
-            match handshake_viewer(&mut conn, session, pwd, viewer_name, Duration::from_millis(1500)) {
-                Ok(screen) => return Some((conn, screen, t0)),
+            match handshake_viewer(&mut conn, session, pwd, viewer_name, qzoj_proto::CODEC_ALL, Duration::from_millis(1500)) {
+                Ok((w, h, codec)) => return Some((conn, (w, h), codec, t0)),
                 Err(e) => {
                     crate::app::log_line(&format!("{a} 握手未通过（{e}），丢弃这条候选"));
                     conn.close();
@@ -1137,10 +1160,12 @@ mod handshake_tests {
         let host_thread = std::thread::spawn(move || {
             handshake_host(&mut host, Some(SID), "abc123", (1280, 720), Duration::from_secs(2))
         });
-        let screen =
-            handshake_viewer(&mut viewer, SID, "abc123", "测试机", Duration::from_secs(2)).unwrap();
+        let (w, h, codec) =
+            handshake_viewer(&mut viewer, SID, "abc123", "测试机", qzoj_proto::CODEC_ALL, Duration::from_secs(2)).unwrap();
         // 屏幕尺寸必须由被控端如实回报，主控端不再自己瞎猜
-        assert_eq!(screen, (1280, 720));
+        assert_eq!((w, h), (1280, 720));
+        // 双方都支持 H.264 时应当协商到 H.264
+        assert_eq!(codec, qzoj_proto::CODEC_H264);
         assert!(host_thread.join().unwrap().is_ok());
     }
 
@@ -1150,7 +1175,7 @@ mod handshake_tests {
         let host_thread = std::thread::spawn(move || {
             handshake_host(&mut host, Some(SID), "right-pwd", (1024, 768), Duration::from_secs(2))
         });
-        let err = handshake_viewer(&mut viewer, SID, "wrong-pwd", "测试机", Duration::from_secs(2))
+        let err = handshake_viewer(&mut viewer, SID, "wrong-pwd", "测试机", qzoj_proto::CODEC_ALL, Duration::from_secs(2))
             .unwrap_err();
         assert!(err.contains("密码"), "实际错误：{err}");
         assert!(host_thread.join().unwrap().is_err());
@@ -1163,7 +1188,7 @@ mod handshake_tests {
             handshake_host(&mut host, Some(SID), "abc123", (1024, 768), Duration::from_secs(2))
         });
         // 端口是公开监听的，拿别的会话号来连必须被拒
-        let err = handshake_viewer(&mut viewer, SID ^ 1, "abc123", "陌生设备", Duration::from_secs(2))
+        let err = handshake_viewer(&mut viewer, SID ^ 1, "abc123", "陌生设备", qzoj_proto::CODEC_ALL, Duration::from_secs(2))
             .unwrap_err();
         assert!(err.contains("会话号"), "实际错误：{err}");
         assert!(host_thread.join().unwrap().is_err());
@@ -1202,8 +1227,9 @@ mod session_e2e_tests {
         (Conn::adopt(c, Path::Lan), Conn::adopt(s, Path::Lan))
     }
 
-    #[test]
-    fn host_streams_a_real_frame_to_viewer() {
+    /// 跑一遍完整链路：真实抓屏 → 编码 → 传输 → 解码 → 画布。
+    /// `codec` 决定走 JPEG 还是 H.264，两条都要过。
+    fn run_e2e(codec: u8) {
         let (mut viewer_conn, mut host_conn) = pair();
         let sid: SessionId = 0x0BAD_C0DE;
         let pwd = "e2e-pwd";
@@ -1217,17 +1243,25 @@ mod session_e2e_tests {
             let _ = handshake_host(&mut host_conn, Some(sid), pwd, screen, Duration::from_secs(3));
             // 握手函数的 Conn 交出去后必须继续留在 Host 手里，否则连接会被关掉
             let stop = Arc::new(AtomicBool::new(false));
-            let host = Host::start(host_conn, 1, stop.clone());
+            let host = Host::start(host_conn, 1, codec, stop.clone());
             std::thread::sleep(Duration::from_secs(12));
             host.shutdown();
         });
 
-        let got =
-            handshake_viewer(&mut viewer_conn, sid, pwd, "测试主控", Duration::from_secs(3)).unwrap();
-        assert_eq!(got, screen, "握手回报的屏幕尺寸与实际不符");
+        // 声明能力：要测 JPEG 就只报 JPEG，要测 H.264 就报全
+        let declare = if codec == qzoj_proto::CODEC_JPEG {
+            qzoj_proto::CODEC_JPEG
+        } else {
+            qzoj_proto::CODEC_ALL
+        };
+        let (gw, gh, gcodec) =
+            handshake_viewer(&mut viewer_conn, sid, pwd, "测试主控", declare, Duration::from_secs(3))
+                .unwrap();
+        assert_eq!((gw, gh), screen, "握手回报的屏幕尺寸与实际不符");
 
         let stop = Arc::new(AtomicBool::new(false));
-        let viewer = Viewer::start(viewer_conn, got, stop.clone());
+        assert_eq!(gcodec, codec, "协商结果与预期不符");
+        let viewer = Viewer::start(viewer_conn, (gw, gh), gcodec, stop.clone());
 
         let started = Instant::now();
         let mut frames = 0;
@@ -1245,5 +1279,16 @@ mod session_e2e_tests {
         assert_eq!((w, h), screen);
         let has_pixels = viewer.with_canvas(|c| c.pixels.len()).unwrap_or(0);
         assert_eq!(has_pixels, (w * h * 4) as usize, "画布尺寸与像素缓冲区不一致");
+    }
+
+    #[test]
+    fn host_streams_a_real_frame_to_viewer() {
+        run_e2e(qzoj_proto::CODEC_JPEG);
+    }
+
+    /// H.264 走同一条链路。这条覆盖了解码器要"连续喂"的那条路径。
+    #[test]
+    fn host_streams_h264_to_viewer() {
+        run_e2e(qzoj_proto::CODEC_H264);
     }
 }

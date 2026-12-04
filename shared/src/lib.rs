@@ -397,6 +397,14 @@ pub struct DataPortAck {
    数据通道消息
    ========================================================================== */
 
+/// 视频编码能力位：JPEG（逐帧帧内编码，兼容性最好）
+pub const CODEC_JPEG: u8 = 1;
+/// 视频编码能力位：H.264（帧间预测，静态/滚动内容码率低一个数量级）
+pub const CODEC_H264: u8 = 2;
+
+/// 本端"全都会解"的能力位
+pub const CODEC_ALL: u8 = CODEC_JPEG | CODEC_H264;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Auth {
     pub session: SessionId,
@@ -404,6 +412,9 @@ pub struct Auth {
     pub digest: [u8; 32],
     pub viewer_name: String,
     pub viewer_platform: Platform,
+    /// 主控端支持的视频编码位（见 [`CODEC_JPEG`] / [`CODEC_H264`]）。
+    /// 被控端据此选一个——不协商就换编码的话，老客户端会收到它解不开的码流直接黑屏。
+    pub codecs: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -412,6 +423,9 @@ pub struct AuthAck {
     pub reason: String,
     /// 被控端屏幕尺寸，主控端据此调整画布
     pub screen: (u32, u32),
+    /// 本次会话实际使用的视频编码，取值见 [`CODEC_JPEG`] / [`CODEC_H264`]。
+    /// 主控端凭这个字段决定用哪个解码器，不能自己猜。
+    pub codec: u8,
 }
 
 /// 一帧画面。差分更新：只带变化的矩形

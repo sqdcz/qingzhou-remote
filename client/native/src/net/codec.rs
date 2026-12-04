@@ -14,7 +14,7 @@
 //! 4:2:0 色度下采样 + 标准量化表 α 调到 0.35，1080p 整屏约 60–120 KB，
 //! 肉眼看不出差别。
 
-use qzoj_proto::VideoFrame;
+use qzoj_proto::{VideoFrame, CODEC_H264, CODEC_JPEG};
 
 use crate::platform::RawFrame;
 
@@ -27,16 +27,20 @@ const FULL_FRAME_RATIO: f32 = 0.55;
 const MAX_RECTS: usize = 4;
 
 pub struct Encoder {
-    /// 上一帧 RGBA，用来做差分
+    /// 上一帧 RGBA，用来做差分与"完全没变就不发"的判断
     prev: Option<RawFrame>,
     seq: u32,
     /// 画质 0=流畅 1=均衡 2=清晰
     pub quality: u8,
+    /// 实际使用的编码（由握手协商决定）：`CODEC_JPEG` 或 `CODEC_H264`
+    pub codec: u8,
+    /// H.264 编码器（懒创建：切到 H.264 才付这份开销）
+    h264: Option<H264Enc>,
 }
 
 impl Encoder {
-    pub fn new(quality: u8) -> Self {
-        Self { prev: None, seq: 0, quality }
+    pub fn with_codec(codec: u8, quality: u8) -> Self {
+        Self { prev: None, seq: 0, quality, codec, h264: None }
     }
 
     /// 尺寸变了就扔掉参考帧，下次一定发关键帧
@@ -44,15 +48,18 @@ impl Encoder {
         self.prev = None;
     }
 
-    /// 编码一帧，返回这一帧要发的若干矩形；空表示整屏没有变化，不用发。
+    /// 编码一帧，返回这一帧要发的若干帧；空表示整屏没有变化，不用发。
     ///
-    /// 旧实现把"所有变化块"合成**一个**外接矩形：左边动一下菜单、右边动一下
-    /// 滚动条，外接矩形就退化成整屏，这正是"拖个窗口码率暴涨、画面发卡"的原因。
-    /// 现在按 16 像素块贪心切出最多 4 个紧凑矩形，各自单独编 JPEG。
-    ///
-    /// 协议没变：一个矩形一个 `VideoFrame`，对端按 (x,y,w,h) 逐块贴图即可，
-    /// 所以安卓端不需要跟着改。
+    /// 两条路径差别很大：
+    /// - **JPEG**：逐帧帧内编码，靠切矩形省流量。一个矩形一个 `VideoFrame`。
+    /// - **H.264**：帧间预测，整屏一帧就够——P 帧只描述"和上一帧的差"，
+    ///   静态画面几乎不花钱。所以不再切脏区，但会先比一遍内存，
+    ///   完全相同就干脆不编码也不发。
     pub fn encode(&mut self, frame: RawFrame, force_key: bool) -> Vec<VideoFrame> {
+        if self.codec == CODEC_H264 {
+            return self.encode_h264(frame, force_key);
+        }
+
         let (sw, sh) = (frame.width, frame.height);
         let key = force_key || self.prev.is_none();
 
@@ -81,6 +88,62 @@ impl Encoder {
         let vf = self.finish(&frame, 0, 0, sw, sh, true);
         self.prev = Some(frame);
         vec![vf]
+    }
+
+    fn encode_h264(&mut self, frame: RawFrame, force_key: bool) -> Vec<VideoFrame> {
+        let (sw, sh) = (frame.width, frame.height);
+
+        // 完全没变就什么都不发。H.264 的 P 帧虽然小，但白编一次也要吃 CPU
+        if !force_key {
+            if let Some(p) = self.prev.as_ref() {
+                if p.width == sw && p.height == sh && p.pixels == frame.pixels {
+                    return Vec::new();
+                }
+            }
+        }
+
+        // H.264 的色度是 2×2 采样，宽高必须是偶数；屏幕尺寸偶尔是奇数，
+        // 补齐到偶数，多出来的边不影响观看（主控端按 sw×sh 显示）
+        let pw = (sw as usize + 1) & !1;
+        let ph = (sh as usize + 1) & !1;
+
+        if self.h264.as_ref().map(|h| (h.w, h.h)) != Some((pw, ph)) {
+            match H264Enc::new(pw, ph, self.quality) {
+                Ok(h) => self.h264 = Some(h),
+                Err(e) => {
+                    // 编码器起不来（内存不足等）就退回 JPEG，别让会话直接黑掉
+                    crate::app::log_line(&format!("H.264 编码器启动失败（{e}），本帧退回 JPEG"));
+                    self.codec = CODEC_JPEG;
+                    return self.encode(frame, true);
+                }
+            }
+        }
+        let enc = self.h264.as_mut().expect("上面刚确保有编码器");
+
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let data = match enc.push(&frame.pixels, sw as usize, sh as usize, force_key || seq == 1) {
+            Ok(d) => d,
+            Err(e) => {
+                crate::app::log_line(&format!("H.264 编码失败：{e}"));
+                Vec::new()
+            }
+        };
+        self.prev = Some(frame);
+        if data.is_empty() {
+            return Vec::new();
+        }
+        vec![VideoFrame {
+            seq,
+            x: 0,
+            y: 0,
+            w: sw,
+            h: sh,
+            screen_w: sw,
+            screen_h: sh,
+            data,
+            key: force_key,
+        }]
     }
 
     fn finish(&mut self, frame: &RawFrame, x: u32, y: u32, w: u32, h: u32, key: bool) -> VideoFrame {
@@ -176,6 +239,87 @@ fn dirty_rects(a: &[u8], b: &[u8], w: u32, h: u32) -> Option<Vec<(u32, u32, u32,
         return Some(vec![(0, 0, w, h)]);
     }
     Some(rects)
+}
+
+/* ==========================================================================
+   H.264 编码器封装
+   ========================================================================== */
+
+/// 画质档位换算成码率（bps）。以 1080p 为基准，按像素数等比缩放。
+fn bitrate_for(quality: u8, w: usize, h: usize) -> u32 {
+    let base: u32 = match quality {
+        0 => 1_200_000,
+        1 => 2_500_000,
+        _ => 5_000_000,
+    };
+    let scale = (w * h) as f64 / (1920.0 * 1080.0);
+    ((base as f64 * scale) as u32).max(400_000)
+}
+
+/// openh264 的一层薄封装：屏蔽 RGBA→YUV 转换与尺寸对齐的细节。
+struct H264Enc {
+    enc: openh264::encoder::Encoder,
+    w: usize,
+    h: usize,
+    /// RGBA → RGB 的复用缓冲，别每帧都分配几兆
+    rgb: Vec<u8>,
+    yuv: openh264::formats::YUVBuffer,
+}
+
+impl H264Enc {
+    fn new(w: usize, h: usize, quality: u8) -> Result<Self, String> {
+        use openh264::encoder::{Encoder, EncoderConfig};
+        use openh264::OpenH264API;
+
+        let cfg = EncoderConfig::new()
+            .set_bitrate_bps(bitrate_for(quality, w, h))
+            .max_frame_rate(30.0)
+            // 必须关掉库的跳帧：它为了凑码率会把帧丢掉，连**关键帧**也丢，
+            // 结果主控端拿到一串没有参考帧的 P 帧，画面全黑（真机实测踩到过）。
+            // 代价是 OpenH264 会打一条"码率无法控制"的警告，可以接受。
+            .enable_skip_frame(false);
+        let enc = Encoder::with_api_config(OpenH264API::from_source(), cfg)
+            .map_err(|e| format!("创建编码器失败：{e}"))?;
+        Ok(Self {
+            enc,
+            w,
+            h,
+            rgb: vec![0u8; w * h * 3],
+            yuv: openh264::formats::YUVBuffer::new(w, h),
+        })
+    }
+
+    /// 送一帧进去，返回 Annex-B 码流（含 SPS/PPS，关键帧时）
+    fn push(&mut self, rgba: &[u8], sw: usize, sh: usize, keyframe: bool) -> Result<Vec<u8>, String> {
+        use openh264::formats::RgbSliceU8;
+
+        // RGBA → RGB。宽高被补齐到偶数时，多出来的那条边填黑
+        for y in 0..self.h {
+            let src_row = y.min(sh.saturating_sub(1)) * sw;
+            let dst_row = y * self.w;
+            for x in 0..self.w {
+                let d = (dst_row + x) * 3;
+                if x < sw {
+                    let s = (src_row + x) * 4;
+                    self.rgb[d] = rgba[s];
+                    self.rgb[d + 1] = rgba[s + 1];
+                    self.rgb[d + 2] = rgba[s + 2];
+                } else {
+                    self.rgb[d] = 0;
+                    self.rgb[d + 1] = 0;
+                    self.rgb[d + 2] = 0;
+                }
+            }
+        }
+
+        let src = RgbSliceU8::new(&self.rgb, (self.w, self.h));
+        self.yuv.read_rgb8(src);
+        if keyframe {
+            self.enc.force_intra_frame();
+        }
+        let bs = self.enc.encode(&self.yuv).map_err(|e| format!("编码失败：{e}"))?;
+        Ok(bs.to_vec())
+    }
 }
 
 /// 抽点比较：每块只看 4 个像素就够判断"变了没有"
@@ -640,7 +784,7 @@ mod tests {
 
     #[test]
     fn static_frame_is_not_sent() {
-        let mut enc = Encoder::new(1);
+        let mut enc = Encoder::with_codec(CODEC_JPEG, 1);
         let f = gradient(64, 64);
         assert_eq!(enc.encode(f, true).len(), 1, "关键帧必须发");
         let f2 = gradient(64, 64);
@@ -649,7 +793,7 @@ mod tests {
 
     #[test]
     fn small_change_uses_partial_rect() {
-        let mut enc = Encoder::new(1);
+        let mut enc = Encoder::with_codec(CODEC_JPEG, 1);
         let f = gradient(320, 240);
         assert_eq!(enc.encode(f, true).len(), 1);
 
@@ -678,7 +822,7 @@ mod tests {
     #[test]
     fn two_far_apart_changes_become_two_rects() {
         let (w, h) = (640u32, 480u32);
-        let mut enc = Encoder::new(1);
+        let mut enc = Encoder::with_codec(CODEC_JPEG, 1);
         let f = gradient(w, h);
         assert_eq!(enc.encode(f, true).len(), 1);
 
@@ -728,7 +872,7 @@ mod tests {
     #[test]
     fn full_screen_change_collapses_to_one_rect() {
         let (w, h) = (320u32, 240u32);
-        let mut enc = Encoder::new(1);
+        let mut enc = Encoder::with_codec(CODEC_JPEG, 1);
         enc.encode(gradient(w, h), true);
 
         let mut f2 = gradient(w, h);
@@ -745,7 +889,7 @@ mod tests {
     /// 序号必须单调递增，主控端靠它判断丢帧
     #[test]
     fn frame_seq_is_monotonic() {
-        let mut enc = Encoder::new(1);
+        let mut enc = Encoder::with_codec(CODEC_JPEG, 1);
         let mut last = 0u32;
         for i in 0..5 {
             let mut f = gradient(64, 64);
@@ -760,3 +904,136 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod h264_tests {
+    use super::*;
+
+    fn gradient(w: u32, h: u32) -> RawFrame {
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                px.push((x * 255 / w.max(1)) as u8);
+                px.push((y * 255 / h.max(1)) as u8);
+                px.push(128);
+                px.push(255);
+            }
+        }
+        RawFrame { width: w, height: h, pixels: px }
+    }
+
+    /// H.264 编解码闭环：解出来的尺寸要对，画面不能是纯色
+    #[test]
+    fn h264_roundtrip() {
+        let (w, h) = (320u32, 240u32);
+        let mut enc = Encoder::with_codec(CODEC_H264, 1);
+        let frames = enc.encode(gradient(w, h), true);
+        assert_eq!(frames.len(), 1, "关键帧必须发出去");
+        assert!(frames[0].key, "首帧必须是关键帧，否则解码器拿不到 SPS/PPS");
+        assert_eq!((frames[0].w, frames[0].h), (w, h));
+
+        let mut dec = crate::net::videodec::Decoder::new(CODEC_H264);
+        let img = dec.decode(&frames[0].data).expect("解码不应报错").expect("应解出一帧");
+        assert_eq!((img.width, img.height), (w, h));
+
+        // 渐变图不可能是单一颜色，抽几个点确认不是黑屏
+        let px = &img.pixels;
+        let distinct = (0..(w * h) as usize)
+            .step_by(997)
+            .map(|i| (px[i * 4], px[i * 4 + 1], px[i * 4 + 2]))
+            .collect::<std::collections::HashSet<_>>();
+        assert!(distinct.len() > 8, "解出来的画面像纯色，可能解码失败：{} 种颜色", distinct.len());
+    }
+
+    /// 完全没变的帧不该产生流量（H.264 下靠内存比对，不靠 P 帧）
+    #[test]
+    fn h264_static_frame_not_sent() {
+        let mut enc = Encoder::with_codec(CODEC_H264, 1);
+        assert_eq!(enc.encode(gradient(320, 240), true).len(), 1);
+        assert!(enc.encode(gradient(320, 240), false).is_empty(), "没变化不该发");
+    }
+
+    /// 奇数尺寸的屏幕：补齐到偶数后仍要能编能解，不能崩
+    #[test]
+    fn h264_odd_dimensions_are_padded() {
+        let (w, h) = (641u32, 361u32);
+        let mut enc = Encoder::with_codec(CODEC_H264, 2);
+        let frames = enc.encode(gradient(w, h), true);
+        assert_eq!(frames.len(), 1);
+
+        let mut dec = crate::net::videodec::Decoder::new(CODEC_H264);
+        let img = dec.decode(&frames[0].data).unwrap().unwrap();
+        // 解码尺寸是补齐后的偶数，主控端按 641x361 裁剪显示
+        assert_eq!((img.width, img.height), (642, 362));
+        assert_eq!(img.pixels.len(), (642 * 362 * 4) as usize);
+    }
+
+    /// 连续帧（P 帧）也要能一路解下来
+    #[test]
+    fn h264_inter_frames_decode() {
+        let (w, h) = (320u32, 240u32);
+        let mut enc = Encoder::with_codec(CODEC_H264, 1);
+        let mut dec = crate::net::videodec::Decoder::new(CODEC_H264);
+
+        let mut decoded = 0;
+        for i in 0..4u32 {
+            let mut f = gradient(w, h);
+            // 每帧挪一小块，制造帧间差异
+            for y in 10..40 {
+                for x in (10 + i * 20)..(30 + i * 20) {
+                    let idx = ((y * w + x) * 4) as usize;
+                    f.pixels[idx] = 255;
+                    f.pixels[idx + 1] = 0;
+                    f.pixels[idx + 2] = 0;
+                }
+            }
+            for vf in enc.encode(f, i == 0) {
+                if let Some(img) = dec.decode(&vf.data).unwrap() {
+                    assert_eq!((img.width, img.height), (w, h));
+                    decoded += 1;
+                }
+            }
+        }
+        assert_eq!(decoded, 4, "四帧都应解出来，实际 {decoded}");
+    }
+
+    /// 协商到 H.264 时，码流应当是真 H.264（以 Annex-B 起始码 00 00 00 01 开头）
+    #[test]
+    fn h264_bitstream_has_start_code() {
+        let mut enc = Encoder::with_codec(CODEC_H264, 1);
+        let frames = enc.encode(gradient(320, 240), true);
+        let d = &frames[0].data;
+        assert!(d.len() > 4);
+        assert_eq!(&d[..4], &[0, 0, 0, 1], "Annex-B 起始码不对");
+    }
+
+    /// 首帧的**切片** NAL 必须是 IDR（type 5），否则解码器没有参考帧，后面一串 P 帧全废。
+    /// 注意 SPS(7)/PPS(8) 会排在前面，要跳过它们。
+    #[test]
+    fn h264_first_frame_is_real_idr() {
+        let mut enc = Encoder::with_codec(CODEC_H264, 1);
+        let frames = enc.encode(gradient(320, 240), true);
+        assert_eq!(frames.len(), 1);
+        let d = &frames[0].data;
+
+        let mut types = Vec::new();
+        let mut i = 0usize;
+        while i + 4 < d.len() {
+            let start =
+                if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 0 && d[i + 3] == 1 { Some(4) }
+                else if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 { Some(3) }
+                else { None };
+            if let Some(n) = start {
+                types.push(d[i + n] & 0x1F);
+                i += n;
+            } else {
+                i += 1;
+            }
+        }
+        assert!(!types.is_empty(), "没找到任何 NAL");
+        // 必须有参数集，否则解码器起不来
+        assert!(types.contains(&7) && types.contains(&8), "缺 SPS/PPS：{types:?}");
+        // 第一个切片必须是 IDR
+        let first_slice = types.iter().find(|&&t| t == 1 || t == 5).copied();
+        assert_eq!(first_slice, Some(5), "首帧第一个切片 NAL 是 {first_slice:?}，不是 IDR(5)；NAL 序列 {types:?}");
+    }
+}

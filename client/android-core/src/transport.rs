@@ -469,7 +469,7 @@ pub fn handshake_viewer(
     pwd: &str,
     viewer_name: &str,
     timeout: Duration,
-) -> Result<(u32, u32), String> {
+) -> Result<(u32, u32, u8), String> {
     // 先装加密器再发 Auth：被控端校验通过后会立刻开始发加密帧
     let key = qzoj_proto::crypto::derive_key(pwd, session);
     conn.enable_e2ee(&key, true);
@@ -479,6 +479,12 @@ pub fn handshake_viewer(
         digest: qzoj_proto::crypto::auth_digest(pwd, session),
         viewer_name: viewer_name.to_string(),
         viewer_platform: qzoj_proto::Platform::current(),
+        // 只声明 JPEG。
+        // H.264 在这台机器上走 MediaCodec 的 ByteBuffer 输出会让解码线程 SIGSEGV
+        // （读 Image.planes 时踩到已释放的图形缓冲），可靠做法是输出到 Surface
+        // 再交给 TextureView 渲染，那要重写画面管线，留作下一步。
+        // 声明 JPEG 之后被控端会挑 JPEG，行为和以前完全一致，不会因为协商而黑屏。
+        codecs: qzoj_proto::CODEC_JPEG,
     }))?;
 
     let deadline = std::time::Instant::now() + timeout;
@@ -497,7 +503,12 @@ pub fn handshake_viewer(
                         ack.reason
                     });
                 }
-                return Ok(ack.screen);
+                let codec = if ack.codec == qzoj_proto::CODEC_H264 {
+                    qzoj_proto::CODEC_H264
+                } else {
+                    qzoj_proto::CODEC_JPEG
+                };
+                return Ok((ack.screen.0, ack.screen.1, codec));
             }
             Some((Kind::Bye, _)) => return Err("对方已断开".into()),
             Some(_) => continue,
@@ -520,7 +531,7 @@ pub fn try_direct(
     session: SessionId,
     pwd: &str,
     viewer_name: &str,
-) -> Option<(Conn, (u32, u32), std::time::Instant)> {
+) -> Option<(Conn, (u32, u32), u8, std::time::Instant)> {
     for addr in candidates {
         let a = addr.trim();
         // 只认真实的 IP:port。
@@ -537,7 +548,7 @@ pub fn try_direct(
             let path = if is_private(a) { Path::Lan } else { Path::P2p };
             let mut conn = Conn::adopt(stream, path);
             match handshake_viewer(&mut conn, session, pwd, viewer_name, Duration::from_millis(1500)) {
-                Ok(screen) => return Some((conn, screen, t0)),
+                Ok((w, h, codec)) => return Some((conn, (w, h), codec, t0)),
                 Err(_) => conn.close(),
             }
         }

@@ -13,6 +13,9 @@ eframe = { version = "0.31", default-features = false, features = ["glow", "defa
 egui = "0.31"
 qzoj-proto = { path = "../../shared" }
 sha2 = "0.10"
+# H.264 软编软解。BSD 许可，编解码一体，不用拉 ffmpeg。
+# 只在 native 端用：安卓端走系统 MediaCodec 硬解，不背这份 C++ 依赖。
+openh264 = { version = "0.6", features = ["source"] }
 hex = "0.4"
 # 托盘：直接用 Win32（Shell_NotifyIcon + TrackPopupMenu）。
 # 之前用 tray-icon 0.19 + muda 0.15，两个包袱：

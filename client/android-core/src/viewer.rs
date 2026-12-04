@@ -38,7 +38,9 @@ pub struct Frame {
     pub screen_w: u32,
     pub screen_h: u32,
     pub key: bool,
-    pub jpeg: Vec<u8>,
+    /// 这一帧是什么编码：CODEC_JPEG 或 CODEC_H264。Kotlin 侧据此选解码器
+    pub codec: u8,
+    pub data: Vec<u8>,
 }
 
 /// 会话共享状态。UI 线程（JNI 调用）与收包线程都碰它。
@@ -99,7 +101,7 @@ pub struct Viewer {
 impl Viewer {
     /// `conn` 已经建好（直连或中继都行）。
     /// `e2ee` 给出「密码, 会话号」就启用端到端加密，必须与被控端一致。
-    pub fn start(conn: Conn, e2ee: Option<(String, SessionId)>, files: Arc<Files>) -> Viewer {
+    pub fn start(conn: Conn, e2ee: Option<(String, SessionId)>, codec: u8, files: Arc<Files>) -> Viewer {
         let shared = Arc::new(Shared::new());
         let stop = Arc::new(AtomicBool::new(false));
         let (in_tx, in_rx) = mpsc::channel::<InputKind>();
@@ -233,9 +235,20 @@ impl Viewer {
                                     screen_w: vf.screen_w,
                                     screen_h: vf.screen_h,
                                     key: vf.key,
-                                    jpeg: vf.data,
+                                    codec,
+                                    data: vf.data,
                                 };
-                                *shared.frame.lock().unwrap() = Some(Arc::new(f));
+                                // 覆盖式：直接替换，不排队。
+                                // **但关键帧不能这么顶掉**：H.264 的 P 帧要靠关键帧做参考，
+                                // 一帧 IDR 还没被 UI 取走就被后面的 P 帧覆盖，解码器永远
+                                // 拿不到参考帧，画面就一直黑（真机踩过）。
+                                {
+                                    let mut slot = shared.frame.lock().unwrap();
+                                    let pending_key = matches!(slot.as_ref(), Some(old) if old.key);
+                                    if !pending_key || f.key {
+                                        *slot = Some(Arc::new(f));
+                                    }
+                                }
                             }
                             Some((Kind::Bye, _)) => {
                                 *shared.end_reason.lock().unwrap() = "对方结束了会话".to_string();

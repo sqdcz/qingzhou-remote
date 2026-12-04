@@ -59,14 +59,15 @@ pub struct NetTask {
     pub host_peer: Option<(String, String)>,
 
     /// 被控端走中继时，后台线程把配对好的 Conn 回传到这里
-    pub relay_host_rx: Option<std::sync::mpsc::Receiver<Result<Conn, String>>>,
+    pub relay_host_rx: Option<std::sync::mpsc::Receiver<Result<(Conn, u8), String>>>,
     /// 被控端：直连接入后在后台做握手，结果回这里。
     /// 握手要等对方发 Auth，绝不能放在 UI 帧里阻塞。
-    pub host_hs_rx: Option<std::sync::mpsc::Receiver<Result<Conn, String>>>,
+    pub host_hs_rx: Option<std::sync::mpsc::Receiver<Result<(Conn, u8), String>>>,
+    /// 上面那个握手结果里的编码（None 表示还没握手完）
     /// 主控端：后台线程做「拨号 + 握手」，结果回这里。
     /// 拨号 1.2 秒 + 握手 1.5 秒，几个候选叠起来能到好几秒，
     /// 放 UI 帧里就是界面整个冻住——这正是老版本"点连接就卡死"的观感来源。
-    pub connect_rx: Option<std::sync::mpsc::Receiver<Result<(Conn, (u32, u32)), String>>>,
+    pub connect_rx: Option<std::sync::mpsc::Receiver<Result<(Conn, (u32, u32), u8), String>>>,
     /// 上面那次尝试是不是直连（失败后要决定切中继还是直接报错）
     pub connect_was_direct: bool,
     /// UPnP 端口映射拿到的公网地址（形如 1.2.3.4:21118）。这个地址是真的能连的，
@@ -503,7 +504,7 @@ impl NetTask {
                     Duration::from_secs(3),
                 );
                 let _ = tx.send(match r {
-                    Ok(()) => Ok(conn),
+                    Ok(codec) => Ok((conn, codec)),
                     Err(e) => Err(e),
                 });
             })
@@ -523,9 +524,9 @@ impl NetTask {
         let Some(res) = got else { return };
         self.host_hs_rx = None;
         match res {
-            Ok(conn) => {
+            Ok((conn, codec)) => {
                 if self.host_session.is_some() {
-                    self.start_host_conn(st, conn);
+                    self.start_host_conn(st, conn, codec);
                 } else {
                     // 握手期间会话被取消/超时了，别再开屏
                     let mut c = conn;
@@ -543,7 +544,7 @@ impl NetTask {
 
     /// 被控端：拿到一条数据通道（直连或中继）后起 Host 共享画面。
     /// 直连和跨网中继共用这一条路径，避免两处逻辑走偏。
-    fn start_host_conn(&mut self, st: &mut State, conn: Conn) {
+    fn start_host_conn(&mut self, st: &mut State, conn: Conn, codec: u8) {
         // 已经有会话了就拒绝新连接，避免两路画面打架
         if self.active.is_some() {
             crate::app::log_line("已有会话进行中，忽略新的连接");
@@ -557,7 +558,11 @@ impl NetTask {
             .clone()
             .unwrap_or_else(|| st.pending_peer.clone());
         let peer_name = if peer_name.is_empty() { "未知设备".to_string() } else { peer_name };
-        crate::app::log_line(&format!("开始共享画面（{}）", path.label()));
+        crate::app::log_line(&format!(
+            "开始共享画面（{}，{}）",
+            path.label(),
+            if codec == qzoj_proto::CODEC_H264 { "H.264" } else { "JPEG" }
+        ));
         crate::store::audit("开始共享屏幕", &format!("{} ({})", peer_name, peer_id));
         // 共享期间必须把本程序窗口从采集里摘掉。界面这时会切成黑底的
         // 「正在共享」面板，不摘掉的话主控端看到的就是这块黑面板（真机实测如此）。
@@ -565,7 +570,7 @@ impl NetTask {
         // 端到端加密已经在数据通道握手（session::handshake_host）里开好了：
         // 握手要通过密码摘要校验，密钥只能在那之后启用，这里不再重复设置。
         let stop = Arc::new(AtomicBool::new(false));
-        let host = Host::start(conn, 1, stop.clone());
+        let host = Host::start(conn, 1, codec, stop.clone());
         crate::file_transfer::set_current_outbox(host.outbox());
         self.active = Some(Active::Hosting { host, stop });
 
@@ -841,7 +846,7 @@ impl NetTask {
             .name("qz-direct".into())
             .spawn(move || {
                 let r = crate::net::session::try_direct(&cands, session, &pwd, &my_name)
-                    .map(|(conn, screen, _)| (conn, screen))
+                    .map(|(conn, screen, codec, _)| (conn, screen, codec))
                     .ok_or_else(|| "直连没有可用地址（或握手未通过）".to_string());
                 let _ = tx.send(r);
             })
@@ -866,11 +871,15 @@ impl NetTask {
         self.connect_rx = None;
         let was_direct = self.connect_was_direct;
         match res {
-            Ok((conn, screen)) => {
+            Ok((conn, screen, codec)) => {
                 let path = conn.path;
-                crate::app::log_line(&format!("数据通道已接通（{} {}×{}）", path.label(), screen.0, screen.1));
+                crate::app::log_line(&format!(
+                    "数据通道已接通（{} {}×{}，{}）",
+                    path.label(), screen.0, screen.1,
+                    if codec == qzoj_proto::CODEC_H264 { "H.264" } else { "JPEG" }
+                ));
                 let name = st.pending_peer.1.clone();
-                self.open_viewer(st, conn, screen, name);
+                self.open_viewer(st, conn, screen, codec, name);
             }
             Err(e) => {
                 crate::app::log_line(&format!(
@@ -940,14 +949,15 @@ impl NetTask {
                         true,
                         Duration::from_secs(8),
                     )?;
-                    let screen = crate::net::session::handshake_viewer(
+                    let (w, h, codec) = crate::net::session::handshake_viewer(
                         &mut conn,
                         session,
                         &pwd,
                         &my_name,
+                        qzoj_proto::CODEC_ALL,
                         Duration::from_millis(2500),
                     )?;
-                    Ok((conn, screen))
+                    Ok((conn, (w, h), codec))
                 })();
                 let _ = tx.send(r);
             })
@@ -993,14 +1003,14 @@ impl NetTask {
                     let mut cap = crate::platform::capturer();
                     let screen = cap.size();
                     drop(cap);
-                    crate::net::session::handshake_host(
+                    let codec = crate::net::session::handshake_host(
                         &mut conn,
                         Some(session),
                         &pwd,
                         screen,
                         Duration::from_secs(4),
                     )?;
-                    Ok(conn)
+                    Ok((conn, codec))
                 })();
                 let _ = tx.send(res);
             })
@@ -1020,9 +1030,9 @@ impl NetTask {
         let Some(res) = got else { return };
         self.relay_host_rx = None;
         match res {
-            Ok(conn) => {
+            Ok((conn, codec)) => {
                 crate::app::log_line(&format!("中继已接通（{}），开始共享画面", conn.path.label()));
-                self.start_host_conn(st, conn);
+                self.start_host_conn(st, conn, codec);
             }
             Err(e) => {
                 crate::app::log_line(&format!("被控端中继配对失败：{e}"));
@@ -1034,14 +1044,14 @@ impl NetTask {
         }
     }
 
-    fn open_viewer(&mut self, st: &mut State, conn: Conn, screen: (u32, u32), name: String) {
+    fn open_viewer(&mut self, st: &mut State, conn: Conn, screen: (u32, u32), codec: u8, name: String) {
         let path = conn.path;
         // 屏幕尺寸来自握手应答（AuthAck），不再硬编码 1920×1080：
         // 被控机不是 1080p 时，硬编码会让首帧按错尺寸建纹理，画面糊成一片。
         // 端到端加密也已经在握手（session::handshake_viewer）里启用了，
         // 必须在发 Auth 之前就装好，否则对方回的第一批加密帧会被当成解密失败丢掉。
         let stop = Arc::new(AtomicBool::new(false));
-        let viewer = Viewer::start(conn, screen, stop.clone());
+        let viewer = Viewer::start(conn, screen, codec, stop.clone());
         crate::file_transfer::set_current_outbox(viewer.outbox());
         self.active = Some(Active::Viewing {
             viewer,
