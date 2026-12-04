@@ -37,9 +37,12 @@ fn drop_zone(ui: &mut Ui, st: &mut State) {
         if hovering { pal.brand } else { pal.border_strong },
     );
 
+    // 整块内容（图标→标题→说明→按钮 共约 110 高）在 150 高的框里垂直居中。
+    // 原来从顶部 48 一路排到 143，底下只剩 7 像素，"选择文件"按钮贴着底边框，
+    // 看上去像溢出了容器。统一上移 14 像素，上下留白各 21。
     draw_icon(
         p,
-        Rect::from_center_size(pos2(rect.center().x, rect.top() + 48.0), Vec2::splat(26.0)),
+        Rect::from_center_size(pos2(rect.center().x, rect.top() + 34.0), Vec2::splat(26.0)),
         Icon::Upload,
         if hovering { pal.brand } else { pal.text_tertiary },
         1.5,
@@ -47,7 +50,7 @@ fn drop_zone(ui: &mut Ui, st: &mut State) {
 
     text(
         p,
-        pos2(rect.center().x, rect.top() + 86.0),
+        pos2(rect.center().x, rect.top() + 72.0),
         Align2::CENTER_CENTER,
         "把文件拖到这里",
         theme::FONT_CARD_TITLE,
@@ -55,14 +58,14 @@ fn drop_zone(ui: &mut Ui, st: &mut State) {
     );
     text(
         p,
-        pos2(rect.center().x, rect.top() + 106.0),
+        pos2(rect.center().x, rect.top() + 92.0),
         Align2::CENTER_CENTER,
         "或点击选择文件。传输走独立通道，不影响画面流畅度",
         theme::FONT_SMALL,
         pal.text_secondary,
     );
 
-    let br = Rect::from_center_size(pos2(rect.center().x, rect.top() + 130.0), vec2(84.0, 26.0));
+    let br = Rect::from_center_size(pos2(rect.center().x, rect.top() + 116.0), vec2(84.0, 26.0));
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(br)
@@ -124,6 +127,21 @@ fn records(ui: &mut Ui, st: &mut State) {
     ui.add_space(4.0);
 
     card_ret(ui, &pal, Margin { left: 14, right: 14, top: 10, bottom: 10 }, |ui| {
+        // 没有任何记录时给一行占位说明。原实现什么都不画，
+        // 空卡片会缩成一个空心小圆角条，看着像渲染坏了。
+        if st.transfers.is_empty() {
+            let w = ui.available_width();
+            let (r, _) = ui.allocate_exact_size(vec2(w, 44.0), Sense::hover());
+            text(
+                ui.painter(),
+                pos2(r.left() + 4.0, r.center().y),
+                Align2::LEFT_CENTER,
+                "还没有传输记录。拖一个文件进来试试。",
+                theme::FONT_SMALL,
+                pal.text_tertiary,
+            );
+            return;
+        }
         for (i, t) in st.transfers.iter().enumerate() {
             if i > 0 {
                 let w = ui.available_width();

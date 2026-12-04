@@ -9,8 +9,11 @@ use crate::widgets::{self, button, card_ret, text, BtnKind, Icon};
 
 pub fn show(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
+    // 记下页面内容顶部，用它把「清空记录」摆到页头同一水平带上。
+    // 原实现是在 page_head 之后又分配了 30 像素高的一条，按钮就悬在
+    // 标题和分组标题中间，看着像错位；这里改成浮动子控件，不占额外高度。
+    let page_top = ui.cursor().top();
     page_head(ui, &pal, "最近连接", "点任意一条即可重新连接");
-    ui.add_space(2.0);
 
     if st.recent.is_empty() {
         empty_state(ui, &pal, Icon::Clock, "还没有连接记录", "连过一台设备后，这里会留下痕迹");
@@ -19,9 +22,8 @@ pub fn show(ui: &mut Ui, st: &mut State) {
 
     // 清空记录：点一次进入确认，再点一次真删
     let w = ui.available_width();
-    let (bar, _) = ui.allocate_exact_size(vec2(w, 30.0), egui::Sense::hover());
     let bw = 92.0;
-    let br = Rect::from_min_size(pos2(bar.right() - bw, bar.top()), vec2(bw, 26.0));
+    let br = Rect::from_min_size(pos2(ui.cursor().left() + w - bw, page_top + 8.0), vec2(bw, 26.0));
     let mut bc = ui.new_child(egui::UiBuilder::new().max_rect(br).layout(egui::Layout::top_down(egui::Align::LEFT)));
     let label = if st.confirm_clear_recent { "确认清空？" } else { "清空记录" };
     if button(&mut bc, &pal, label, BtnKind::Ghost, vec2(bw, 26.0)).clicked() {
@@ -36,7 +38,9 @@ pub fn show(ui: &mut Ui, st: &mut State) {
             st.toast("再点一次「确认清空」将删除全部记录");
         }
     }
-    ui.add_space(4.0);
+    // 按钮现在是浮动子控件，不再占位，这里补回一点呼吸空间，
+    // 否则下面的分组标题会紧贴页头说明。
+    ui.add_space(8.0);
 
     // 时间分组：今天 / 更早
     let (today, older): (Vec<Recent>, Vec<Recent>) = st

@@ -129,7 +129,10 @@ pub fn show(ui: &mut Ui, st: &mut State) {
 fn guide(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 78.0), Sense::hover());
+    // 高度按内容算：标题(16) + 说明(14) + 按钮(24) + 上下留白。
+    // 原来是固定 78，而按钮顶在 54、高 24，正好压在底边框上——
+    // 视觉上就是按钮溢出了提示条。
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 88.0), Sense::hover());
     let p = ui.painter();
 
     p.rect(rect, CornerRadius::same(9), pal.brand_subtle, Stroke::NONE, StrokeKind::Inside);

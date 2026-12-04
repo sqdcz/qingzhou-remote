@@ -183,11 +183,20 @@ impl Host {
                                 continue;
                             }
                         };
-                        if let Some(vf) = enc.encode(frame, force_key) {
+                        // 一帧可能要发多个矩形（多脏区），逐块发出去
+                        let parts = enc.encode(frame, force_key);
+                        if !parts.is_empty() {
                             force_key = false;
+                        }
+                        let mut send_failed = false;
+                        for vf in parts {
                             if out.send(&Msg::Video(vf)).is_err() {
+                                send_failed = true;
                                 break;
                             }
+                        }
+                        if send_failed {
+                            break;
                         }
                     }
                     stop.store(true, Ordering::Relaxed);

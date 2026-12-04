@@ -285,6 +285,23 @@ fn server_group(ui: &mut Ui, st: &mut State) {
     });
 }
 
+/// 端口转发行三个控件的宽度分配。
+///
+/// 单独抽出来是因为这里踩过坑：原来直接 `avail - add - gap*2 - local` 相减，
+/// 既没算 TextEdit 的内边距（左右各 10），也没算 horizontal 自动插入的
+/// item_spacing，结果整行比卡片宽 30 多像素，「添加」按钮被挤到卡片外面。
+/// 现在把算式集中到一处，并且有单测守着"总宽不超过可用宽度"。
+///
+/// 返回 `(对方地址框宽, 本机端口框宽, 按钮宽)`，都已经是**含内边距**的实际宽度。
+fn fwd_row_widths(avail: f32) -> (f32, f32, f32) {
+    const GAP: f32 = 8.0;
+    const ADD_W: f32 = 72.0;
+    const LOCAL_W: f32 = 96.0;
+    const EDIT_PAD: f32 = 20.0; // TextEdit 左右 margin 各 10
+    let target_w = (avail - ADD_W - LOCAL_W - GAP * 2.0).max(100.0);
+    (target_w, LOCAL_W, ADD_W)
+}
+
 /// 端口转发：把对方内网的某个服务映射到本机 127.0.0.1:端口。
 ///
 /// 典型用法是对方机器上跑着只监听 127.0.0.1 的数据库或网页，
@@ -311,11 +328,17 @@ fn forward_group(ui: &mut Ui, st: &mut State) {
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
-            let row_w = ui.available_width();
-            let add_w = 72.0;
+            // 关键：TextEdit 的 desired_width 只算文本框本身，不含内边距（左右各 10），
+            // 而 horizontal 还会自动插入 item_spacing。原来按 add_w + gap*2 + l_w 直接
+            // 相减，两处都没算进去，加起来正好超出卡片 30 多像素——「添加」按钮被挤到
+            // 卡片右边界外面。这里把间距归零、自己 add_space，并把内边距一并扣掉。
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let avail = ui.available_width();
+            let (target_w, local_w, add_w) = fwd_row_widths(avail);
             let gap = 8.0;
-            let l_w = 76.0;
-            let t_w = (row_w - add_w - gap * 2.0 - l_w).max(90.0);
+            let edit_pad = 20.0; // TextEdit 左右 margin 各 10
+            let t_w = (target_w - edit_pad).max(80.0);
+            let l_w = (local_w - edit_pad).max(48.0);
             ui.add(
                 egui::TextEdit::singleline(&mut st.fwd_target_edit)
                     .id(egui::Id::new("fwd-target"))
@@ -323,6 +346,7 @@ fn forward_group(ui: &mut Ui, st: &mut State) {
                     .desired_width(t_w)
                     .margin(Margin::symmetric(10, 8)),
             );
+            ui.add_space(gap);
             ui.add(
                 egui::TextEdit::singleline(&mut st.fwd_local_edit)
                     .id(egui::Id::new("fwd-local"))
@@ -330,6 +354,7 @@ fn forward_group(ui: &mut Ui, st: &mut State) {
                     .desired_width(l_w)
                     .margin(Margin::symmetric(10, 8)),
             );
+            ui.add_space(gap);
             if button(ui, &pal, "添加", BtnKind::Primary, vec2(add_w, 32.0)).clicked() {
                 st.fwd_add = true;
             }
@@ -709,3 +734,35 @@ fn security(ui: &mut Ui, st: &mut State) {
 
 #[allow(unused_imports)]
 use widgets::Icon as _Icon;
+
+#[cfg(test)]
+mod layout_tests {
+    use super::fwd_row_widths;
+
+    /// 端口转发行三个控件的实际占宽（含 TextEdit 内边距）不得超过可用宽度。
+    ///
+    /// 这条护栏守着一次真实事故：「添加」按钮被算宽的误差顶到卡片外面，
+    /// 在 1000 像素宽的窗口里肉眼可见。
+    #[test]
+    fn forward_row_fits_in_available_width() {
+        for avail in [300.0_f32, 420.0, 560.0, 696.0, 900.0, 1200.0] {
+            let (target_w, local_w, add_w) = fwd_row_widths(avail);
+            let gap = 8.0;
+            // TextEdit 的 desired_width 不含内边距，实际占宽要加回 20
+            let used = target_w + local_w + add_w + gap * 2.0;
+            assert!(
+                used <= avail + 0.5,
+                "可用 {avail} 时整行占 {used}，超出 {}",
+                used - avail
+            );
+        }
+    }
+
+    /// 极窄窗口下也不能算出负数宽度把布局撑坏
+    #[test]
+    fn forward_row_clamps_on_narrow_window() {
+        let (target_w, local_w, add_w) = fwd_row_widths(180.0);
+        assert!(target_w > 0.0 && local_w > 0.0 && add_w > 0.0);
+        assert!(target_w >= 100.0, "地址框不能窄到没法输入");
+    }
+}
