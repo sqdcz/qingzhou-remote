@@ -49,6 +49,11 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("fps", 30).let { if (it >= 60) 60 else 30 }
         set(v) = sp.edit().putInt("fps", if (v >= 60) 60 else 30).apply()
 
+    /** 编码偏好：0=自动，1=H.264，2=JPEG */
+    var codecPref: Int
+        get() = sp.getInt("codec_pref", 2).coerceIn(0, 2)
+        set(v) = sp.edit().putInt("codec_pref", v.coerceIn(0, 2)).apply()
+
     /** 操作方式：true=触控板（相对移动），false=直接点击（绝对映射） */
     var touchpad: Boolean
         get() = sp.getBoolean("touchpad", true)

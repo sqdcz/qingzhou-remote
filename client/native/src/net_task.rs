@@ -36,8 +36,13 @@ pub struct NetTask {
     pub signal_addr: String,
     /// 连续连接失败次数，用于重连退避
     pub fail_count: u32,
-    /// 被控端监听，收到直连就建 Host
+    /// 被控端监听，收到直连就建 Host。即使信令服务器不可用也必须保持监听。
     pub listener: Option<transport::Listener>,
+    /// 局域网发现服务（UDP 21119）
+    pub lan: Option<qzoj_proto::lan::Discovery>,
+    /// 已发现的局域网设备，按 ID 去重
+    pub lan_devices: Vec<qzoj_proto::lan::Device>,
+    lan_started: bool,
     /// 当前会话（主控或被控，二选一）
     pub active: Option<Active>,
     /// 最近一次错误，界面读走后清空
@@ -62,7 +67,7 @@ pub struct NetTask {
     pub relay_host_rx: Option<std::sync::mpsc::Receiver<Result<(Conn, u8), String>>>,
     /// 被控端：直连接入后在后台做握手，结果回这里。
     /// 握手要等对方发 Auth，绝不能放在 UI 帧里阻塞。
-    pub host_hs_rx: Option<std::sync::mpsc::Receiver<Result<(Conn, u8), String>>>,
+    pub host_hs_rx: Option<std::sync::mpsc::Receiver<Result<(Conn, u8, Auth), String>>>,
     /// 上面那个握手结果里的编码（None 表示还没握手完）
     /// 主控端：后台线程做「拨号 + 握手」，结果回这里。
     /// 拨号 1.2 秒 + 握手 1.5 秒，几个候选叠起来能到好几秒，
@@ -70,6 +75,8 @@ pub struct NetTask {
     pub connect_rx: Option<std::sync::mpsc::Receiver<Result<(Conn, (u32, u32), u8), String>>>,
     /// 上面那次尝试是不是直连（失败后要决定切中继还是直接报错）
     pub connect_was_direct: bool,
+    /// 本次连接是局域网手动/发现直连，失败时不能再去信令申请中继。
+    pub connect_lan: bool,
     /// UPnP 端口映射拿到的公网地址（形如 1.2.3.4:21118）。这个地址是真的能连的，
     /// 和"服务端看到的公网 IP + 内网端口"完全不同
     pub nat_mapped: Option<String>,
@@ -118,6 +125,9 @@ impl NetTask {
                 .unwrap_or_else(|| crate::net::DEFAULT_SIGNAL.to_string()),
             fail_count: 0,
             listener: None,
+            lan: None,
+            lan_devices: Vec::new(),
+            lan_started: false,
             active: None,
             last_error: None,
             public_ip: None,
@@ -132,6 +142,7 @@ impl NetTask {
             host_hs_rx: None,
             connect_rx: None,
             connect_was_direct: false,
+            connect_lan: false,
             nat_mapped: None,
             nat_v6: None,
             nat_rx: None,
@@ -140,6 +151,133 @@ impl NetTask {
             term_rx: None,
             forwards: Vec::new(),
         }
+    }
+
+    /// 数据监听独立于信令：无服务器时也要接受局域网密码认证直连。
+    fn ensure_listener(&mut self) {
+        if self.listener.is_some() {
+            return;
+        }
+        let l = transport::Listener::bind(crate::net::DATA_PORT).or_else(|e| {
+            crate::app::log_line(&format!("{e}，改用随机端口"));
+            transport::Listener::bind(0)
+        });
+        match l {
+            Ok(l) => {
+                crate::app::log_line(&format!("数据端口 {} 已就绪", l.port));
+                let port = l.port;
+                self.listener = Some(l);
+                self.start_nat(port);
+            }
+            Err(e) => crate::app::log_line(&format!("{e}（局域网直连不可用）")),
+        }
+    }
+
+    /// 启动局域网发现。发现服务只启动一次；数据端口就绪后才广播。
+    fn ensure_lan(&mut self, st: &State) {
+        self.ensure_listener();
+        if self.lan_started {
+            return;
+        }
+        let Some(listener) = self.listener.as_ref() else { return };
+        let advert = qzoj_proto::lan::Advert {
+            id: st.id.clone(),
+            name: st.device_name.clone(),
+            platform: Platform::current(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            data_port: listener.port,
+        };
+        match qzoj_proto::lan::Discovery::start(advert) {
+            Ok(d) => {
+                self.lan = Some(d);
+                self.lan_started = true;
+                crate::app::log_line("局域网自动发现已启动（UDP 21119）");
+            }
+            Err(e) => crate::app::log_line(&format!("局域网发现启动失败：{e}")),
+        }
+    }
+
+    /// 收集发现结果，并把过期设备从界面列表里摘掉。
+    fn pump_lan(&mut self, st: &mut State) {
+        let mut changed = false;
+        if let Some(d) = self.lan.as_ref() {
+            while let Some(dev) = d.poll() {
+                if dev.advert.data_port == 0 {
+                    continue;
+                }
+                if let Some(old) = self.lan_devices.iter_mut().find(|x| x.advert.id == dev.advert.id) {
+                    *old = dev;
+                } else {
+                    self.lan_devices.push(dev);
+                }
+                changed = true;
+            }
+        }
+        let before = self.lan_devices.len();
+        self.lan_devices.retain(|d| d.last_seen.elapsed() < qzoj_proto::lan::DEVICE_TTL);
+        if self.lan_devices.len() != before {
+            changed = true;
+        }
+        if changed {
+            self.sync_lan_group(st);
+        }
+    }
+
+    fn sync_lan_group(&mut self, st: &mut State) {
+        let items: Vec<crate::app::Device> = self.lan_devices.iter().map(|d| crate::app::Device {
+            id: d.addr(),
+            name: d.advert.name.clone(),
+            platform: d.advert.platform.label().to_string(),
+            online: true,
+            rt: None,
+            tag: Some("局域网"),
+            is_self: false,
+        }).collect();
+        if let Some(g) = st.groups.iter_mut().find(|g| g.key == "lan") {
+            g.items = items;
+        } else {
+            st.groups.push(crate::app::DeviceGroup {
+                key: "lan",
+                name: "局域网设备",
+                icon: crate::widgets::Icon::Devices,
+                collapsed: false,
+                items,
+            });
+        }
+    }
+
+    /// 无信令直连：地址必须是 IP:port，密码仍走数据通道握手校验。
+    pub fn begin_lan_connect(&mut self, st: &mut State, addr: &str, name: &str, pwd: String) {
+        let addr = addr.trim().to_string();
+        if !transport::is_ip_port(&addr) {
+            st.phase = Some(ConnectPhase::Failed("局域网地址格式应为 IP:端口，例如 192.168.1.24:21118".into()));
+            return;
+        }
+        let session_id = new_session_id();
+        st.phase = Some(ConnectPhase::Connecting {
+            peer: name.to_string(),
+            stage: "正在通过局域网直连".into(),
+            started: Instant::now(),
+        });
+        self.offer_pwd = pwd.clone();
+        st.pending_pwd = pwd.clone();
+        st.pending_peer = (addr.clone(), name.to_string());
+        st.pending_session = session_id;
+        self.connect_lan = true;
+        self.connect_was_direct = true;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.connect_rx = Some(rx);
+        let my_name = st.device_name.clone();
+        std::thread::Builder::new()
+            .name("qz-lan-connect".into())
+            .spawn(move || {
+                let r = crate::net::session::try_direct(&[addr], session_id, &pwd, &my_name)
+                    .map(|(conn, screen, codec, _)| (conn, screen, codec))
+                    .ok_or_else(|| "局域网直连失败，请确认对方已打开且密码正确".to_string());
+                let _ = tx.send(r);
+            })
+            .ok();
     }
 
     /// 后台探测"我在公网上怎么被看到"，并争取一条真能连进来的直连地址。
@@ -204,6 +342,8 @@ impl NetTask {
         // 一开始就把"我在连哪儿"写出来：连接失败时用户也能看到目标地址，
         // 而不是停在上一次成功的旧地址上（会让人以为改地址没生效）。
         st.status.addr = self.signal_addr.clone();
+        // 数据监听与信令无关：服务器挂了，同网段设备仍应能发现并直连本机。
+        self.ensure_listener();
 
         let hello = Hello {
             id: st.id.clone(),
@@ -218,26 +358,6 @@ impl NetTask {
                 st.status.checking_until = None;
                 self.fail_count = 0;
                 self.signal = Some(c);
-                // 监听直连端口：被控端靠它接受 P2P。
-                // 默认端口被占（同一台机器开了第二个客户端）就由系统分配一个，
-                // 再把实际端口登记到信令，对方来问的时候告诉他。
-                if self.listener.is_none() {
-                    let l = transport::Listener::bind(crate::net::DATA_PORT).or_else(|e| {
-                        crate::app::log_line(&format!("{e}，改用随机端口"));
-                        transport::Listener::bind(0)
-                    });
-                    match l {
-                        Ok(l) => {
-                            crate::app::log_line(&format!("数据端口 {} 已就绪", l.port));
-                            let port = l.port;
-                            self.listener = Some(l);
-                            // 端口一就绪就去争取"能被外面连上"：UPnP 映射 + IPv6 探测。
-                            // 这两件事都要几百毫秒到几秒，绝不能放在 UI 帧里。
-                            self.start_nat(port);
-                        }
-                        Err(e) => crate::app::log_line(&format!("{e}（只能走中继）")),
-                    }
-                }
             }
             Err(e) => {
                 st.status.checking_until = None;
@@ -305,6 +425,8 @@ impl NetTask {
             crate::app::log_line(&format!("界面停顿 {:.1} 秒", gap.as_secs_f32()));
         }
         self.last_tick = Some(t0);
+        self.ensure_lan(st);
+        self.pump_lan(st);
         self.pump_answer(st);
         self.pump_signal(st, ctx);
         self.pump_nat();
@@ -496,7 +618,7 @@ impl NetTask {
                 let mut cap = crate::platform::capturer();
                 let screen = cap.size();
                 drop(cap);
-                let r = crate::net::session::handshake_host(
+                let r = crate::net::session::handshake_host_auth(
                     &mut conn,
                     expect,
                     &pwd,
@@ -504,7 +626,7 @@ impl NetTask {
                     Duration::from_secs(3),
                 );
                 let _ = tx.send(match r {
-                    Ok(codec) => Ok((conn, codec)),
+                    Ok((codec, auth)) => Ok((conn, codec, auth)),
                     Err(e) => Err(e),
                 });
             })
@@ -524,14 +646,15 @@ impl NetTask {
         let Some(res) = got else { return };
         self.host_hs_rx = None;
         match res {
-            Ok((conn, codec)) => {
+            Ok((conn, codec, auth)) => {
                 if self.host_session.is_some() {
                     self.start_host_conn(st, conn, codec);
                 } else {
-                    // 握手期间会话被取消/超时了，别再开屏
-                    let mut c = conn;
-                    c.close();
-                    crate::app::log_line("会话已失效，丢弃握手通过的连接");
+                    // 无信令的局域网直连：握手已用本机临时密码验证通过。
+                    // 把它补成一次完整的被控会话，后续清理/统计逻辑与信令会话一致。
+                    self.host_session = Some(auth.session);
+                    self.host_peer = Some((format!("lan:{}", conn.peer), auth.viewer_name));
+                    self.start_host_conn(st, conn, codec);
                 }
             }
             Err(e) => {
@@ -745,6 +868,11 @@ impl NetTask {
 
     /// 用户点了"连接"，把动作推进到 `Connecting`
     pub fn begin_connect(&mut self, st: &mut State, id: &str, name: &str, pwd: String) {
+        // 局域网设备列表直接把 IP:端口 当 id。没有信令也能走这条分支。
+        if transport::is_ip_port(id) {
+            self.begin_lan_connect(st, id, name, pwd);
+            return;
+        }
         let Some(sig) = self.signal.as_ref() else {
             st.phase = Some(ConnectPhase::Failed("没有连上服务器，检查网络".into()));
             return;
@@ -759,6 +887,7 @@ impl NetTask {
         st.pending_pwd = pwd;
         st.pending_peer = (id.to_string(), name.to_string());
         st.pending_session = session_id;
+        self.connect_lan = false;
 
         sig.send(Msg::Connect(ConnectReq {
             session: session_id,
@@ -886,7 +1015,7 @@ impl NetTask {
                     "{}：{e}",
                     if was_direct { "直连不通" } else { "中继不通" }
                 ));
-                if was_direct {
+                if was_direct && !self.connect_lan {
                     if let Some(s) = st.phase.as_mut() {
                         if let ConnectPhase::Connecting { stage, .. } = s {
                             *stage = "直连不通，切换到中继".to_string();
@@ -899,7 +1028,12 @@ impl NetTask {
                         }));
                     }
                 } else {
-                    st.phase = Some(ConnectPhase::Failed(format!("中继连接失败：{e}")));
+                    let msg = if self.connect_lan {
+                        format!("局域网连接失败：{e}")
+                    } else {
+                        format!("中继连接失败：{e}")
+                    };
+                    st.phase = Some(ConnectPhase::Failed(msg));
                 }
             }
         }

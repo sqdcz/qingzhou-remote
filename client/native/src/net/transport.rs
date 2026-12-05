@@ -29,7 +29,7 @@ use qzoj_proto::{encode, take_frame, Kind, Msg, SessionId};
 /// 先开加密的一方发出去的对端解不开，握手会永远失败。
 /// 握手报文体里只有密码摘要（sha256），没有明文密码，明文传输是可接受的。
 fn needs_e2ee(kind: Kind) -> bool {
-    matches!(kind, Kind::Video | Kind::Input | Kind::Clipboard | Kind::Control)
+    matches!(kind, Kind::Video | Kind::Input | Kind::Clipboard | Kind::Control | Kind::FileOffer | Kind::FileChunk | Kind::FileAck)
 }
 
 /// 这条会话实际走的链路

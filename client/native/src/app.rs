@@ -744,6 +744,19 @@ impl eframe::App for App {
             }
         }
 
+        // 会话进行中时，Windows 文件管理器把文件拖进窗口任意位置即发送。
+        // egui 已经把文件路径放进 raw.dropped_files；这里先于各页面消费，避免重复发送。
+        if self.st.session.is_some() {
+            let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter()
+                .filter_map(|f| f.path.clone()).collect());
+            for path in dropped {
+                match self.net.send_file(path.clone()) {
+                    Ok(()) => self.st.toast(format!("开始发送 {}", path.file_name().unwrap_or_default().to_string_lossy())),
+                    Err(e) => self.st.toast(format!("发送失败：{e}")),
+                }
+            }
+        }
+
         // 副屏：把框选结果发给被控端
         if let Some(v) = self.st.sec_send.take() {
             self.net.send_control(qzoj_proto::Control::Secondary(v));

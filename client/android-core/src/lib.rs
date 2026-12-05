@@ -47,6 +47,19 @@ use signal::{SignalClient, SignalEvent};
 use transport::Conn;
 use viewer::{Frame, Viewer};
 
+/// 0=自动，1=H.264，2=JPEG。由 Kotlin 设置，连接建立前读。
+static CODEC_PREF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn codec_pref() -> u8 {
+    match CODEC_PREF.load(std::sync::atomic::Ordering::Relaxed) {
+        // 1 = 用户明确选了 H.264（Surface 路径，实验性）
+        1 => qzoj_proto::CODEC_H264,
+        // 自动与 JPEG 都走 JPEG：Surface 解码在这台高通/ColorOS 真机上
+        // "吃帧不出帧"，实测 outputFps 恒为 0。默认必须保证画面可用。
+        _ => qzoj_proto::CODEC_JPEG,
+    }
+}
+
 /* ---------------- 日志 ---------------- */
 
 /// Android 上看不到 stderr，日志必须走 logcat。
@@ -98,6 +111,9 @@ pub struct Core {
     device_name: String,
 
     signal: Option<SignalClient>,
+    /// 局域网发现（只扫描，不广播；手机版目前只做主控端）
+    lan: Option<qzoj_proto::lan::Discovery>,
+    lan_started: bool,
     viewer: Option<Viewer>,
     phase: Phase,
     /// 第一帧画面到了才上报 connected，避免"显示连接成功却是黑屏"。
@@ -117,6 +133,8 @@ pub struct Core {
     session: SessionId,
 
     direct_rx: Option<Receiver<DirectResult>>,
+    /// 当前直连是否来自局域网手动/发现连接（失败时不走中继）
+    lan_mode: bool,
     /// 直连前先等一会儿 DataPortAck：被控端会告诉我们它在内网的真实端口
     direct_wait_until: Option<Instant>,
     /// 对端回的直连地址（"ip:port"，空串表示它不接受直连）
@@ -151,6 +169,8 @@ impl Core {
             device_id: String::new(),
             device_name: String::new(),
             signal: None,
+            lan: None,
+            lan_started: false,
             viewer: None,
             phase: Phase::Idle,
             announced_connected: false,
@@ -162,6 +182,7 @@ impl Core {
             pwd: String::new(),
             session: 0,
             direct_rx: None,
+            lan_mode: false,
             direct_wait_until: None,
             peer_data_addr: None,
             pending_cands: Vec::new(),
@@ -238,6 +259,10 @@ impl Core {
     /* ---- 连接流程 ---- */
 
     fn begin_connect(&mut self, peer: &str, pwd: &str) {
+        if transport::is_ip_port(peer) {
+            self.begin_lan_connect(peer, pwd);
+            return;
+        }
         if self.signal.is_none() {
             self.ev("failed", &format!("\"reason\":{}", jstr("还没连上服务器")));
             return;
@@ -247,6 +272,7 @@ impl Core {
         self.peer_name = peer.to_string();
         self.pwd = pwd.to_string();
         self.phase = Phase::WaitAnswer;
+        self.lan_mode = false;
         self.deadline = Some(Instant::now() + Duration::from_secs(20));
         self.ev("connecting", &format!("\"stage\":{}", jstr("正在联系对方")));
 
@@ -260,6 +286,40 @@ impl Core {
                 pwd: pwd.to_string(),
             }));
         }
+    }
+
+    /// 无信令局域网直连。密码仍在 TCP 数据通道握手里校验。
+    fn begin_lan_connect(&mut self, addr: &str, pwd: &str) {
+        let addr = addr.trim().to_string();
+        if !transport::is_ip_port(&addr) {
+            self.ev("failed", &format!("\"reason\":{}", jstr("局域网地址格式应为 IP:端口")));
+            return;
+        }
+        self.session = new_session_id();
+        self.peer_id = addr.clone();
+        self.peer_name = addr.clone();
+        self.pwd = pwd.to_string();
+        self.phase = Phase::Direct;
+        self.lan_mode = true;
+        self.direct_wait_until = None;
+        self.deadline = Some(Instant::now() + Duration::from_secs(10));
+        self.ev("connecting", &format!("\"stage\":{}", jstr("正在通过局域网直连")));
+
+        let (tx, rx) = mpsc::channel();
+        self.direct_rx = Some(rx);
+        let sid = self.session;
+        let pwd = self.pwd.clone();
+        let me = self.device_name.clone();
+        std::thread::Builder::new()
+            .name("qz-a-lan".into())
+            .spawn(move || {
+                let res = match transport::try_direct_with_codecs(&[addr], sid, &pwd, &me, codec_pref()) {
+                    Some((conn, _, codec, _)) => DirectResult::Ok(conn, codec),
+                    None => DirectResult::Fail("局域网直连失败，请确认对方已打开且密码正确".into()),
+                };
+                let _ = tx.send(res);
+            })
+            .ok();
     }
 
     fn on_answer_back(&mut self, ab: AnswerBack) {
@@ -321,11 +381,12 @@ impl Core {
             Ok(mut conn) => {
                 // 中继只把两条 TCP 接起来，配上的不一定是我们要的那台机器，
                 // 仍然要握手验身份；握手不过直接判失败，不能进画面
-                match transport::handshake_viewer(
+                match transport::handshake_viewer_with_codecs(
                     &mut conn,
                     session,
                     &self.pwd,
                     &self.device_name,
+                    codec_pref(),
                     Duration::from_millis(2500),
                 ) {
                     Ok((_, _, codec)) => self.open_viewer(conn, false, codec),
@@ -395,6 +456,36 @@ impl Core {
             if self.retry_at.map(|t| Instant::now() >= t).unwrap_or(true) {
                 self.connect_signal();
             }
+        }
+
+        // 1.5) 局域网发现：不依赖信令，服务器断开时照样能找到设备
+        if !self.lan_started {
+            let advert = qzoj_proto::lan::Advert {
+                id: self.device_id.clone(),
+                name: self.device_name.clone(),
+                platform: Platform::Android,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                data_port: 0,
+            };
+            if let Ok(d) = qzoj_proto::lan::Discovery::start(advert) {
+                self.lan = Some(d);
+                self.lan_started = true;
+                info("局域网设备发现已启动");
+            }
+        }
+        let mut lan_events = Vec::new();
+        if let Some(d) = self.lan.as_ref() {
+            while let Some(dev) = d.poll() {
+                if dev.advert.data_port == 0 { continue; }
+                lan_events.push(format!(
+                    "\"id\":{},\"name\":{},\"platform\":{},\"addr\":{}",
+                    jstr(&dev.advert.id), jstr(&dev.advert.name),
+                    jstr(dev.advert.platform.label()), jstr(&dev.addr())
+                ));
+            }
+        }
+        for extra in lan_events {
+            self.ev("lan_device", &extra);
         }
 
         // 2) 信令事件
@@ -548,7 +639,7 @@ impl Core {
                     std::thread::Builder::new()
                         .name("qz-a-direct".into())
                         .spawn(move || {
-                            let res = match transport::try_direct(&cands, sid, &pwd, &me) {
+                            let res = match transport::try_direct_with_codecs(&cands, sid, &pwd, &me, codec_pref()) {
                                 Some((conn, _, codec, _)) => DirectResult::Ok(conn, codec),
                                 None => DirectResult::Fail("直连失败".into()),
                             };
@@ -570,7 +661,11 @@ impl Core {
                 self.direct_rx = None;
                 match r {
                     DirectResult::Ok(conn, codec) => self.open_viewer(conn, true, codec),
-                    DirectResult::Fail(_) => {
+                    DirectResult::Fail(e) => {
+                        if self.lan_mode {
+                            self.fail(&e);
+                            return;
+                        }
                         // 直连不行就走中继
                         self.phase = Phase::WaitRelay;
                         self.deadline = Some(Instant::now() + Duration::from_secs(15));
@@ -758,6 +853,17 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeDestroy<
 }
 
 /// 上线：连接服务器并保持在线
+/// 设置编码偏好：0=自动，1=H.264，2=JPEG。对下一次连接生效。
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeSetCodecPref<'l>(
+    _env: JNIEnv<'l>,
+    _cls: JClass<'l>,
+    _h: jlong,
+    pref: jint,
+) {
+    CODEC_PREF.store(pref.clamp(0, 2) as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStart<'l>(
     mut env: JNIEnv<'l>,
@@ -771,13 +877,15 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStart<'l
     c.server = env.get_string(&server).map(|s| s.into()).unwrap_or_default();
     c.device_id = env.get_string(&id).map(|s| s.into()).unwrap_or_default();
     c.device_name = env.get_string(&name).map(|s| s.into()).unwrap_or_default();
-    if c.server.is_empty() {
-        return 0;
-    }
-    c.want_online = true;
+    // 服务器地址可以为空：局域网发现和手动 IP 直连不依赖信令。
+    c.want_online = !c.server.is_empty();
     c.fail_count = 0;
     c.retry_at = None;
-    c.connect_signal();
+    if c.want_online {
+        c.connect_signal();
+    } else {
+        c.ev("offline", &format!("\"reason\":{},\"retry\":0", jstr("未配置信令服务器，可使用局域网直连")));
+    }
     1
 }
 
@@ -790,6 +898,8 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStop<'l>
     let Some(c) = take(h) else { return };
     c.want_online = false;
     c.viewer = None;
+    c.lan = None;
+    c.lan_started = false;
     c.drop_signal();
     c.phase = Phase::Idle;
 }
@@ -1117,15 +1227,17 @@ mod tests {
             screen_w: 1920,
             screen_h: 1080,
             key: true,
-            jpeg: vec![0xFF, 0xD8, 0xFF],
+            codec: qzoj_proto::CODEC_JPEG,
+            data: vec![0xFF, 0xD8, 0xFF],
         };
         let p = pack(&f);
-        assert_eq!(p.len(), 33 + 3);
+        assert_eq!(p.len(), 34 + 3);
         assert_eq!(&p[0..4], &0x515A_4652u32.to_be_bytes());
         assert_eq!(u32::from_be_bytes([p[4], p[5], p[6], p[7]]), 7);
         assert_eq!(u32::from_be_bytes([p[24], p[25], p[26], p[27]]), 1920);
         assert_eq!(p[32], 1);
-        assert_eq!(&p[33..], &[0xFF, 0xD8, 0xFF]);
+        assert_eq!(p[33], qzoj_proto::CODEC_JPEG);
+        assert_eq!(&p[34..], &[0xFF, 0xD8, 0xFF]);
     }
 
     #[test]

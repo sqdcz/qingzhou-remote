@@ -360,7 +360,7 @@ fn dispatch_to_host(
         }
         Kind::FileChunk => {
             if let Ok(msg) = decode::<FileChunk>(&payload) {
-                recv_files.on_chunk(msg);
+                recv_files.on_chunk(msg, out);
             }
         }
         Kind::FileAck => {
@@ -752,7 +752,7 @@ impl Viewer {
                             }
                             Some((Kind::FileChunk, payload)) => {
                                 if let Ok(msg) = decode::<FileChunk>(&payload) {
-                                    recv_files.on_chunk(msg);
+                                    recv_files.on_chunk(msg, &file_out);
                                 }
                             }
                             Some((Kind::FileAck, payload)) => {
@@ -1002,6 +1002,18 @@ pub fn handshake_host(
     screen: (u32, u32),
     timeout: Duration,
 ) -> Result<u8, String> {
+    handshake_host_auth(conn, expect_session, pwd, screen, timeout).map(|(codec, _)| codec)
+}
+
+/// 与 [`handshake_host`] 相同，但把通过认证的发起方身份带回来。
+/// 局域网无信令直连没有 `Incoming` 可查，被控端只能从这里拿到设备名。
+pub fn handshake_host_auth(
+    conn: &mut Conn,
+    expect_session: Option<SessionId>,
+    pwd: &str,
+    screen: (u32, u32),
+    timeout: Duration,
+) -> Result<(u8, Auth), String> {
     let deadline = Instant::now() + timeout;
     let auth: Auth = loop {
         if Instant::now() > deadline {
@@ -1065,7 +1077,7 @@ pub fn handshake_host(
         screen,
         codec,
     }))?;
-    Ok(codec)
+    Ok((codec, auth))
 }
 
 /// 尝试直连的候选地址，按顺序试，全部失败返回 `None`。

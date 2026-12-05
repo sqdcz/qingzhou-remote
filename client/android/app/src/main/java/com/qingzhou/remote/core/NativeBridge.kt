@@ -47,6 +47,9 @@ object NativeBridge {
     /** 画面偏好：画质 0/1/2、目标帧率 10~60 */
     external fun nativeVideoPref(h: Long, quality: Int, fps: Int)
 
+    /** 编码偏好：0=自动，1=H.264，2=JPEG */
+    external fun nativeSetCodecPref(h: Long, pref: Int)
+
     external fun nativeClipboard(h: Long, text: String)
 
     /** 设置接收文件的保存目录 */

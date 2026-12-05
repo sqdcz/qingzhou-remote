@@ -58,6 +58,20 @@ impl Encoder {
     ///   静态画面几乎不花钱。所以不再切脏区，但会先比一遍内存，
     ///   完全相同就干脆不编码也不发。
     pub fn encode(&mut self, frame: RawFrame, force_key: bool) -> Vec<VideoFrame> {
+        // 分辨率是三档画质的一部分，而不只是码率：
+        //   流畅 = 最长边 1280（16:9 即 720p）
+        //   均衡 = 最长边 1920（16:9 即 1080p）
+        //   清晰 = 被控端原屏
+        let max_w = match self.quality {
+            0 => 1280,
+            1 => 1920,
+            _ => u32::MAX,
+        };
+        let frame = if frame.width > max_w {
+            downscale_rgba(frame, max_w)
+        } else {
+            frame
+        };
         if self.codec == CODEC_H264 {
             return self.encode_h264(frame, force_key);
         }
@@ -241,6 +255,43 @@ fn dirty_rects(a: &[u8], b: &[u8], w: u32, h: u32) -> Option<Vec<(u32, u32, u32,
         return Some(vec![(0, 0, w, h)]);
     }
     Some(rects)
+}
+
+/// 按最大宽度等比降采样，宽高补齐到偶数（H.264 色度采样要求）。
+/// 用双线性插值：比最近邻清楚，比完整盒式滤波省一半乘法。
+fn downscale_rgba(src: RawFrame, max_w: u32) -> RawFrame {
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    let dw = (max_w as usize).max(2) & !1;
+    let dh = ((sh as f64 * dw as f64 / sw as f64).round() as usize).max(2) & !1;
+    let mut out = vec![0u8; dw * dh * 4];
+    for y in 0..dh {
+        let sy = (y as f64 + 0.5) * sh as f64 / dh as f64 - 0.5;
+        let y0 = sy.floor().max(0.0) as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = (sy - y0 as f64).clamp(0.0, 1.0) as f32;
+        for x in 0..dw {
+            let sx = (x as f64 + 0.5) * sw as f64 / dw as f64 - 0.5;
+            let x0 = sx.floor().max(0.0) as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = (sx - x0 as f64).clamp(0.0, 1.0) as f32;
+            let i00 = (y0 * sw + x0) * 4;
+            let i10 = (y0 * sw + x1) * 4;
+            let i01 = (y1 * sw + x0) * 4;
+            let i11 = (y1 * sw + x1) * 4;
+            let d = (y * dw + x) * 4;
+            for c in 0..4 {
+                let a = src.pixels[i00 + c] as f32;
+                let b = src.pixels[i10 + c] as f32;
+                let c0 = src.pixels[i01 + c] as f32;
+                let d0 = src.pixels[i11 + c] as f32;
+                let top = a + (b - a) * fx;
+                let bot = c0 + (d0 - c0) * fx;
+                out[d + c] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    RawFrame { width: dw as u32, height: dh as u32, pixels: out }
 }
 
 /* ==========================================================================
@@ -1037,5 +1088,53 @@ mod h264_tests {
         // 第一个切片必须是 IDR
         let first_slice = types.iter().find(|&&t| t == 1 || t == 5).copied();
         assert_eq!(first_slice, Some(5), "首帧第一个切片 NAL 是 {first_slice:?}，不是 IDR(5)；NAL 序列 {types:?}");
+    }
+}
+
+#[cfg(test)]
+mod downscale_tests {
+    use super::*;
+
+    fn frame(w: u32, h: u32) -> RawFrame {
+        let mut p = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                p.push((x * 255 / w.max(1)) as u8);
+                p.push((y * 255 / h.max(1)) as u8);
+                p.push(128);
+                p.push(255);
+            }
+        }
+        RawFrame { width: w, height: h, pixels: p }
+    }
+
+    #[test]
+    fn smooth_preset_really_outputs_720p() {
+        let mut enc = Encoder::with_codec(CODEC_JPEG, 0);
+        let frames = enc.encode(frame(1920, 1080), true);
+        assert_eq!(frames.len(), 1);
+        assert_eq!((frames[0].screen_w, frames[0].screen_h), (1280, 720));
+    }
+
+    #[test]
+    fn balanced_preset_caps_at_1080p() {
+        let mut enc = Encoder::with_codec(CODEC_JPEG, 1);
+        let frames = enc.encode(frame(2560, 1440), true);
+        assert_eq!((frames[0].screen_w, frames[0].screen_h), (1920, 1080));
+    }
+
+    #[test]
+    fn sharp_preset_keeps_original_resolution() {
+        let mut enc = Encoder::with_codec(CODEC_JPEG, 2);
+        let frames = enc.encode(frame(2560, 1440), true);
+        assert_eq!((frames[0].screen_w, frames[0].screen_h), (2560, 1440));
+    }
+
+    #[test]
+    fn downscale_keeps_even_dimensions_and_opaque_alpha() {
+        let f = downscale_rgba(frame(1919, 1079), 1280);
+        assert_eq!(f.width % 2, 0);
+        assert_eq!(f.height % 2, 0);
+        assert!(f.pixels.chunks_exact(4).all(|p| p[3] == 255));
     }
 }

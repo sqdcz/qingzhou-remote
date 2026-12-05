@@ -136,6 +136,15 @@ private fun Root() {
     var showSettings by remember { mutableStateOf(false) }
     var showKeyboard by remember { mutableStateOf(false) }
     var secondaryOn by remember { mutableStateOf(false) }
+    var lanDevices by remember { mutableStateOf(engine.lanDevices.value) }
+
+    // 局域网设备列表是 StateFlow，用轻量轮询驱动 Compose 重组。
+    LaunchedEffect(Unit) {
+        while (true) {
+            lanDevices = engine.lanDevices.value
+            delay(500)
+        }
+    }
 
     // 首次进入：服务器地址和 ID 都从本地读，自动上线
     LaunchedEffect(Unit) {
@@ -146,6 +155,7 @@ private fun Root() {
         // 接收文件落到 App 自己的外部目录，不需要存储权限，卸载时随之清理
         val dl = File(ctx.getExternalFilesDir(null), "Downloads").apply { mkdirs() }
         engine.setDownloadDir(dl.absolutePath)
+        engine.codecPreference = prefs.codecPref
         engine.start(server, prefs.deviceId, prefs.deviceName)
     }
 
@@ -245,6 +255,7 @@ private fun Root() {
                 HomeScreen(
                     deviceId = prefs.deviceId,
                     online = engine.online.value,
+                    lanDevices = lanDevices,
                     server = server,
                     onServerChange = {
                         server = it
@@ -262,12 +273,14 @@ private fun Root() {
                     },
                     connecting = connecting,
                     onConnect = {
-                        if (server.isBlank()) {
-                            scope.launch { snack.showSnackbar("请先填服务器地址") }
+                        val target = peer.trim()
+                        val lanDirect = target.contains(':')
+                        if (target.isBlank() || (!lanDirect && server.isBlank())) {
+                            scope.launch { snack.showSnackbar(if (lanDirect) "请填写局域网 IP:端口" else "请先填服务器地址") }
                         } else {
                             prefs.server = server
                             engine.start(server, prefs.deviceId, prefs.deviceName)
-                            engine.connect(peer.trim(), pwd)
+                            engine.connect(target, pwd)
                         }
                     },
                     onOpenSettings = { showSettings = true },
@@ -300,6 +313,7 @@ private fun Root() {
 private fun HomeScreen(
     deviceId: String,
     online: Boolean,
+    lanDevices: List<Event.LanDevice>,
     server: String,
     onServerChange: (String) -> Unit,
     peer: String,
@@ -395,8 +409,8 @@ private fun HomeScreen(
                 OutlinedTextField(
                     value = peer,
                     onValueChange = { v -> onPeerChange(v.filter { it.isDigit() }.take(9)) },
-                    label = { Text("对方 ID") },
-                    placeholder = { Text("9 位数字") },
+                    label = { Text("对方 ID 或局域网 IP:端口") },
+                    placeholder = { Text("9 位 ID 或 192.168.1.24:21118") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(),
@@ -452,6 +466,32 @@ private fun HomeScreen(
                         Text(recent, fontSize = 14.sp, fontFamily = FontFamily.Monospace)
                     }
                     Text("填入", fontSize = 12.sp, color = Brand)
+                }
+            }
+        }
+
+        // 局域网自动发现：信令服务器不在线时，这里仍会出现可直连设备。
+        if (lanDevices.isNotEmpty()) {
+            Text("局域网设备", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 4.dp))
+            lanDevices.forEach { d ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = surface),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().clickable {
+                        onPeerChange(d.addr)
+                        onPwdChange(pwd)
+                    },
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Star, contentDescription = null, tint = Brand, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(d.name, fontSize = 14.sp)
+                            Text("${d.platform} · ${d.addr}", fontSize = 11.sp, color = Color(0xFF8A90A0))
+                        }
+                        Text("填入", fontSize = 12.sp, color = Brand)
+                    }
                 }
             }
         }

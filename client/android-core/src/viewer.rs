@@ -278,7 +278,7 @@ impl Viewer {
                             }
                             Some((Kind::FileChunk, payload)) => {
                                 if let Ok(msg) = decode::<FileChunk>(&payload) {
-                                    files_rx.on_chunk(msg);
+                                    files_rx.on_chunk(msg, &file_out);
                                 }
                             }
                             Some((Kind::FileAck, payload)) => {

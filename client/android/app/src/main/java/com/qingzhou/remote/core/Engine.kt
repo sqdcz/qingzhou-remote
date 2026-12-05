@@ -17,6 +17,7 @@ sealed class Event {
     data class Failed(val reason: String) : Event()
     data class Ended(val reason: String) : Event()
     data class Stats(val fps: Float, val kbps: Int, val rtt: Int) : Event()
+    data class LanDevice(val id: String, val name: String, val platform: String, val addr: String) : Event()
     data class Clipboard(val text: String) : Event()
     data class IncomingRejected(val from: String) : Event()
     data class FileBegin(val id: Long, val name: String, val total: Long, val dir: String) : Event()
@@ -34,6 +35,7 @@ sealed class Event {
  */
 class Engine private constructor() {
     private var h: Long = 0
+    var codecPreference: Int = 0
     private val main = Handler(Looper.getMainLooper())
 
     private val _events = MutableStateFlow<Event?>(null)
@@ -48,6 +50,9 @@ class Engine private constructor() {
     private val _peer = MutableStateFlow("")
     val peer: StateFlow<String> = _peer
 
+    private val _lanDevices = MutableStateFlow<List<Event.LanDevice>>(emptyList())
+    val lanDevices: StateFlow<List<Event.LanDevice>> = _lanDevices
+
     private val _stats = MutableStateFlow(Triple(0f, 0, 0))
     val stats: StateFlow<Triple<Float, Int, Int>> = _stats
 
@@ -61,7 +66,8 @@ class Engine private constructor() {
     }
 
     fun start(server: String, id: String, name: String) {
-        if (server.isBlank()) return
+        // 允许空服务器：局域网发现与手动 IP 直连不依赖信令。
+        NativeBridge.nativeSetCodecPref(handle(), codecPreference)
         NativeBridge.nativeStart(handle(), server, id, name)
         startPoller()
     }
@@ -82,6 +88,8 @@ class Engine private constructor() {
 
     /** 下发画质与目标帧率（被控端据此调编码参数与采集节奏） */
     fun videoPref(quality: Int, fps: Int) = NativeBridge.nativeVideoPref(handle(), quality, fps)
+
+    fun setCodecPref(pref: Int) = NativeBridge.nativeSetCodecPref(handle(), pref)
 
     fun text(t: String) = NativeBridge.nativeText(handle(), t)
 
@@ -155,6 +163,11 @@ class Engine private constructor() {
                 _inSession.value = false
             }
             is Event.Stats -> _stats.value = Triple(e.fps, e.kbps, e.rtt)
+            is Event.LanDevice -> {
+                val list = _lanDevices.value.filterNot { it.id == e.id || it.addr == e.addr }.toMutableList()
+                list.add(e)
+                _lanDevices.value = list
+            }
             else -> {}
         }
     }

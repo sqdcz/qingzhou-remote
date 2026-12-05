@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -75,9 +75,20 @@ pub struct Files {
     pub dir: Mutex<PathBuf>,
     pub jobs: Mutex<HashMap<u64, Arc<Job>>>,
     /// 下行：id → 已打开的写入句柄
-    down: Mutex<HashMap<u64, File>>,
+    down: Mutex<HashMap<u64, RecvFile>>,
+    /// 上行：id → 对端已确认字节数（窗口流控）
+    acks: Mutex<HashMap<u64, Arc<AtomicU64>>>,
     sink: Sink,
     next_id: AtomicU64,
+}
+
+struct RecvFile {
+    final_path: PathBuf,
+    temp_path: PathBuf,
+    file: File,
+    received: u64,
+    total: u64,
+    last_ack: u64,
 }
 
 impl Files {
@@ -86,6 +97,7 @@ impl Files {
             dir: Mutex::new(dir),
             jobs: Mutex::new(HashMap::new()),
             down: Mutex::new(HashMap::new()),
+            acks: Mutex::new(HashMap::new()),
             sink,
             next_id: AtomicU64::new(1),
         })
@@ -172,6 +184,8 @@ impl Files {
             ),
         );
 
+        let ack = Arc::new(AtomicU64::new(0));
+        self.acks.lock().unwrap().insert(id, ack.clone());
         let out2 = out.clone();
         let sink = self.sink.clone();
         let me = self.clone();
@@ -216,6 +230,27 @@ impl Files {
                     }
                     sent += n as u64;
                     done.store(sent, Ordering::Relaxed);
+                    if sent - ack.load(Ordering::Acquire) >= 2 * 1024 * 1024 {
+                        let target = sent - 1024 * 1024;
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                        while ack.load(Ordering::Acquire) < target && std::time::Instant::now() < deadline {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        if ack.load(Ordering::Acquire) < target {
+                            emit(&sink, format!("{{\"t\":\"file_failed\",\"id\":{id},\"reason\":{}}}", jstr("对端确认超时")));
+                            me.acks.lock().unwrap().remove(&id);
+                            return;
+                        }
+                    }
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while size > 0 && ack.load(Ordering::Acquire) < size && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                me.acks.lock().unwrap().remove(&id);
+                if size > 0 && ack.load(Ordering::Acquire) < size {
+                    emit(&sink, format!("{{\"t\":\"file_failed\",\"id\":{id},\"reason\":{}}}", jstr("对端未确认收完，传输失败")));
+                    return;
                 }
                 *finished.lock().unwrap() = Some("done".into());
                 emit(
@@ -255,8 +290,9 @@ impl Files {
         let dir = self.dir.lock().map(|d| d.clone()).unwrap_or_else(|_| PathBuf::from("."));
         let _ = std::fs::create_dir_all(&dir);
         let path = unique_path(&dir, &safe);
+        let temp_path = path.with_file_name(format!(".{}.part", path.file_name().unwrap_or_default().to_string_lossy()));
 
-        let f = match OpenOptions::new().create(true).write(true).truncate(true).open(&path) {
+        let f = match OpenOptions::new().create(true).write(true).truncate(true).open(&temp_path) {
             Ok(f) => f,
             Err(e) => {
                 let _ = out.send(&Msg::FileAck(FileAck {
@@ -287,7 +323,10 @@ impl Files {
             finished: Arc::new(Mutex::new(None)),
         });
         self.jobs.lock().unwrap().insert(offer.id, job);
-        self.down.lock().unwrap().insert(offer.id, f);
+        self.down.lock().unwrap().insert(offer.id, RecvFile {
+            final_path: path.clone(), temp_path, file: f, received: 0,
+            total: offer.size, last_ack: 0,
+        });
 
         let _ = out.send(&Msg::FileAck(FileAck {
             id: offer.id,
@@ -305,48 +344,54 @@ impl Files {
         );
     }
 
-    pub fn on_chunk(&self, chunk: FileChunk) {
-        let mut guard = match self.down.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        let Some(f) = guard.get_mut(&chunk.id) else { return };
-        if f.write_all(&chunk.data).is_err() {
-            return;
-        }
-        let now = chunk.offset + chunk.data.len() as u64;
-
-        // 进度信息在 jobs 里，注意别和上面的锁交叉
-        let (total, path, name) = {
-            let jobs = self.jobs.lock().unwrap();
-            match jobs.get(&chunk.id) {
-                Some(j) => {
-                    j.done.store(now, Ordering::Relaxed);
-                    (j.total, j.path.clone(), j.name.clone())
-                }
-                None => return,
+    pub fn on_chunk(&self, chunk: FileChunk, out: &Outbox) {
+        let mut finished: Option<(String, PathBuf, PathBuf, u64)> = None;
+        {
+            let mut guard = match self.down.lock() { Ok(g) => g, Err(_) => return };
+            let Some(r) = guard.get_mut(&chunk.id) else { return };
+            if chunk.offset > r.total || chunk.offset + chunk.data.len() as u64 > r.total { return; }
+            if r.file.seek(SeekFrom::Start(chunk.offset)).and_then(|_| r.file.write_all(&chunk.data)).is_err() { return; }
+            // 只能按「连续已收」推进：乱序收到末尾包时不能直接把 received 顶到总数，
+            // 否则会误判传完、提前落盘，前面没到的包就全丢了。
+            if chunk.offset <= r.received {
+                r.received = r.received.max(chunk.offset + chunk.data.len() as u64);
             }
-        };
-        drop(guard);
-
-        if total > 0 && now >= total {
+            let done = r.total > 0 && r.received >= r.total;
+            if done || r.received - r.last_ack >= 512 * 1024 {
+                r.last_ack = r.received;
+                let _ = out.send(&Msg::FileAck(FileAck { id: chunk.id, received: r.received, accept: true }));
+            }
+            if done {
+                let _ = r.file.flush();
+                let _ = r.file.sync_all();
+                let jobs = self.jobs.lock().unwrap();
+                if let Some(j) = jobs.get(&chunk.id) {
+                    finished = Some((j.name.clone(), r.final_path.clone(), r.temp_path.clone(), r.received));
+                }
+            } else if let Some(j) = self.jobs.lock().unwrap().get(&chunk.id) {
+                j.done.store(r.received, Ordering::Relaxed);
+            }
+        }
+        if let Some((name, final_path, temp_path, received)) = finished {
             self.down.lock().unwrap().remove(&chunk.id);
             self.jobs.lock().unwrap().remove(&chunk.id);
-            let p = path.map(|p| p.display().to_string()).unwrap_or_default();
-            emit(
-                &self.sink,
-                format!(
-                    "{{\"t\":\"file_done\",\"id\":{},\"name\":{},\"total\":{now},\"dir\":\"down\",\"path\":{}}}",
-                    chunk.id,
-                    jstr(&name),
-                    jstr(&p)
-                ),
-            );
+            let ok = std::fs::rename(&temp_path, &final_path).is_ok();
+            if ok {
+                emit(&self.sink, format!(
+                    "{{\"t\":\"file_done\",\"id\":{},\"name\":{},\"total\":{received},\"dir\":\"down\",\"path\":{}}}",
+                    chunk.id, jstr(&name), jstr(&final_path.display().to_string())
+                ));
+            } else {
+                emit(&self.sink, format!("{{\"t\":\"file_failed\",\"id\":{},\"reason\":{}}}", chunk.id, jstr("文件落盘失败")));
+            }
         }
     }
 
     /// 发送端收到对方拒绝
     pub fn on_ack(&self, ack: FileAck) {
+        if let Some(v) = self.acks.lock().unwrap().get(&ack.id) {
+            v.fetch_max(ack.received, Ordering::Release);
+        }
         if ack.accept {
             return;
         }

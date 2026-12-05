@@ -27,7 +27,7 @@ use qzoj_proto::{encode, take_frame, Kind, Msg, SessionId};
 /// `Auth`/`AuthAck` 必须排除：握手要在双方还没谈好密钥时完成，
 /// 这两条报文被加密就没人解得开，握手永远失败。报文体里只有密码摘要，无明文密码。
 fn needs_e2ee(kind: Kind) -> bool {
-    matches!(kind, Kind::Video | Kind::Input | Kind::Clipboard | Kind::Control)
+    matches!(kind, Kind::Video | Kind::Input | Kind::Clipboard | Kind::Control | Kind::FileOffer | Kind::FileChunk | Kind::FileAck)
 }
 
 /// 这条会话实际走的链路
@@ -470,6 +470,17 @@ pub fn handshake_viewer(
     viewer_name: &str,
     timeout: Duration,
 ) -> Result<(u32, u32, u8), String> {
+    handshake_viewer_with_codecs(conn, session, pwd, viewer_name, qzoj_proto::CODEC_ALL, timeout)
+}
+
+pub fn handshake_viewer_with_codecs(
+    conn: &mut Conn,
+    session: SessionId,
+    pwd: &str,
+    viewer_name: &str,
+    codecs: u8,
+    timeout: Duration,
+) -> Result<(u32, u32, u8), String> {
     // 先装加密器再发 Auth：被控端校验通过后会立刻开始发加密帧
     let key = qzoj_proto::crypto::derive_key(pwd, session);
     conn.enable_e2ee(&key, true);
@@ -479,12 +490,7 @@ pub fn handshake_viewer(
         digest: qzoj_proto::crypto::auth_digest(pwd, session),
         viewer_name: viewer_name.to_string(),
         viewer_platform: qzoj_proto::Platform::current(),
-        // 只声明 JPEG。
-        // H.264 在这台机器上走 MediaCodec 的 ByteBuffer 输出会让解码线程 SIGSEGV
-        // （读 Image.planes 时踩到已释放的图形缓冲），可靠做法是输出到 Surface
-        // 再交给 TextureView 渲染，那要重写画面管线，留作下一步。
-        // 声明 JPEG 之后被控端会挑 JPEG，行为和以前完全一致，不会因为协商而黑屏。
-        codecs: qzoj_proto::CODEC_JPEG,
+        codecs,
     }))?;
 
     let deadline = std::time::Instant::now() + timeout;
@@ -532,6 +538,16 @@ pub fn try_direct(
     pwd: &str,
     viewer_name: &str,
 ) -> Option<(Conn, (u32, u32), u8, std::time::Instant)> {
+    try_direct_with_codecs(candidates, session, pwd, viewer_name, qzoj_proto::CODEC_ALL)
+}
+
+pub fn try_direct_with_codecs(
+    candidates: &[String],
+    session: SessionId,
+    pwd: &str,
+    viewer_name: &str,
+    codecs: u8,
+) -> Option<(Conn, (u32, u32), u8, std::time::Instant)> {
     for addr in candidates {
         let a = addr.trim();
         // 只认真实的 IP:port。
@@ -547,7 +563,7 @@ pub fn try_direct(
         if let Ok(stream) = dial(a, Duration::from_millis(1200)) {
             let path = if is_private(a) { Path::Lan } else { Path::P2p };
             let mut conn = Conn::adopt(stream, path);
-            match handshake_viewer(&mut conn, session, pwd, viewer_name, Duration::from_millis(1500)) {
+            match handshake_viewer_with_codecs(&mut conn, session, pwd, viewer_name, codecs, Duration::from_millis(1500)) {
                 Ok((w, h, codec)) => return Some((conn, (w, h), codec, t0)),
                 Err(_) => conn.close(),
             }

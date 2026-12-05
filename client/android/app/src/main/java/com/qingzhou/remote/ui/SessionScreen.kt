@@ -113,6 +113,7 @@ internal fun SessionScreen(
     var quality by remember { mutableStateOf(prefs.quality) }
     var fps by remember { mutableStateOf(prefs.fps) }
     var touchpad by remember { mutableStateOf(prefs.touchpad) }
+    var codecPref by remember { mutableStateOf(prefs.codecPref) }
 
     // 首次进入就把偏好推给被控端，别等用户去调
     LaunchedEffect(Unit) {
@@ -397,9 +398,9 @@ internal fun SessionScreen(
                 }
 
                 Spacer(Modifier.height(14.dp))
-                SheetLabel("画质")
+                SheetLabel("分辨率 / 码率")
                 SegRow(
-                    options = listOf("流畅", "均衡", "清晰"),
+                    options = listOf("720p", "1080p", "原画"),
                     selected = quality,
                     vip = emptyList(),
                 ) {
@@ -409,7 +410,24 @@ internal fun SessionScreen(
                 }
 
                 Text(
-                    listOf("码率上限 1.5 Mbps", "码率上限 3 Mbps", "码率上限 6 Mbps")[quality.coerceIn(0, 2)],
+                    listOf("1280×720 · 码率上限 1.5 Mbps", "1920×1080 · 码率上限 3 Mbps", "原屏分辨率 · 码率上限 6 Mbps")[quality.coerceIn(0, 2)],
+                    color = Color(0xFF8A8F98), fontSize = 10.sp,
+                    modifier = Modifier.padding(start = 2.dp, top = 4.dp),
+                )
+
+                Spacer(Modifier.height(12.dp))
+                SheetLabel("编码（下次连接生效）")
+                SegRow(
+                    options = listOf("自动", "H.264 实验", "JPEG"),
+                    selected = codecPref.coerceIn(0, 2),
+                    vip = emptyList(),
+                ) {
+                    codecPref = it
+                    prefs.codecPref = it
+                    engine.setCodecPref(it)
+                }
+                Text(
+                    "H.264 省流量但部分机型不出画面，出问题请切回自动",
                     color = Color(0xFF8A8F98), fontSize = 10.sp,
                     modifier = Modifier.padding(start = 2.dp, top = 4.dp),
                 )

@@ -31,6 +31,9 @@ object Json {
         "stats" -> Event.Stats(
             o.optDouble("fps", 0.0).toFloat(), o.optInt("kbps"), o.optInt("rtt")
         )
+        "lan_device" -> Event.LanDevice(
+            o.optString("id"), o.optString("name"), o.optString("platform"), o.optString("addr")
+        )
         "clipboard" -> Event.Clipboard(o.optString("text"))
         "incoming_rejected" -> Event.IncomingRejected(o.optString("from"))
         "file_begin" -> Event.FileBegin(

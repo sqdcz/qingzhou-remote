@@ -28,6 +28,9 @@ pub use qzoj_proto_macros::ProtocolCodec;
 /// 端到端加密（ChaCha20-Poly1305）
 pub mod crypto;
 
+/// 局域网设备发现（UDP 广播，不依赖信令服务器）
+pub mod lan;
+
 /// 帧头长度：4 字节长度 + 1 字节类型
 pub const HEADER_LEN: usize = 5;
 /// 单帧上限。视频帧按 JPEG 编码，1080p 高质量通常 200 KB 以内，
