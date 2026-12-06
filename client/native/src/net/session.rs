@@ -56,6 +56,23 @@ pub struct Host {
     allow_lan_tunnel: bool,
 }
 
+/// Map an encoded image coordinate back to the captured source rectangle.
+fn source_coordinate(pixel: i32, encoded: u32, captured: u32, origin: u32) -> i32 {
+    let last = encoded.saturating_sub(1) as u64;
+    let position = (pixel.max(0) as u64).min(last);
+    let offset = if last == 0 { 0 } else {
+        (position * captured.saturating_sub(1) as u64 + last / 2) / last
+    };
+    (origin as u64 + offset).min(i32::MAX as u64) as i32
+}
+
+#[derive(Clone, Copy)]
+struct FrameGeometry {
+    origin: (u32, u32),
+    source: (u32, u32),
+    encoded: (u32, u32),
+}
+
 impl Host {
     /// 起一个被控端会话
     ///
@@ -67,31 +84,20 @@ impl Host {
         let backend = (cap0.backend().to_string(), platform::injector().backend().to_string());
         let status = Arc::new(Mutex::new(String::new()));
         let (in_tx, in_rx) = mpsc::channel::<InputKind>();
-        // 副屏区域：采集线程写，注入线程读。
-        // 主控端发的坐标是"区域内的坐标"，注入前必须加回区域原点，
-        // 否则副屏模式下点哪儿都偏到左上角去。
-        let region = Arc::new(Mutex::new(None::<qzoj_proto::SecondaryArea>));
+        let mut geometry = FrameGeometry { origin: (0, 0), source: screen, encoded: screen };
 
         // ---- 注入线程 ----
         let status_inj = status.clone();
         {
             let stop = stop.clone();
             let status = status_inj.clone();
-            let region_inj = region.clone();
             thread::Builder::new()
                 .name("qz-inject".into())
                 .spawn(move || {
                     let mut inj = platform::injector();
-                    let region = region_inj;
                     while !stop.load(Ordering::Relaxed) {
                         match in_rx.recv_timeout(Duration::from_millis(120)) {
-                            Ok(mut ev) => {
-                                if let InputKind::Mouse { x, y, .. } = &mut ev {
-                                    if let Some(a) = *region.lock().unwrap() {
-                                        *x += a.x as i32;
-                                        *y += a.y as i32;
-                                    }
-                                }
+                            Ok(ev) => {
                                 if let Err(e) = inj.inject(&ev) {
                                     *status.lock().unwrap() = e;
                                 }
@@ -154,7 +160,7 @@ impl Host {
                                 &mut force_key,
                                 &mut enc,
                                 &mut sec,
-                                &region,
+                                geometry,
                                 &mut recv_files,
                                 &term_for_cap,
                                 &tunnels_for_cap,
@@ -171,10 +177,13 @@ impl Host {
                         }
                         next = now + frame_gap;
 
-                        let frame = match cap.grab() {
+                        let (frame, origin) = match cap.grab() {
                             Ok(f) => match sec {
-                                Some(a) => platform::crop(f, a),
-                                None => f,
+                                Some(a) => {
+                                    let origin = (a.x.min(f.width.saturating_sub(1)), a.y.min(f.height.saturating_sub(1)));
+                                    (platform::crop(f, a), origin)
+                                }
+                                None => (f, (0, 0)),
                             },
                             Err(e) => {
                                 *status.lock().unwrap() = format!("采集失败：{e}");
@@ -184,8 +193,10 @@ impl Host {
                             }
                         };
                         // 一帧可能要发多个矩形（多脏区），逐块发出去
+                        let source = (frame.width, frame.height);
                         let parts = enc.encode(frame, force_key);
-                        if !parts.is_empty() {
+                        if let Some(part) = parts.first() {
+                            geometry = FrameGeometry { origin, source, encoded: (part.screen_w, part.screen_h) };
                             force_key = false;
                         }
                         let mut send_failed = false;
@@ -294,7 +305,7 @@ fn dispatch_to_host(
     force_key: &mut bool,
     enc: &mut Encoder,
     sec: &mut Option<qzoj_proto::SecondaryArea>,
-    region: &Arc<Mutex<Option<qzoj_proto::SecondaryArea>>>,
+    geometry: FrameGeometry,
     recv_files: &mut crate::file_transfer::Receiver,
     term_slot: &Arc<Mutex<Option<crate::term::Terminal>>>,
     tunnels: &Arc<Mutex<std::collections::HashMap<u32, std::net::TcpStream>>>,
@@ -302,7 +313,11 @@ fn dispatch_to_host(
 ) {
     match kind {
         Kind::Input => {
-            if let Ok(msg) = decode::<InputEvent>(&payload) {
+            if let Ok(mut msg) = decode::<InputEvent>(&payload) {
+                if let InputKind::Mouse { x, y, .. } = &mut msg.kind {
+                    *x = source_coordinate(*x, geometry.encoded.0, geometry.source.0, geometry.origin.0);
+                    *y = source_coordinate(*y, geometry.encoded.1, geometry.source.1, geometry.origin.1);
+                }
                 let _ = in_tx.send(msg.kind);
             }
         }
@@ -330,7 +345,6 @@ fn dispatch_to_host(
                         // 副屏：只换采集区域。区域变了必须强制关键帧——
                         // 差分参考帧是按旧尺寸算的，继续用它做差分会画出错位的方块。
                         let v = a.map(|v| v.sane());
-                        *region.lock().unwrap() = v;
                         *sec = v;
                         *enc = Encoder::with_codec(enc.codec, enc.quality);
                         *force_key = true;
@@ -957,11 +971,12 @@ pub fn handshake_viewer(
 
     let deadline = Instant::now() + timeout;
     loop {
-        if Instant::now() > deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err("握手超时：对方没有回应认证".into());
         }
-        match conn.try_recv() {
-            Some((Kind::AuthAck, payload)) => {
+        match conn.recv_timeout(remaining) {
+            Ok((Kind::AuthAck, payload)) => {
                 let ack: AuthAck = decode(&payload).map_err(|e| format!("认证应答解析失败：{e}"))?;
                 if !ack.ok {
                     return Err(if ack.reason.is_empty() {
@@ -977,15 +992,11 @@ pub fn handshake_viewer(
                 };
                 return Ok((ack.screen.0, ack.screen.1, codec));
             }
-            Some((Kind::Bye, _)) => return Err("对方已断开".into()),
+            Ok((Kind::Bye, _)) => return Err("对方已断开".into()),
             // 握手期间混进来的其他报文直接丢掉，不能当成功
-            Some(_) => continue,
-            None => {
-                if !conn.alive() {
-                    return Err("握手期间连接断开".into());
-                }
-                thread::sleep(Duration::from_millis(4));
-            }
+            Ok(_) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("握手期间连接断开".into()),
         }
     }
 }
@@ -1016,20 +1027,17 @@ pub fn handshake_host_auth(
 ) -> Result<(u8, Auth), String> {
     let deadline = Instant::now() + timeout;
     let auth: Auth = loop {
-        if Instant::now() > deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err("握手超时：对方没有发认证".into());
         }
-        match conn.try_recv() {
-            Some((Kind::Auth, payload)) => {
+        match conn.recv_timeout(remaining) {
+            Ok((Kind::Auth, payload)) => {
                 break decode::<Auth>(&payload).map_err(|e| format!("认证报文解析失败：{e}"))?
             }
-            Some(_) => continue,
-            None => {
-                if !conn.alive() {
-                    return Err("握手期间连接断开".into());
-                }
-                thread::sleep(Duration::from_millis(4));
-            }
+            Ok(_) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("握手期间连接断开".into()),
         }
     };
 
@@ -1309,5 +1317,20 @@ mod session_e2e_tests {
     #[test]
     fn host_streams_h264_to_viewer() {
         run_e2e(qzoj_proto::CODEC_H264);
+    }
+}
+
+#[cfg(test)]
+mod coordinate_tests {
+    use super::source_coordinate;
+    #[test]
+    fn downscaled_stream_reaches_screen_edges_and_crop_origin() {
+        assert_eq!(source_coordinate(0, 1280, 1920, 5), 5);
+        assert_eq!(source_coordinate(1279, 1280, 1920, 5), 1924);
+        assert_eq!(source_coordinate(640, 1280, 1920, 0), 960);
+        assert_eq!(source_coordinate(-4, 1280, 1920, 5), 5);
+        assert_eq!(source_coordinate(4000, 1280, 1920, 0), 1919);
+        assert_eq!(source_coordinate(0, 1, 1, 19), 19);
+        assert_eq!(source_coordinate(187, 1920, 1920, 0), 187);
     }
 }

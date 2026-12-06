@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """托盘实现的静态护栏。
 
-这台机器上没有 Windows，托盘的运行时行为没法在这里点着验。
+Windows 原生运行时回归见 tray::tests::shell_callbacks_restore_a_hidden_window。
 但「托盘为什么点了没反应」这个 bug 的根因是**结构性的**，
 可以从源码和依赖两个层面钉死，退化就报错：
 
@@ -103,7 +103,8 @@ def main():
     # 隐藏窗口停了重绘时，托盘动作必须主动唤醒 egui，否则 update 里的 try_recv 跑不到
     check("托盘动作主动 request_repaint（隐藏窗口可唤醒）",
           "CTX" in src and "attach_context" in src
-          and re.search(r"fn wake\(\)[\s\S]{0,200}?request_repaint\(\)", src) is not None
+          and "tx.try_send(())" in src and "while wake_rx.recv().is_ok()" in src
+          and "ctx.request_repaint()" in src
           and re.search(r"fn send\([\s\S]{0,300}?wake\(\)", src) is not None)
     check("重复启动唤醒也走 wake（不靠被动重绘）",
           re.search(r"WM_QZ_ACTIVATE[\s\S]{0,400}?wake\(\)", src) is not None)

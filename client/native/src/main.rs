@@ -200,6 +200,8 @@ fn main() -> eframe::Result<()> {
         }
     };
 
+    // Publish the activation window before graphics, fonts and app state are initialized.
+    crate::tray::init();
     crate::app::log_line("单实例锁通过，初始化协议…");
     // 协议类型注册表要在任何编解码之前就位
     qzoj_proto::register_all();
@@ -221,6 +223,7 @@ fn main() -> eframe::Result<()> {
         opts,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
     );
+    crate::tray::shutdown();
     if let Err(e) = &result {
         crate::app::log_line(&format!("窗口初始化失败：{e}"));
         #[cfg(target_os = "windows")]

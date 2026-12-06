@@ -8,7 +8,7 @@
 ;   cd client/native && cargo build --release --target x86_64-pc-windows-gnu
 
 !define APP_NAME "轻舟远程"
-!define APP_VERSION "1.0.1-beta.2"
+!define APP_VERSION "1.0.1-beta.5"
 !define APP_PUBLISHER "轻舟远程开源社区"
 !define APP_EXE "qingzhou-native.exe"
 !define ICON_SOURCE "..\client\native\res\qz.ico"
@@ -41,7 +41,19 @@ Var startMenuFolder
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
+Function RequireClientClosed
+  check_client:
+    System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "Local\qingzhou-remote-single-instance") p.r0'
+    StrCmp $0 0 client_closed
+    System::Call 'kernel32::CloseHandle(p r0)'
+    MessageBox MB_RETRYCANCEL|MB_ICONINFORMATION "轻舟远程仍在运行。请在任务栏托盘菜单中选择「退出」，再点「重试」安装新版。关闭窗口会让旧版继续在后台运行。" /SD IDCANCEL IDRETRY check_client
+    SetErrorLevel 2
+    Abort
+  client_closed:
+FunctionEnd
+
 Section "安装" SecInstall
+  Call RequireClientClosed
   SetOutPath "$INSTDIR"
   File /oname=${APP_EXE} "${BIN_PATH}"
   File "${ICON_SOURCE}"

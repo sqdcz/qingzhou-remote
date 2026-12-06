@@ -44,6 +44,7 @@ internal fun SettingsScreen(prefs: Prefs, server: String, onClose: () -> Unit,
     val context = LocalContext.current
     var address by rememberSaveable { mutableStateOf(prefs.customServer.ifBlank { server }) }
     var autostart by remember { mutableStateOf(prefs.autostart) }
+    var rustDeskPeer by rememberSaveable { mutableStateOf("") }
     val endpoint = serverEndpoint(address)
     val version = remember { context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty() }
     val debug = context.packageName.endsWith(".debug")
@@ -54,20 +55,35 @@ internal fun SettingsScreen(prefs: Prefs, server: String, onClose: () -> Unit,
             Text("设置", style = MaterialTheme.typography.headlineSmall)
         }
         Card { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("连接服务器", style = MaterialTheme.typography.titleMedium)
+            Text("轻舟协议 · 信令服务器", style = MaterialTheme.typography.titleMedium)
             Text((if (server == Prefs.OFFICIAL_SERVER) "当前使用官方服务器" else "当前使用自托管服务器") + " · " + server,
                 style = MaterialTheme.typography.bodySmall)
-            OutlinedTextField(value = address, onValueChange = { address = it }, label = { Text("服务器地址") },
+            OutlinedTextField(value = address, onValueChange = { address = it }, label = { Text("自托管轻舟服务器地址") },
                 singleLine = true, isError = address.isNotBlank() && endpoint == null,
                 modifier = Modifier.fillMaxWidth())
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(enabled = serverReady && endpoint != null && endpoint != server,
                     onClick = { endpoint?.let(onSelectServer) }) { Text("保存并连接") }
                 TextButton(enabled = serverReady, onClick = {
-                    address = Prefs.OFFICIAL_SERVER
                     onSelectServer(Prefs.OFFICIAL_SERVER)
-                }) { Text("使用官方服务器") }
+                }) { Text("使用轻舟官方节点") }
             }
+        } }
+        Card { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("RustDesk 协议", style = MaterialTheme.typography.titleMedium)
+            Text("在独立的 RustDesk 客户端中使用已获授权的服务器和设备 ID。")
+            OutlinedTextField(value = rustDeskPeer, onValueChange = { value ->
+                if (value.length <= 24 && value.all { it in '0'..'9' || it == ' ' }) rustDeskPeer = value
+            }, label = { Text("RustDesk 数字设备 ID（可选）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            TextButton(onClick = {
+                val id = rustDeskPeer.replace(" ", "")
+                val launch = if (id.isEmpty()) context.packageManager.getLaunchIntentForPackage("com.carriez.flutter_hbb")
+                    else Intent(Intent.ACTION_VIEW, Uri.parse("rustdesk://" + id)).setPackage("com.carriez.flutter_hbb")
+                if (launch == null || runCatching { context.startActivity(launch) }.isFailure) {
+                    Toast.makeText(context, "无法打开 RustDesk，请检查是否已安装官方客户端", Toast.LENGTH_SHORT).show()
+                }
+            }) { Text(if (rustDeskPeer.isBlank()) "打开本机 RustDesk" else "通过 RustDesk 连接") }
+            TextButton(onClick = { openPage(context, "https://rustdesk.com/") }) { Text("RustDesk 官网 ↗") }
         } }
         Card { Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("开机自启", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)

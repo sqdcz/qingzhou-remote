@@ -52,6 +52,7 @@ pub struct NetTask {
     pub public_ip: Option<String>,
     /// 对方回复的直连地址（AnswerBack 之后才会填上）
     pub peer_data_addr: Option<String>,
+    candidate_wait: Option<(SessionId, Instant, Vec<String>)>,
     /// 上一帧 UI 的时间，卡顿看门狗用
     pub last_tick: Option<std::time::Instant>,
     pub frames: u64,
@@ -84,7 +85,7 @@ pub struct NetTask {
     /// 本机全局 IPv6 数据地址（形如 [2408:...]:21118）
     pub nat_v6: Option<String>,
     /// NAT 探测线程的结果：(IPv6 地址, UPnP 映射地址, STUN 观察地址)
-    nat_rx: Option<std::sync::mpsc::Receiver<(Option<String>, Option<String>, Option<String>)>>,
+    nat_rx: Option<std::sync::mpsc::Receiver<NatObservation>>,
     /// 探测只跑一次
     nat_started: bool,
 
@@ -95,6 +96,12 @@ pub struct NetTask {
     pub term_rx: Option<std::sync::mpsc::Receiver<crate::net::remote_tools::TermEvent>>,
     /// 已建立的端口转发
     pub forwards: Vec<crate::net::remote_tools::Forward>,
+}
+
+enum NatObservation {
+    Ipv6(String),
+    Mapped(String),
+    Stun(Option<String>),
 }
 
 struct SignalAttempt {
@@ -165,6 +172,7 @@ impl NetTask {
             last_error: None,
             public_ip: None,
             peer_data_addr: None,
+            candidate_wait: None,
             last_tick: None,
             frames: 0,
             offer_pwd: String::new(),
@@ -328,10 +336,13 @@ impl NetTask {
         std::thread::Builder::new()
             .name("qz-nat".into())
             .spawn(move || {
-                let v6 = crate::net::nat::local_ipv6().map(|ip| format!("[{ip}]:{port}"));
-                let mapped = crate::net::nat::upnp_map(port).map(|m| m.addr);
-                let stun = crate::net::nat::stun_probe().map(|a| a.to_string());
-                let _ = tx.send((v6, mapped, stun));
+                if let Some(ip) = crate::net::nat::local_ipv6() {
+                    let _ = tx.send(NatObservation::Ipv6(format!("[{ip}]:{port}")));
+                }
+                if let Some(mapping) = crate::net::nat::upnp_map(port) {
+                    let _ = tx.send(NatObservation::Mapped(mapping.addr));
+                }
+                let _ = tx.send(NatObservation::Stun(crate::net::nat::stun_probe().map(|a| a.to_string())));
             })
             .ok();
     }
@@ -339,29 +350,21 @@ impl NetTask {
     /// 每帧取一次 NAT 探测结果
     fn pump_nat(&mut self) {
         let Some(rx) = self.nat_rx.as_ref() else { return };
-        let got = match rx.try_recv() {
-            Ok(v) => Some(v),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Some((None, None, None))
+        loop {
+            match rx.try_recv() {
+                Ok(NatObservation::Ipv6(addr)) => {
+                    crate::app::log_line(&format!("IPv6 直连候选 {addr}"));
+                    self.nat_v6 = Some(addr);
+                }
+                Ok(NatObservation::Mapped(addr)) => {
+                    crate::app::log_line(&format!("UPnP 映射候选 {addr}"));
+                    self.nat_mapped = Some(addr);
+                }
+                Ok(NatObservation::Stun(Some(addr))) => crate::app::log_line(&format!("STUN 观察地址 {addr}（UDP）")),
+                Ok(NatObservation::Stun(None)) => {},
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.nat_rx = None; break; }
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-        };
-        let Some((v6, mapped, stun)) = got else { return };
-        self.nat_rx = None;
-        self.nat_v6 = v6.clone();
-        self.nat_mapped = mapped.clone();
-        if let Some(a) = v6 {
-            crate::app::log_line(&format!("IPv6 直连地址 {a}"));
-        }
-        match (&mapped, &stun) {
-            (Some(m), _) => crate::app::log_line(&format!("UPnP 端口映射成功 {m}，跨网可直连")),
-            (None, Some(s)) => crate::app::log_line(&format!(
-                "UPnP 未成功（路由器可能关了 UPnP）。STUN 看到本机在公网上是 {s}，\
-                 若与 UPnP 地址不同，说明端口未映射，跨网将走中继"
-            )),
-            (None, None) => crate::app::log_line(
-                "既没有 IPv6 也没有端口映射，跨网只能走中继（同网段仍可直连）",
-            ),
         }
     }
 
@@ -478,6 +481,7 @@ impl NetTask {
         self.pump_answer(st);
         self.pump_registration(st);
         self.pump_signal(st, ctx);
+        self.pump_candidate_wait(st);
         self.pump_nat();
         self.pump_listener(st);
         self.pump_host_handshake(st);
@@ -490,6 +494,7 @@ impl NetTask {
         let busy = self.active.is_some()
             || self.relay_host_rx.is_some()
             || self.host_hs_rx.is_some()
+            || self.candidate_wait.is_some()
             || self.connect_rx.is_some()
             || self.nat_rx.is_some()
             || st.host_wait.is_some();
@@ -960,33 +965,23 @@ impl NetTask {
         });
 
         // 候选地址：先问对方要真实端口（内网优先），再用信令给的公网地址兜底
-        let mut cands: Vec<String> = Vec::new();
-        if let Some(sig) = self.signal.as_ref() {
-            sig.send(Msg::DataPortQuery(DataPortQuery { id: peer_id.clone() }));
-        }
-        // 给对端一点时间回话：轮询最多 400 ms
         self.peer_data_addr = None;
-        let t_wait = Instant::now();
-        while self.peer_data_addr.is_none() && t_wait.elapsed() < Duration::from_millis(400) {
-            if let Some(sig) = self.signal.as_ref() {
-                while let Some(ev) = sig.poll() {
-                    match ev {
-                        SignalEvent::DataPortAck(a) => self.peer_data_addr = Some(a.addr),
-                        SignalEvent::DataPortQuery(q) => {
-                            let addr = transport::data_addr_list(
-                                self.listener.as_ref().map(|l| l.port).unwrap_or(crate::net::DATA_PORT),
-                                self.public_ip.as_deref(),
-                                self.nat_mapped.as_deref(),
-                                self.nat_v6.as_deref(),
-                            );
-                            sig.send(Msg::DataPortAck(DataPortAck { id: q.id, addr }));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        self.candidate_wait = Some((ab.session, Instant::now() + Duration::from_millis(400),
+            ab.candidates.into_iter().map(|c| c.addr).collect()));
+        if let Some(sig) = self.signal.as_ref() {
+            sig.send(Msg::DataPortQuery(DataPortQuery { id: peer_id }));
         }
+    }
+
+    fn pump_candidate_wait(&mut self, st: &State) {
+        let Some((id, deadline, _)) = self.candidate_wait.as_ref() else { return };
+        if *id != st.pending_session || !matches!(st.phase, Some(ConnectPhase::Connecting { .. })) {
+            self.candidate_wait = None;
+            return;
+        }
+        if self.peer_data_addr.is_none() && Instant::now() < *deadline { return; }
+        let (session, _, public_candidates) = self.candidate_wait.take().unwrap();
+        let mut cands = Vec::new();
         // 对方回的可能是一串（内网地址在前），全收下
         if let Some(addr) = self.peer_data_addr.clone() {
             for a in addr.split(',') {
@@ -997,8 +992,8 @@ impl NetTask {
             }
         }
         // 信令给的候选（只有公网地址）放后面兜底
-        for c in ab.candidates.iter() {
-            let a = c.addr.trim();
+        for c in public_candidates {
+            let a = c.trim();
             if !a.is_empty() && !cands.iter().any(|x| x == a) {
                 cands.push(a.to_string());
             }
@@ -1011,7 +1006,6 @@ impl NetTask {
         let (tx, rx) = std::sync::mpsc::channel();
         self.connect_rx = Some(rx);
         self.connect_was_direct = true;
-        let session = ab.session;
         let pwd = st.pending_pwd.clone();
         let my_name = st.device_name.clone();
         std::thread::Builder::new()
@@ -1516,6 +1510,7 @@ impl NetTask {
 
     /// 断开当前会话
     pub fn disconnect(&mut self, st: &mut State) {
+        self.candidate_wait = None;
         crate::file_transfer::clear_current_outbox();
         match self.active.take() {
             Some(Active::Viewing { mut viewer, stop, .. }) => {
@@ -1565,6 +1560,24 @@ mod registration_tests {
     use std::io::Read;
     use std::net::TcpListener;
     use std::sync::mpsc::TryRecvError;
+
+    #[test]
+    fn answer_schedules_candidate_lookup_and_cancel_discards_it() {
+        let mut task = NetTask::new();
+        let mut state = State::default();
+        state.pending_session = 71;
+        let answer = AnswerBack {
+            session: 71, accept: true, reason: String::new(), peer_name: "fixture".into(),
+            peer_platform: Platform::current(), candidates: Vec::new(),
+        };
+        task.on_answer_back(&mut state, answer);
+        assert!(task.candidate_wait.is_some());
+        assert!(task.connect_rx.is_none());
+        state.phase = None;
+        task.pump_candidate_wait(&state);
+        assert!(task.candidate_wait.is_none());
+        assert!(task.connect_rx.is_none());
+    }
 
     #[test]
     fn pending_registration_returns_before_ack_and_closes_when_superseded() {

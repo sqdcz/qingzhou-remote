@@ -15,13 +15,13 @@
 
 #define MyAppName "轻舟远程"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.1-beta.2"
+  #define MyAppVersion "1.0.1-beta.5"
 #endif
 #ifndef MyAppPublisher
   #define MyAppPublisher "轻舟远程开源社区"
 #endif
 #ifndef MyAppURL
-  #define MyAppURL "https://github.com/your-org/qingzhou-remote"
+  #define MyAppURL "https://github.com/sqdcz/qingzhou-remote"
 #endif
 #ifndef BinPath
   #define BinPath "..\client\native\target\release\qingzhou-native.exe"
@@ -30,6 +30,7 @@
 #define IconPath "..\client\native\res\qz.ico"
 
 [Setup]
+AppMutex=Local\qingzhou-remote-single-instance
 AppId={{A7E3C2B1-5D6F-4E8A-9C31-72F4B0D5E6A8}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}

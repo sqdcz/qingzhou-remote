@@ -17,9 +17,6 @@ import android.view.View
 import android.view.ViewGroup
 import com.qingzhou.remote.core.Engine
 import com.qingzhou.remote.core.NativeBridge
-import java.nio.ByteBuffer
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -37,15 +34,8 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
     private val engine = Engine.instance
     private val texture = TextureView(context)
     private val cursor = CursorView(context)
-    private val queue = ArrayBlockingQueue<ByteArray>(16)
-    @Volatile private var running = false
-    @Volatile private var surfaceReady = false
-    /** UI 线程检测到分辨率变化时只置标志，重建由解码线程自己做——
-     *  跨线程 stop() 正在使用的 MediaCodec 会抛 IllegalStateException。 */
-    @Volatile private var needReset = false
-    private var surface: Surface? = null
-    private var decoder: Thread? = null
-    private var codec: MediaCodec? = null
+    private val sessions = DecoderSessions()
+    private var outputSurface: Surface? = null
     private var videoW = 0
     private var videoH = 0
     private var looping = false
@@ -63,7 +53,7 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
     var touchpadMode = true
         private set
 
-    private val viewport = RemoteViewport(::updateTransform) { sendAbs(padRx, padRy, 3, 0, it) }
+    private val viewport = RemoteViewport(::updateTransform) { scroll(it) }
     private var padRx = 0f
     private var padRy = 0f
     private var padInit = false
@@ -72,8 +62,6 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
     private var downAt = 0L
     private var downX = 0f
     private var downY = 0f
-    private var lastX = 0f
-    private var lastY = 0f
 
     init {
         setBackgroundColor(0xFF000000.toInt())
@@ -81,25 +69,30 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
         addView(cursor, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                surface = Surface(st)
-                surfaceReady = true
+                if (videoW > 0 && videoH > 0) st.setDefaultBufferSize(videoW, videoH)
+                val surface = Surface(st)
+                outputSurface = surface
+                sessions.attach { run -> decodeLoop(run, surface) }
             }
             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                surfaceReady = false
-                surface?.release()
-                surface = null
-                stopDecoder()
-                return true
+                val surface = outputSurface
+                outputSurface = null
+                sessions.detach {
+                    surface?.release()
+                    st.release()
+                }
+                return false
             }
             override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
         }
     }
 
     fun setTouchpad(on: Boolean) {
+        if (touchpadMode == on) return
         touchpadMode = on
         padInit = false
-        cursor.invalidate()
+        cursor.setPos(0f, 0f, false)
     }
 
     fun cycleFitMode(): FitMode {
@@ -128,39 +121,36 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
         return intArrayOf(x0.toInt(), y0.toInt(), w, h)
     }
 
-    fun clickButton(button: Int) {
-        sendAbs(padRx, padRy, 1, button)
-        sendAbs(padRx, padRy, 2, button)
-    }
+    fun clickButton(button: Int) = pointer.clickButton(button)
 
-    fun scroll(dir: Int) = sendAbs(padRx, padRy, 3, 0, dir)
+    fun scroll(dir: Int) = pointer.scroll(dir)
+
+    private val pointer = RemotePointerPosition { x, y, kind, button, arg ->
+        RemoteCanvasView.sentEvents.incrementAndGet()
+        try {
+            NativeBridge.nativePointer(engine.handle(), x, y, kind, button, arg)
+        } catch (_: Throwable) {
+        }
+    }
 
     fun startLoop(initial: ByteArray? = null, w: Int = 0, h: Int = 0) {
         if (w > 0 && h > 0) {
             videoW = w; videoH = h
+            pointer.reset(w, h)
             texture.surfaceTexture?.setDefaultBufferSize(w, h)
             updateTransform()
         }
-        if (initial != null) submit(initial)
+        sessions.start(videoW, videoH)
+        if (initial != null) sessions.submit(initial)
         if (looping) return
         looping = true
-        running = true
-        if (decoder == null) decoder = Thread({ decodeLoop() }, "qz-h264-surface").also { it.start() }
         Choreographer.getInstance().postFrameCallback(frameCb)
     }
 
     fun stopLoop() {
         looping = false
-        running = false
-        stopDecoder()
-        queue.clear()
-    }
-
-    private fun submit(payload: ByteArray) {
-        if (!queue.offer(payload)) {
-            queue.poll()
-            queue.offer(payload)
-        }
+        Choreographer.getInstance().removeFrameCallback(frameCb)
+        sessions.stop()
     }
 
     private fun pullFrame(): Boolean {
@@ -176,79 +166,82 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
         if (w <= 0 || h <= 0) return false
         if (w != videoW || h != videoH) {
             videoW = w; videoH = h
+            pointer.reset(w, h)
             padInit = false
+            cursor.setPos(0f, 0f, false)
             // SurfaceTexture 的默认 buffer 尺寸是视图尺寸（竖屏约 720×1600），
             // 和解码输出 1280×720 不一致，MediaCodec 渲染上去也是黑的。
             texture.surfaceTexture?.setDefaultBufferSize(w, h)
-            // 只置标志：不能从 UI 线程 stop 解码线程正在用的 codec。
-            needReset = true
+            sessions.start(w, h)
             updateTransform()
         }
-        submit(b.copyOfRange(34, b.size))
+        sessions.submit(b.copyOfRange(34, b.size))
         return true
     }
 
-    private fun decodeLoop() {
+    private fun decodeLoop(run: DecoderSessions.Run, surface: Surface) {
         val info = MediaCodec.BufferInfo()
-        while (running) {
-            if (!surfaceReady || surface == null) {
-                try { Thread.sleep(20) } catch (_: InterruptedException) { break }
-                continue
-            }
-            if (needReset) {
-                needReset = false
-                stopDecoder()
-                queue.clear()
-                continue
-            }
-            if (codec == null && !startDecoder()) {
-                try { Thread.sleep(50) } catch (_: InterruptedException) { break }
-                continue
-            }
-            val c = codec ?: break
-            val data = try { queue.poll(100, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { null } ?: continue
-            try {
-                val inIdx = c.dequeueInputBuffer(10_000)
-                if (inIdx >= 0) {
-                    val buf = c.getInputBuffer(inIdx)
-                    if (buf != null && buf.capacity() >= data.size) {
-                        buf.clear(); buf.put(data)
-                        c.queueInputBuffer(inIdx, 0, data.size, System.nanoTime() / 1000, 0)
+        var pending: ByteArray? = null
+        var codec: MediaCodec? = null
+        try {
+            while (run.active) {
+                if (codec == null) {
+                    codec = startDecoder(run.width, run.height, surface)
+                    if (codec == null) {
+                        Thread.sleep(50)
+                        continue
                     }
                 }
-                var idle = 0
-                while (running && idle < 12) {
-                    val out = c.dequeueOutputBuffer(info, 5_000)
-                    when {
-                        out == MediaCodec.INFO_TRY_AGAIN_LATER -> idle++
-                        out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> idle = 0
-                        out < 0 -> break
-                        else -> {
-                            idle = 0
-                            c.releaseOutputBuffer(out, true)
+                val c = codec
+                try {
+                    val data = pending ?: run.nextFrame()
+                    if (!run.active) break
+                    if (data != null) {
+                        val inIdx = c.dequeueInputBuffer(0)
+                        if (inIdx < 0) {
+                            pending = data
+                        } else {
+                            pending = null
+                            val buf = checkNotNull(c.getInputBuffer(inIdx))
+                            buf.clear()
+                            buf.put(data)
+                            c.queueInputBuffer(inIdx, 0, data.size, System.nanoTime() / 1000, 0)
                         }
                     }
+                    // Only wait for output when input is backpressured. An idle queue
+                    // still wakes periodically to render delayed output from the last input.
+                    drainDecoderOutput(
+                        if (pending != null) 5_000L else 0L,
+                        { timeout -> c.dequeueOutputBuffer(info, timeout) },
+                        { index -> c.releaseOutputBuffer(index, true) },
+                    )
+                } catch (e: Exception) {
+                    if (e is InterruptedException) throw e
+                    pending = null
+                    android.util.Log.w("QZ-H264", "解码异常", e)
+                    stopDecoder(c)
+                    codec = null
                 }
-            } catch (e: Throwable) {
-                android.util.Log.w("QZ-H264", "解码异常 ${e.javaClass.simpleName}: ${e.message}")
-                stopDecoder()
             }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } finally {
+            codec?.let(::stopDecoder)
         }
-        stopDecoder()
     }
 
-    private fun startDecoder(): Boolean {
-        val s = surface ?: return false
+    private fun startDecoder(width: Int, height: Int, surface: Surface): MediaCodec? {
+        var codec: MediaCodec? = null
         return try {
-            val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, videoW.coerceAtLeast(2), videoH.coerceAtLeast(2))
-            val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            c.configure(fmt, s, null, 0)
-            c.start()
-            codec = c
-            true
-        } catch (e: Throwable) {
-            android.util.Log.w("QZ-H264", "解码器启动失败: ${e.message}")
-            false
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+            codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec.configure(format, surface, null, 0)
+            codec.start()
+            codec
+        } catch (e: Exception) {
+            codec?.let(::stopDecoder)
+            android.util.Log.w("QZ-H264", "解码器启动失败", e)
+            null
         }
     }
 
@@ -281,10 +274,9 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
         return if (sps != null && pps != null) sps to pps else null
     }
 
-    private fun stopDecoder() {
-        try { codec?.stop() } catch (_: Throwable) {}
-        try { codec?.release() } catch (_: Throwable) {}
-        codec = null
+    private fun stopDecoder(codec: MediaCodec) {
+        try { codec.stop() } catch (_: Exception) {}
+        try { codec.release() } catch (_: Exception) {}
     }
 
     private fun transform(): FloatArray {
@@ -319,25 +311,20 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
         updateTransform()
     }
 
-    private fun sendAbs(rx: Float, ry: Float, kind: Int, button: Int = 0, arg: Int = 0) {
-        RemoteCanvasView.sentEvents.incrementAndGet()
-        try { NativeBridge.nativePointer(engine.handle(), rx.toInt(), ry.toInt(), kind, button, arg) } catch (_: Throwable) {}
-    }
-
     private fun initPad() {
         if (!padInit) {
-            padRx = videoW / 2f; padRy = videoH / 2f; padInit = true
+            padRx = pointer.x.toFloat(); padRy = pointer.y.toFloat(); padInit = true
         }
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (videoW <= 0 || videoH <= 0) return true
         if (viewport.handleTouch(e, width, height)) {
             touching = false
             moved = false
             return true
         }
 
-        lastX = e.x; lastY = e.y
         if (touchpadMode) {
             initPad()
             when (e.actionMasked) {
@@ -354,14 +341,14 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
                         padRx = (padRx + (e.x - moveX) * k).coerceIn(0f, (videoW - 1).toFloat())
                         padRy = (padRy + (e.y - moveY) * k).coerceIn(0f, (videoH - 1).toFloat())
                         moveX = e.x; moveY = e.y
-                        sendAbs(padRx, padRy, 0); updateCursor()
+                        pointer.sendAt(padRx, padRy, 0); updateCursor()
                     }
                 }
                 MotionEvent.ACTION_UP -> {
                     if (touching && !moved) {
-                        sendAbs(padRx, padRy, 0)
+                        pointer.sendAt(padRx, padRy, 0)
                         val b = if (SystemClock.uptimeMillis() - downAt >= 420L) 1 else 0
-                        sendAbs(padRx, padRy, 1, b); sendAbs(padRx, padRy, 2, b)
+                        pointer.sendAt(padRx, padRy, 1, b); pointer.sendAt(padRx, padRy, 2, b)
                     }
                     touching = false; moved = false
                 }
@@ -377,17 +364,17 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
             MotionEvent.ACTION_DOWN -> {
                 downAt = SystemClock.uptimeMillis(); downX = e.x; downY = e.y
                 touching = true; moved = false
-                sendAbs(rx(e.x), ry(e.y), 0)
+                pointer.sendAt(rx(e.x), ry(e.y), 0)
             }
             MotionEvent.ACTION_MOVE -> {
                 if (abs(e.x - downX) + abs(e.y - downY) > 8f) moved = true
-                if (touching && moved) sendAbs(rx(e.x), ry(e.y), 0)
+                if (touching && moved) pointer.sendAt(rx(e.x), ry(e.y), 0)
             }
             MotionEvent.ACTION_UP -> {
                 if (touching && !moved) {
-                    sendAbs(rx(e.x), ry(e.y), 0)
+                    pointer.sendAt(rx(e.x), ry(e.y), 0)
                     val b = if (SystemClock.uptimeMillis() - downAt >= 420L) 1 else 0
-                    sendAbs(rx(e.x), ry(e.y), 1, b); sendAbs(rx(e.x), ry(e.y), 2, b)
+                    pointer.sendAt(rx(e.x), ry(e.y), 1, b); pointer.sendAt(rx(e.x), ry(e.y), 2, b)
                 }
                 touching = false
             }

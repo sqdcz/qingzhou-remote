@@ -307,6 +307,11 @@ impl Conn {
         std::mem::replace(&mut self.rx, mpsc::channel().1)
     }
 
+    /// 等待握手报文。读线程退出后，仍先交付已经入队的最后一条应答。
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<(Kind, Vec<u8>), mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+
     /// 非阻塞取一条消息
     pub fn try_recv(&mut self) -> Option<(Kind, Vec<u8>)> {
         match self.rx.try_recv() {
@@ -499,11 +504,12 @@ pub fn handshake_viewer_with_codecs(
 
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if std::time::Instant::now() > deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
             return Err("握手超时：对方没有回应认证".into());
         }
-        match conn.try_recv() {
-            Some((Kind::AuthAck, payload)) => {
+        match conn.recv_timeout(remaining) {
+            Ok((Kind::AuthAck, payload)) => {
                 let ack: qzoj_proto::AuthAck =
                     qzoj_proto::decode(&payload).map_err(|e| format!("认证应答解析失败：{e}"))?;
                 if !ack.ok {
@@ -520,14 +526,10 @@ pub fn handshake_viewer_with_codecs(
                 };
                 return Ok((ack.screen.0, ack.screen.1, codec));
             }
-            Some((Kind::Bye, _)) => return Err("对方已断开".into()),
-            Some(_) => continue,
-            None => {
-                if !conn.alive() {
-                    return Err("握手期间连接断开".into());
-                }
-                thread::sleep(Duration::from_millis(4));
-            }
+            Ok((Kind::Bye, _)) => return Err("对方已断开".into()),
+            Ok(_) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("握手期间连接断开".into()),
         }
     }
 }
@@ -598,4 +600,71 @@ pub fn is_private(addr: &str) -> bool {
     oct(0) == 10 || oct(0) == 127
         || (oct(0) == 192 && oct(1) == 168)
         || (oct(0) == 172 && (16..=31).contains(&oct(1)))
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+    use qzoj_proto::{Auth, AuthAck, CODEC_JPEG};
+    use std::net::{Shutdown, TcpListener};
+
+    const SESSION: SessionId = 73;
+    const PASSWORD: &str = "test-session";
+    const TIMEOUT: Duration = Duration::from_secs(3);
+
+    fn peer(response: Vec<u8>) -> (Conn, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let peer = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 256];
+            loop {
+                let n = socket.read(&mut chunk).unwrap();
+                assert_ne!(n, 0);
+                request.extend_from_slice(&chunk[..n]);
+                if let Some((kind, payload, _)) = take_frame(&request).unwrap() {
+                    assert_eq!(kind, Kind::Auth);
+                    let auth: Auth = qzoj_proto::decode(payload).unwrap();
+                    assert_eq!(auth.digest, qzoj_proto::crypto::auth_digest(PASSWORD, SESSION));
+                    break;
+                }
+            }
+            socket.write_all(&response).unwrap();
+            socket.shutdown(Shutdown::Write).unwrap();
+        });
+        (Conn::adopt(stream, Path::Relay), peer)
+    }
+
+    #[test]
+    fn coalesced_ack_and_encrypted_video_survive_handshake() {
+        let mut response = Msg::AuthAck(AuthAck {
+            ok: true, reason: String::new(), screen: (8, 4), codec: CODEC_JPEG,
+        }).encode().unwrap();
+        let key = qzoj_proto::crypto::derive_key(PASSWORD, SESSION);
+        let mut host = Cipher::new(&key, false);
+        for payload in [b"first".as_slice(), b"second"] {
+            response.extend(encode(Kind::Video, &host.encrypt(payload)));
+        }
+        let (mut conn, peer) = peer(response);
+        let negotiated = handshake_viewer_with_codecs(&mut conn, SESSION, PASSWORD, "viewer", CODEC_JPEG, TIMEOUT);
+        peer.join().unwrap();
+        assert_eq!(negotiated.unwrap(), (8, 4, CODEC_JPEG));
+        let rx = conn.take_rx();
+        for payload in [b"first".as_slice(), b"second"] {
+            assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), (Kind::Video, payload.to_vec()));
+        }
+    }
+
+    #[test]
+    fn rejection_followed_by_eof_preserves_reason() {
+        let response = Msg::AuthAck(AuthAck {
+            ok: false, reason: "denied".into(), screen: (0, 0), codec: CODEC_JPEG,
+        }).encode().unwrap();
+        let (mut conn, peer) = peer(response);
+        let result = handshake_viewer_with_codecs(&mut conn, SESSION, PASSWORD, "viewer", CODEC_JPEG, TIMEOUT);
+        peer.join().unwrap();
+        assert_eq!(result.unwrap_err(), "denied");
+    }
 }

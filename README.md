@@ -63,6 +63,14 @@
 
 `/viewer` 是网页主控，可以在被控端确认后查看 Windows 或 Linux 画面。`/web` 是浏览器屏幕共享入口，Chrome / Edge 扩展可打开它。网页共享由被控方主动选择范围，只发送获准共享的画面。安装说明、边界和验收流程见[浏览器主控与共享](docs/浏览器主控.md)。
 
+## 客户端节点与 beta.5 验收
+
+Windows 和 Android 设置可使用轻舟官方信令 `120.220.76.234:29964`，也可保存自托管轻舟地址。RustDesk 使用独立协议。已安装官方 RustDesk 的设备可在轻舟设置中填写对方的 RustDesk 数字 ID，由系统启动 RustDesk 进行认证和连接。留空则只打开 RustDesk。Windows 双引擎便携包可并排放置官方 RustDesk 1.5.3，只有用户主动选择 RustDesk 时才调用，便携引擎按上游 SHA-256 核对。轻舟不会传递自己的临时密码。网页主控提供 RustDesk 官方网页客户端入口。目标设备需要运行相应协议的客户端。 [RustDesk 客户端与自托管配置](https://rustdesk.com/docs/en/self-host/client-configuration/)
+
+升级 Windows 客户端时，先从托盘选择「退出」。旧进程仍在运行时，重复双击可能只唤醒旧进程。Android 预览包在桌面显示为「轻舟远程预览版」。两端均可在设置的关于页核对版本。
+
+beta.5 验收分别覆盖真实 Windows 通知区回调、加密首帧与认证拒绝、缩放坐标映射和 Android 解码队列。局域网 IPv4、原生 IPv6 和 UPnP 的候选可按发现进度参与直连；UDP STUN 观察值只用作诊断。打洞成功率和游戏端到端输入延迟需要在相同网络和设备上实测。
+
 ## 架构
 
 ```text

@@ -316,6 +316,11 @@ impl Conn {
         std::mem::replace(&mut self.rx, mpsc::channel().1)
     }
 
+    /// 等待握手报文。读线程退出后，仍先交付已经入队的最后一条应答。
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<(Kind, Vec<u8>), mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+
     /// 非阻塞取一条消息
     pub fn try_recv(&mut self) -> Option<(Kind, Vec<u8>)> {
         match self.rx.try_recv() {

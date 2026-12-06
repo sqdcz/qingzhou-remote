@@ -109,14 +109,32 @@ pub fn load_server_addr() -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+/// Older versions stored just the active endpoint. Keep it available in the custom editor.
+pub fn load_custom_server_addr() -> Option<String> {
+    load_server_addr().filter(|addr| addr != crate::net::DEFAULT_SIGNAL).or_else(|| {
+        std::fs::read_to_string(data_dir().join("custom_server_addr.txt")).ok()
+            .map(|addr| addr.trim().to_owned()).filter(|addr| !addr.is_empty())
+    })
+}
+
 /// 保存信令服务器地址。传空串表示恢复默认（删除配置）。
-pub fn save_server_addr(addr: &str) {
-    let _ = std::fs::create_dir_all(data_dir());
+pub fn save_server_addr(addr: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(data_dir())?;
     let path = data_dir().join("server_addr.txt");
-    if addr.trim().is_empty() {
-        let _ = std::fs::remove_file(path);
+    // Keep a legacy custom endpoint when switching to the official preset for the first time.
+    let addr = addr.trim();
+    if addr.is_empty() || addr == crate::net::DEFAULT_SIGNAL {
+        if let Some(previous) = load_server_addr().filter(|s| s != crate::net::DEFAULT_SIGNAL) {
+            std::fs::write(data_dir().join("custom_server_addr.txt"), previous)?;
+        }
+    }
+    if addr.is_empty() {
+        match std::fs::remove_file(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
     } else {
-        let _ = std::fs::write(path, addr.trim());
+        std::fs::write(path, addr)
     }
 }
 

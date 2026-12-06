@@ -70,25 +70,19 @@ class RemoteCanvasView(context: Context) : View(context) {
     }
 
     /** 供控制板按钮调用：在当前指针位置发一次鼠标按键。button: 0=左 1=右 2=中 */
-    fun clickButton(button: Int) {
+    fun clickButton(button: Int) = pointer.clickButton(button)
+
+    fun scroll(dir: Int) = pointer.scroll(dir)
+
+    private val pointer = RemotePointerPosition { x, y, kind, button, arg ->
+        sentEvents.incrementAndGet()
         try {
-            val (rx, ry) = toRemote(lastX, lastY)
-            NativeBridge.nativePointer(engine.handle(), rx, ry, 1, button, 0)  // Down
-            NativeBridge.nativePointer(engine.handle(), rx, ry, 2, button, 0)  // Up
+            NativeBridge.nativePointer(engine.handle(), x, y, kind, button, arg)
         } catch (_: Throwable) {
         }
     }
 
-    /** 供控制板滚轮按钮调用：滚动一格。dir: 1=向上 -1=向下 */
-    fun scroll(dir: Int) {
-        try {
-            val (rx, ry) = toRemote(lastX, lastY)
-            NativeBridge.nativePointer(engine.handle(), rx, ry, 3, 0, dir)
-        } catch (_: Throwable) {
-        }
-    }
-
-    private val viewport = RemoteViewport(::invalidate) { send(3, 0, it) }
+    private val viewport = RemoteViewport(::invalidate) { scroll(it) }
 
     /**
      * 画面变换参数。FILL 用 max(宽比, 高比) 保证铺满（多余部分裁掉，可双指平移看）；
@@ -171,6 +165,8 @@ class RemoteCanvasView(context: Context) : View(context) {
             Canvas(screen!!).drawColor(Color.BLACK)
             sw = nsw
             sh = nsh
+            padInit = false
+            pointer.reset(sw, sh)
             viewport.reset()
         }
 
@@ -236,16 +232,7 @@ class RemoteCanvasView(context: Context) : View(context) {
 
     private fun send(kind: Int, button: Int = 0, arg: Int = 0) {
         val (rx, ry) = toRemote(lastX, lastY)
-        sendAbs(rx.toFloat(), ry.toFloat(), kind, button, arg)
-    }
-
-    /** 直接按远端坐标发事件（触控板模式用它，不经过视图坐标换算） */
-    private fun sendAbs(rx: Float, ry: Float, kind: Int, button: Int = 0, arg: Int = 0) {
-        sentEvents.incrementAndGet()
-        try {
-            NativeBridge.nativePointer(engine.handle(), rx.toInt(), ry.toInt(), kind, button, arg)
-        } catch (_: Throwable) {
-        }
+        pointer.sendAt(rx.toFloat(), ry.toFloat(), kind, button, arg)
     }
 
     private var lastX = 0f
@@ -271,6 +258,7 @@ class RemoteCanvasView(context: Context) : View(context) {
         private set
 
     fun setTouchpad(on: Boolean) {
+        if (touchpadMode == on) return
         touchpadMode = on
         padInit = false
         invalidate()
@@ -352,11 +340,9 @@ class RemoteCanvasView(context: Context) : View(context) {
         lastX = e.x
         lastY = e.y
         if (!padInit) {
-            val m = screen
-            if (m != null) {
-                padRx = m.width / 2f
-                padRy = m.height / 2f
-            }
+            if (screen == null) return
+            padRx = pointer.x.toFloat()
+            padRy = pointer.y.toFloat()
             padInit = true
         }
         when (e.actionMasked) {
@@ -385,19 +371,19 @@ class RemoteCanvasView(context: Context) : View(context) {
                 val k = (m.width / width.toFloat()).coerceIn(0.5f, 6f) * 0.9f
                 padRx = (padRx + dx * k).coerceIn(0f, (m.width - 1).toFloat())
                 padRy = (padRy + dy * k).coerceIn(0f, (m.height - 1).toFloat())
-                sendAbs(padRx, padRy, 0)
+                pointer.sendAt(padRx, padRy, 0)
                 invalidate()
             }
             MotionEvent.ACTION_UP -> {
                 if (touching && !moved) {
                     val held = SystemClock.uptimeMillis() - downAt
-                    sendAbs(padRx, padRy, 0)
+                    pointer.sendAt(padRx, padRy, 0)
                     if (held >= 420L) {
-                        sendAbs(padRx, padRy, 1, 1)
-                        sendAbs(padRx, padRy, 2, 1)
+                        pointer.sendAt(padRx, padRy, 1, 1)
+                        pointer.sendAt(padRx, padRy, 2, 1)
                     } else {
-                        sendAbs(padRx, padRy, 1, 0)
-                        sendAbs(padRx, padRy, 2, 0)
+                        pointer.sendAt(padRx, padRy, 1, 0)
+                        pointer.sendAt(padRx, padRy, 2, 0)
                     }
                 }
                 touching = false

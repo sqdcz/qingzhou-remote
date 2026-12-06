@@ -1,28 +1,9 @@
-//! 系统托盘（Windows）—— 自己写 Win32，不用 tray-icon
+//! Windows notification icon and single-instance activation endpoint.
 //!
-//! ## 为什么不用 tray-icon 了
-//!
-//! 之前用 `tray-icon` + `muda`，两次修不好，症状是「托盘卡死、菜单点不了、退不掉」。
-//! 翻源码后确认它有三个绕不过去的硬伤：
-//!
-//! 1. **模态菜单**：右键处理里直接 `SetForegroundWindow(hwnd)` + `TrackPopupMenu(...)`，
-//!    没有 `TPM_RETURNCMD`，也没有自己的消息泵。菜单弹出来期间整条线程被这个
-//!    模态循环占住——而我们是把托盘建在 egui/winit 主线程上的，
-//!    于是菜单一动，界面就一起僵住。
-//! 2. **拿不到 HWND**：`TrayIcon` 把内部隐藏窗口的句柄藏在私有字段里，
-//!    我们既没法从别的线程给它 `PostMessage`（关掉菜单），也没法在退出时让它干活。
-//! 3. **`TrayIcon` 不是 `Send`**（内部 `Rc<RefCell<..>>`），只能困在创建它的线程里，
-//!    退出清理只能指望 TLS 析构——而 `process::exit` 根本不跑析构。
-//!
-//! 所以这里直接调 Win32，自己掌握三件事：
-//!
-//! * 隐藏消息窗口建在**专门的托盘线程**上，有自己的 `GetMessage` 泵；
-//! * 菜单用 `TPM_RETURNCMD`，`TrackPopupMenu` 同步返回选中项，
-//!   不依赖全局事件回调，也不会有「回调跑了但界面没反应」；
-//! * HWND 是自己的，退出时 `PostMessage(WM_CLOSE)` 让那个线程自己
-//!   `Shell_NotifyIcon(NIM_DELETE)` + `DestroyWindow`，**绝不残留幽灵图标**。
-//!
-//! 主线程只跟一个 channel 打交道：托盘线程往里塞 `TrayAction`，egui 每帧取。
+//! The icon window has its own message pump. Activation callbacks queue actions
+//! and signal the wake worker, which reveals the root HWND and requests a frame.
+//! Each popup runs on a separate thread with its own owner window. Quit can
+//! therefore clean up the tray even when the application's UI stops pumping.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,7 +27,6 @@ pub enum TrayAction {
     Lock,      // 安全锁定
     Help,      // 帮助与反馈
     Update,    // 检查更新
-    Quit,      // 退出
     TrayClick, // 左键点图标
 }
 
@@ -70,7 +50,7 @@ pub fn try_recv() -> Option<TrayAction> {
     guard.try_recv().ok()
 }
 
-// Only the root viewport is registered, before the tray thread starts.
+// Only the root viewport is registered. Earlier requests remain queued for its first frame.
 #[cfg(windows)]
 static MAIN_WINDOW: OnceLock<isize> = OnceLock::new();
 
@@ -92,23 +72,25 @@ fn reveal_window() {
             // Hidden windows may not redraw until Windows makes them visible again.
             let command = if win::IsIconic(hwnd) != 0 { 9 /* SW_RESTORE */ } else { 5 /* SW_SHOW */ };
             win::ShowWindowAsync(hwnd, command);
-            win::SetForegroundWindow(hwnd);
+            // App::show_main_window requests focus from the UI thread.
         }
     }
 }
 
+#[cfg(windows)]
+static WAKE: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
+
+// The GUI may hold egui's context lock or stop pumping its Win32 queue.
+// Never wait for either while handling notification icon messages.
 fn wake() {
-    if let Some(ctx) = CTX.get() {
-        ctx.request_repaint();
+    #[cfg(windows)]
+    if let Some(tx) = WAKE.get() {
+        let _ = tx.try_send(());
     }
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn send(a: TrayAction) {
-    #[cfg(windows)]
-    if a != TrayAction::Quit {
-        reveal_window();
-    }
     if let Some(tx) = TX.get() {
         let _ = tx.send(a);
     }
@@ -133,7 +115,9 @@ pub fn activate_pending() -> bool {
 /// 这比命名事件更可靠：窗口在 `DestroyWindow` 之后必然找不到了，不会误判。
 #[cfg(target_os = "windows")]
 pub(crate) const WM_QZ_ACTIVATE: u32 = 0x8000 + 1; // WM_APP + 1
-#[cfg(target_os = "windows")]
+#[cfg(all(windows, test))]
+const TRAY_WINDOW_TITLE: &str = "QINGZHOU_TRAY_TEST_WINDOW";
+#[cfg(all(windows, not(test)))]
 const TRAY_WINDOW_TITLE: &str = "QINGZHOU_TRAY_WINDOW";
 /// 通知图标回调消息
 #[cfg(target_os = "windows")]
@@ -528,7 +512,6 @@ unsafe extern "system" fn tray_wnd_proc(
             // 另一个进程双击了图标，让我们把窗口叫出来。
             // 先通知 Windows 异步显示窗口，再让 egui 同步视图状态。
             ACTIVATE.store(true, Ordering::Relaxed);
-            reveal_window();
             wake();
             0
         }
@@ -539,46 +522,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     send(TrayAction::TrayClick);
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
-                    // 关键：TPM_RETURNCMD 让 TrackPopupMenu **同步返回**选中项，
-                    // 不再走全局回调，也不会因为「模态 + 没有自己的消息泵」把线程卡住。
-                    let menu = CreatePopupMenu();
-                    if menu.is_null() {
-                        return 0;
-                    }
-                    AppendMenuW(menu, MF_STRING, ID_SHOW, wide("显示主界面").as_ptr());
-                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                    AppendMenuW(menu, MF_STRING, ID_LOCK, wide("安全锁定").as_ptr());
-                    AppendMenuW(menu, MF_STRING, ID_HELP, wide("帮助与反馈").as_ptr());
-                    AppendMenuW(menu, MF_STRING, ID_UPDATE, wide("检查更新").as_ptr());
-                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                    AppendMenuW(menu, MF_STRING, ID_QUIT, wide("退出").as_ptr());
-
-                    let mut pt = POINT::default();
-                    GetCursorPos(&mut pt);
-                    // 官方文档要求：弹出前必须把宿主窗口设为前台，
-                    // 否则点菜单外面菜单不消失（这是 shell 通知图标的经典坑）。
-                    SetForegroundWindow(hwnd);
-                    let cmd = TrackPopupMenu(
-                        menu,
-                        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                        pt.x,
-                        pt.y,
-                        0,
-                        hwnd,
-                        std::ptr::null(),
-                    );
-                    // 菜单关掉后补一个空消息，把「菜单模式」收干净
-                    PostMessageW(hwnd, 0 /* WM_NULL */, 0, 0);
-                    DestroyMenu(menu);
-
-                    match cmd as usize {
-                        ID_SHOW => send(TrayAction::Show),
-                        ID_LOCK => send(TrayAction::Lock),
-                        ID_HELP => send(TrayAction::Help),
-                        ID_UPDATE => send(TrayAction::Update),
-                        ID_QUIT => send(TrayAction::Quit),
-                        _ => {}
-                    }
+                    open_menu();
                 }
                 _ => {}
             }
@@ -599,6 +543,81 @@ unsafe extern "system" fn tray_wnd_proc(
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// A popup has its own modal loop and may wait on a foreground input queue.
+// Give it an owner on a separate thread so the tray endpoint keeps pumping.
+#[cfg(windows)]
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+unsafe fn open_menu() {
+    use win::*;
+    if MENU_OPEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut pt = POINT::default();
+    GetCursorPos(&mut pt);
+    let spawned = std::thread::Builder::new().name("qz-tray-menu".into()).spawn(move || {
+        let owner = CreateWindowExW(0, wide("STATIC").as_ptr(), std::ptr::null(),
+            0x80000000, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()), std::ptr::null_mut());
+        if !owner.is_null() {
+            show_menu(owner, pt);
+            DestroyWindow(owner);
+        }
+        MENU_OPEN.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        MENU_OPEN.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+unsafe fn show_menu(hwnd: win::HWND, pt: win::POINT) {
+    use win::*;
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    AppendMenuW(menu, MF_STRING, ID_SHOW, wide("显示主界面").as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    AppendMenuW(menu, MF_STRING, ID_LOCK, wide("安全锁定").as_ptr());
+    AppendMenuW(menu, MF_STRING, ID_HELP, wide("帮助与反馈").as_ptr());
+    AppendMenuW(menu, MF_STRING, ID_UPDATE, wide("检查更新").as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    AppendMenuW(menu, MF_STRING, ID_QUIT, wide("退出").as_ptr());
+
+    // 官方文档要求：弹出前必须把宿主窗口设为前台，
+    // 否则点菜单外面菜单不消失（这是 shell 通知图标的经典坑）。
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        std::ptr::null(),
+    );
+    // 菜单关掉后补一个空消息，把「菜单模式」收干净
+    PostMessageW(hwnd, 0 /* WM_NULL */, 0, 0);
+    DestroyMenu(menu);
+
+    dispatch_menu_command(cmd as usize);
+}
+
+#[cfg(windows)]
+fn dispatch_menu_command(cmd: usize) {
+    use win::*;
+    match cmd {
+        ID_SHOW => send(TrayAction::Show),
+        ID_LOCK => send(TrayAction::Lock),
+        ID_HELP => send(TrayAction::Help),
+        ID_UPDATE => send(TrayAction::Update),
+        ID_QUIT => crate::app::quit_now(),
+        _ => {}
     }
 }
 
@@ -631,6 +650,7 @@ unsafe fn reinstall_icon(hwnd: win::HWND) {
     let mut nid = make_nid(hwnd);
     if Shell_NotifyIconW(NIM_ADD, &mut nid) == 0 {
         READY.store(false, Ordering::Release);
+        SetTimer(hwnd, TRAY_TIMER_ID, 1000, std::ptr::null());
         crate::app::log_line_raw("托盘图标重建失败（NIM_ADD）");
         return;
     }
@@ -639,6 +659,7 @@ unsafe fn reinstall_icon(hwnd: win::HWND) {
     nid_v.u_timeout_or_version = 4;
     Shell_NotifyIconW(NIM_SETVERSION, &mut nid_v);
     READY.store(true, Ordering::Release);
+    SetTimer(hwnd, TRAY_TIMER_ID, TRAY_HEARTBEAT_MS, std::ptr::null());
     crate::app::log_line_raw("托盘图标已就绪");
 }
 
@@ -662,6 +683,21 @@ pub fn init() {
     let (tx, rx) = mpsc::channel::<TrayAction>();
     let _ = TX.set(tx);
     let _ = RX.set(std::sync::Mutex::new(rx));
+
+    let (wake_tx, wake_rx) = mpsc::sync_channel(1);
+    let worker = std::thread::Builder::new().name("qz-window-wake".into()).spawn(move || {
+        while wake_rx.recv().is_ok() {
+            reveal_window();
+            if let Some(ctx) = CTX.get() {
+                ctx.request_repaint();
+            }
+        }
+    });
+    if worker.is_err() {
+        crate::app::log_line_raw("托盘唤醒线程启动失败");
+        return;
+    }
+    let _ = WAKE.set(wake_tx);
 
     let spawned = std::thread::Builder::new()
         .name("qz-tray".into())
@@ -708,8 +744,6 @@ pub fn init() {
             // Explorer may still be starting. Keep the activation window and timer alive.
             reinstall_icon(hwnd);
             ALIVE.store(true, Ordering::Release);
-            // 心跳定时器：图标被 explorer 吞掉又没发 TaskbarCreated 时兜底
-            SetTimer(hwnd, TRAY_TIMER_ID, TRAY_HEARTBEAT_MS, std::ptr::null());
             crate::app::log_line_raw("托盘消息窗口已启动（60 秒心跳）");
 
             // 自己的消息泵：菜单、鼠标、TaskbarCreated 全在这一条线程上处理
@@ -784,42 +818,88 @@ mod tests {
     fn shell_callbacks_restore_a_hidden_window() {
         use super::{win::*, *};
         use std::{ptr, time::{Duration, Instant}};
-
         extern "system" {
             fn IsWindowVisible(hwnd: HWND) -> i32;
             fn PeekMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32, remove: u32) -> i32;
             fn ShowWindow(hwnd: HWND, command: i32) -> i32;
+            fn FindWindowExW(parent: HWND, after: HWND, class: *const u16, title: *const u16) -> HWND;
+            fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
         }
+        fn wait_for(label: &str, mut condition: impl FnMut() -> bool) {
+            let start = Instant::now();
+            while !condition() {
+                assert!(start.elapsed() < Duration::from_secs(4), "timed out: {label}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            eprintln!("{label}: {:?}", start.elapsed());
+        }
+        // Quit must terminate even without an egui frame. Run the real quit path
+        // in a child test harness with its own data directory and test-only tray title.
+        const CHILD: &str = "QZ_TRAY_QUIT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("qz-tray-test-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "tray::tests::shell_callbacks_restore_a_hidden_window", "--nocapture"])
+                .env(CHILD, "1").env("LOCALAPPDATA", &dir).status().unwrap();
+            let logged_quit = std::fs::read_to_string(dir.join("轻舟远程").join("启动日志.txt"))
+                .unwrap_or_default().contains("=== 进程退出 ===");
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(result.success() && logged_quit, "test child did not complete the Quit path: {result}");
+            return;
+        }
+        // Also bound a regression that deadlocks a synchronous Win32 call in this child.
+        std::thread::spawn(|| { std::thread::sleep(Duration::from_secs(25)); std::process::exit(124); });
         unsafe {
-            // Use a separate window and icon owned by this test process.
+            init();
+            wait_for("shell icon ready before main HWND", is_ready);
+            let tray = TRAY_HWND.load(Ordering::Acquire);
+            assert_ne!(PostMessageW(tray, WM_QZ_ACTIVATE, 0, 0), 0);
+            wait_for("activation queued before UI startup", take_activate_request);
             let window = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("Qingzhou tray test").as_ptr(),
                 0, 0, 0, 64, 64, ptr::null_mut(), ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null_mut());
             assert!(!window.is_null());
             MAIN_WINDOW.set(window as isize).unwrap();
-            init();
-            let until = Instant::now() + Duration::from_secs(5);
-            while !is_ready() && Instant::now() < until { std::thread::sleep(Duration::from_millis(20)); }
-            assert!(is_ready(), "Explorer did not register the test icon");
-            let tray = TRAY_HWND.load(Ordering::Acquire);
-            for (msg, param) in [(WM_QZ_TRAY, ((TRAY_UID << 16) | WM_LBUTTONDBLCLK) as isize),
-                                 (WM_QZ_TRAY, ((TRAY_UID << 16) | NIN_KEYSELECT) as isize),
-                                 (WM_QZ_ACTIVATE, 0)] {
-                ShowWindow(window, 0);
-                assert_eq!(IsWindowVisible(window), 0);
+            for (msg, param, minimized) in [(WM_QZ_TRAY, ((TRAY_UID << 16) | WM_LBUTTONDBLCLK) as isize, false),
+                (WM_QZ_TRAY, ((TRAY_UID << 16) | NIN_KEYSELECT) as isize, true), (WM_QZ_ACTIVATE, 0, false)] {
+                ShowWindow(window, if minimized { 6 } else { 0 });
+                assert!(IsWindowVisible(window) == 0 || IsIconic(window) != 0);
                 assert_ne!(PostMessageW(tray, msg, 0, param), 0);
-                let until = Instant::now() + Duration::from_secs(3);
-                while IsWindowVisible(window) == 0 && Instant::now() < until {
+                // Deliberately do not pump this window until the action reaches the app queue.
+                wait_for("tray delivered while UI stalled", || if msg == WM_QZ_ACTIVATE {
+                    take_activate_request()
+                } else { try_recv() == Some(TrayAction::TrayClick) });
+                wait_for("root visible and restored", || {
                     let mut event: MSG = std::mem::zeroed();
                     while PeekMessageW(&mut event, ptr::null_mut(), 0, 0, 1) != 0 {
                         TranslateMessage(&event);
                         DispatchMessageW(&event);
                     }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                assert_ne!(IsWindowVisible(window), 0, "activation {msg:x}/{param:x} timed out");
+                    IsWindowVisible(window) != 0 && IsIconic(window) == 0
+                });
             }
-            shutdown();
-            DestroyWindow(window);
+            ShowWindow(window, 0);
+            assert_ne!(PostMessageW(tray, WM_QZ_TRAY, 0, ((TRAY_UID << 16) | WM_CONTEXTMENU) as isize), 0);
+            wait_for("native popup opened", || {
+                let class = wide("#32768");
+                let mut candidate = ptr::null_mut();
+                loop {
+                    candidate = FindWindowExW(ptr::null_mut(), candidate, class.as_ptr(), ptr::null());
+                    if candidate.is_null() { return false; }
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(candidate, &mut pid);
+                    if pid == std::process::id() && IsWindowVisible(candidate) != 0 {
+                        return true;
+                    }
+                }
+            });
+            assert_ne!(PostMessageW(tray, WM_QZ_ACTIVATE, 0, 0), 0);
+            wait_for("activation while popup open and UI stalled", take_activate_request);
+            // Exercise the same command returned by TrackPopupMenu, with the
+            // UI thread still asleep. The parent verifies that the process exits.
+            std::thread::spawn(|| dispatch_menu_command(ID_QUIT));
+            std::thread::sleep(Duration::from_secs(4));
+            panic!("Quit required a UI frame");
         }
     }
 

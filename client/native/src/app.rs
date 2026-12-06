@@ -224,8 +224,10 @@ pub struct State {
     pub sec_pending: Option<(f32, f32, f32, f32)>,
     /// 设置页正在编辑的服务器地址（未保存时只改这里）
     pub server_addr_edit: String,
+    pub rustdesk_peer_edit: String,
+    pub rustdesk_launch: Option<std::sync::mpsc::Receiver<std::io::Result<()>>>,
     /// 用户点了「保存并重连」，App 每帧消费一次
-    pub server_addr_apply: bool,
+    pub server_addr_apply: Option<String>,
     /// 服务器地址正在重连：按钮位置显示转圈，避免"点了没反应"
     pub server_busy: bool,
     /// 转圈最多显示到这一刻（连不上也要给个结果，不能一直转）
@@ -464,9 +466,11 @@ impl Default for State {
             sec_picking: false,
             sec_send: None,
             sec_pending: None,
-            server_addr_edit: crate::store::load_server_addr()
+            rustdesk_peer_edit: String::new(),
+            rustdesk_launch: None,
+            server_addr_edit: crate::store::load_custom_server_addr()
                 .unwrap_or_else(|| crate::net::DEFAULT_SIGNAL.to_string()),
-            server_addr_apply: false,
+            server_addr_apply: None,
             server_busy: false,
             server_busy_until: None,
             server_busy_target: String::new(),
@@ -631,7 +635,6 @@ impl App {
         #[cfg(windows)]
         crate::tray::attach_window(cc);
         crate::tray::attach_context(cc.egui_ctx.clone());
-        crate::tray::init();
         App {
             st,
             font_path,
@@ -682,6 +685,20 @@ impl eframe::App for App {
             }
         }
 
+        if let Some(rx) = &self.st.rustdesk_launch {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.st.rustdesk_launch = None;
+                    if let Err(error) = result { self.st.toast(format!("请检查 RustDesk 官方客户端或双引擎便携包：{error}")); }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.st.rustdesk_launch = None;
+                    self.st.toast("RustDesk 启动任务已中断");
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         // 托盘菜单动作。
         // 注意：托盘事件来自独立的 qz-tray 线程，那一侧只往 channel 里塞一个枚举，
         // 并主动 request_repaint 唤醒本帧；绝不做日志/IO —— 否则会卡住菜单本身。
@@ -701,10 +718,6 @@ impl eframe::App for App {
                 crate::tray::TrayAction::Update => {
                     self.show_main_window(ctx, "托盘更新");
                     ctx.open_url(egui::OpenUrl::new_tab(crate::views::settings::UPDATES_URL));
-                }
-                crate::tray::TrayAction::Quit => {
-                    log_line("托盘「退出」");
-                    self.exit("托盘菜单");
                 }
             }
         }
@@ -774,9 +787,8 @@ impl eframe::App for App {
         }
 
         // 设置页改了服务器地址：落盘 + 断开旧连接 + 立刻重连
-        if self.st.server_addr_apply {
-            self.st.server_addr_apply = false;
-            let mut addr = self.st.server_addr_edit.trim().to_string();
+        if let Some(requested) = self.st.server_addr_apply.take() {
+            let mut addr = requested.trim().to_string();
             // 只填了 IP 时补默认端口，用户不用记端口号
             if !addr.is_empty() && !addr.contains(':') {
                 let port = if addr == "120.220.76.234" { ":29964" } else { ":21116" };
@@ -784,9 +796,12 @@ impl eframe::App for App {
             }
             if addr.is_empty() {
                 self.st.toast("服务器地址不能为空");
+            } else if let Err(error) = crate::store::save_server_addr(&addr) {
+                self.st.toast(format!("无法保存服务器地址：{error}"));
             } else {
-                crate::store::save_server_addr(&addr);
-                self.st.server_addr_edit = addr.clone();
+                if addr != crate::net::DEFAULT_SIGNAL {
+                    self.st.server_addr_edit = addr.clone();
+                }
                 self.st.status.err.clear();
                 // 先把在线态清掉，否则下面的"完成判定"会被旧连接的成功状态骗过去，
                 // 转圈刚出现就消失，用户还是觉得没反应
