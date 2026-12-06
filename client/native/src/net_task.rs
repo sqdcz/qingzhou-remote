@@ -34,6 +34,7 @@ use crate::net::transport::{self, Conn};
 pub struct NetTask {
     pub signal: Option<SignalClient>,
     pub signal_addr: String,
+    signal_attempt: Option<SignalAttempt>,
     /// 连续连接失败次数，用于重连退避
     pub fail_count: u32,
     /// 被控端监听，收到直连就建 Host。即使信令服务器不可用也必须保持监听。
@@ -96,6 +97,37 @@ pub struct NetTask {
     pub forwards: Vec<crate::net::remote_tools::Forward>,
 }
 
+struct SignalAttempt {
+    addr: String,
+    cancelled: Arc<AtomicBool>,
+    result: std::sync::mpsc::Receiver<Result<SignalClient, String>>,
+    deadline: Instant,
+}
+
+impl SignalAttempt {
+    fn start(addr: String, hello: Hello, ctx: egui::Context) -> Result<Self, String> {
+        let (tx, result) = std::sync::mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let attempt = Self { addr: addr.clone(), cancelled: cancelled.clone(), result, deadline };
+        std::thread::Builder::new()
+            .name("qz-signal-register".into())
+            .spawn(move || {
+                let result = SignalClient::connect(&addr, hello, ctx.clone(), &cancelled, deadline);
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            })
+            .map_err(|err| format!("信令线程启动失败：{err}"))?;
+        Ok(attempt)
+    }
+}
+
+impl Drop for SignalAttempt {
+    fn drop(&mut self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub enum Active {
     /// 我在看别人
     Viewing {
@@ -120,6 +152,7 @@ impl NetTask {
     pub fn new() -> Self {
         Self {
             signal: None,
+            signal_attempt: None,
             // 用户配过就用他配的，没配过才用默认本机地址
             signal_addr: crate::store::load_server_addr()
                 .unwrap_or_else(|| crate::net::DEFAULT_SIGNAL.to_string()),
@@ -334,9 +367,10 @@ impl NetTask {
 
     /// 连服务器。失败不 panic，把原因写进 `State.status`。
     pub fn connect_signal(&mut self, st: &mut State, ctx: &egui::Context) {
-        if self.signal.is_some() {
+        if self.signal.is_some() || self.signal_attempt.is_some() {
             return;
         }
+        st.status.auto_retry_at = None;
         st.status.online = false;
         st.status.checking_until = Some(Instant::now());
         // 一开始就把"我在连哪儿"写出来：连接失败时用户也能看到目标地址，
@@ -351,10 +385,32 @@ impl NetTask {
             platform: Platform::current(),
             version: env!("CARGO_PKG_VERSION").to_string(),
         };
-        match SignalClient::connect(&self.signal_addr, hello, ctx.clone()) {
+        match SignalAttempt::start(self.signal_addr.clone(), hello, ctx.clone()) {
+            Ok(attempt) => self.signal_attempt = Some(attempt),
+            Err(err) => self.finish_signal(st, Err(err)),
+        }
+    }
+
+    fn pump_registration(&mut self, st: &mut State) {
+        let Some(attempt) = &self.signal_attempt else { return };
+        let result = match attempt.result.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("信令线程已退出".into()),
+            Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() >= attempt.deadline => {
+                Err("连接信令服务器超时".into())
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+        };
+        self.finish_signal(st, result);
+    }
+
+    fn finish_signal(&mut self, st: &mut State, result: Result<SignalClient, String>) {
+        self.signal_attempt = None;
+        match result {
             Ok(c) => {
                 st.status.addr = self.signal_addr.clone();
                 st.status.online = true;
+                st.status.err.clear();
                 st.status.checking_until = None;
                 self.fail_count = 0;
                 self.signal = Some(c);
@@ -375,6 +431,10 @@ impl NetTask {
 
     /// 断开旧的再连一次。失败时排一个 6 秒后的自动重试。
     pub fn reconnect_signal(&mut self, st: &mut State, ctx: &egui::Context) {
+        if self.signal_attempt.as_ref().is_some_and(|a| a.addr == self.signal_addr) {
+            return;
+        }
+        self.signal_attempt = None;
         if let Some(old) = self.signal.take() {
             old.close();
         }
@@ -403,18 +463,6 @@ impl NetTask {
         }
     }
 
-    /// 传输文件给当前会话的对端
-    pub fn send_file(&self, path: std::path::PathBuf) -> Result<(), String> {
-        let out = match self.active.as_ref() {
-            Some(Active::Viewing { viewer, .. }) => viewer.outbox(),
-            Some(Active::Hosting { host, .. }) => host.outbox(),
-            None => return Err("没有连接中的会话".into()),
-        };
-        static NEXT_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        crate::file_transfer::send_file(out, crate::file_transfer::progress_map(), path, id)
-    }
-
     /// 每帧调用：收事件、推进状态
     pub fn tick(&mut self, st: &mut State, ctx: &egui::Context) {
         // 看门狗：UI 参考帧间隔应当 < 100ms。超过 1 秒说明某一帧卡住了，
@@ -428,6 +476,7 @@ impl NetTask {
         self.ensure_lan(st);
         self.pump_lan(st);
         self.pump_answer(st);
+        self.pump_registration(st);
         self.pump_signal(st, ctx);
         self.pump_nat();
         self.pump_listener(st);
@@ -505,13 +554,6 @@ impl NetTask {
                     // 被控端自己核对密码：比对首页那串一次性密码，以及设置里的固定密码。
                     // 服务端只负责把密码原样转过来，无法冒充任何一方。
                     let ok = pwd_matches(st, &inc.pwd);
-                    crate::app::log_line(&format!(
-                        "收到 {} 的连接请求，密码 {}（收到 {} 字节，本机密码 {}）",
-                        inc.from_name,
-                        if ok { "正确" } else { "不正确" },
-                        inc.pwd.len(),
-                        st.pwd
-                    ));
                     self.pwd_ok = ok;
                     // 被控端也要留一份密码，用来派生端到端加密密钥
                     self.offer_pwd = inc.pwd.clone();
@@ -1513,6 +1555,34 @@ impl NetTask {
         // 后台的握手/拨号线程可能还在跑，句柄先扔掉，结果到了也没人认领
         self.host_hs_rx = None;
         self.connect_rx = None;
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::mpsc::TryRecvError;
+
+    #[test]
+    fn pending_registration_returns_before_ack_and_closes_when_superseded() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hello = Hello {
+            id: "local-test".into(), name: "test".into(), platform: Platform::current(),
+            version: "test".into(),
+        };
+        let attempt = SignalAttempt::start(
+            listener.local_addr().unwrap().to_string(), hello, egui::Context::default(),
+        ).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert!(matches!(attempt.result.try_recv(), Err(TryRecvError::Empty)));
+        drop(attempt);
+        // Drains the rest of Hello. EOF proves the cancelled worker closed its socket.
+        peer.read_to_end(&mut Vec::new()).unwrap();
     }
 }
 

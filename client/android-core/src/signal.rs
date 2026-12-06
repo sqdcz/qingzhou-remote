@@ -44,12 +44,35 @@ pub struct SignalClient {
     pub id: String,
 }
 
+// connect_timeout does not cover system DNS. Bound the lifecycle worker's wait
+// for a hostname, and allow at most one unresolved OS lookup across retries.
+fn dial_signal(addr: &str, timeout: Duration) -> Result<std::net::TcpStream, String> {
+    if let Ok(endpoint) = addr.parse::<std::net::SocketAddr>() {
+        return std::net::TcpStream::connect_timeout(&endpoint, timeout)
+            .map_err(|err| format!("连接 {addr} 失败：{err}"));
+    }
+    static RESOLVING: AtomicBool = AtomicBool::new(false);
+    if RESOLVING.swap(true, Ordering::AcqRel) {
+        return Err("仍在解析信令服务器地址".into());
+    }
+    let (tx, rx) = mpsc::channel();
+    let addr = addr.to_owned();
+    if let Err(err) = thread::Builder::new().name("qz-sig-dial".into()).spawn(move || {
+        let result = dial(&addr, timeout);
+        RESOLVING.store(false, Ordering::Release);
+        let _ = tx.send(result);
+    }) {
+        RESOLVING.store(false, Ordering::Release);
+        return Err(format!("信令线程启动失败：{err}"));
+    }
+    rx.recv_timeout(timeout).map_err(|_| "连接信令服务器超时".to_string())?
+}
+
 impl SignalClient {
-    /// 连上服务器并完成注册。同步进行，最多等 4 秒。
-    /// `ctx` 用于在异步事件到达时主动唤醒界面，避免靠高频轮询。
+    /// 后台完成拨号和注册，两个阶段分别最多等待 4 秒。
     pub fn connect(addr: &str, hello: Hello) -> Result<Self, String> {
         let t0 = Instant::now();
-        let stream = dial(addr, Duration::from_secs(4))?;
+        let stream = dial_signal(addr, Duration::from_secs(4))?;
         let mut conn = Conn::adopt(stream, Path::Unknown);
         let id = hello.id.clone();
         conn.send(&Msg::Hello(hello))?;

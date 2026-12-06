@@ -11,6 +11,8 @@ mod autostart;
 mod clipboard;
 mod file_transfer;
 mod fonts;
+#[cfg(windows)]
+mod graphics;
 mod identity;
 mod net;
 mod net_task;
@@ -57,17 +59,31 @@ fn show_info_box(msg: &str) {
 fn wake_existing_instance() -> bool {
     extern "system" {
         fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut std::ffi::c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut std::ffi::c_void, pid: *mut u32) -> u32;
+        fn AllowSetForegroundWindow(pid: u32) -> i32;
         fn PostMessageW(hwnd: *mut std::ffi::c_void, msg: u32, w: usize, l: isize) -> i32;
     }
-    const WM_QZ_ACTIVATE: u32 = 0x8000 + 1; // 与 tray.rs 保持一致
+    let class: Vec<u16> = "QingzhouTrayWindow\0".encode_utf16().collect();
     let title: Vec<u16> = "QINGZHOU_TRAY_WINDOW\0".encode_utf16().collect();
-    unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if hwnd.is_null() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        unsafe {
+            let hwnd = FindWindowW(class.as_ptr(), title.as_ptr());
+            if !hwnd.is_null() {
+                let mut pid = 0;
+                if GetWindowThreadProcessId(hwnd, &mut pid) != 0 {
+                    AllowSetForegroundWindow(pid);
+                    if PostMessageW(hwnd, crate::tray::WM_QZ_ACTIVATE, 0, 0) != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
             return false;
         }
-        // 找得到窗口就说明主进程还活着（托盘线程依附于它）
-        PostMessageW(hwnd, WM_QZ_ACTIVATE, 0, 0) != 0
+        // The first process acquires the mutex before creating its window.
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -100,6 +116,14 @@ fn install_hard_exit_fallback() {
 
 fn main() -> eframe::Result<()> {
     START.get_or_init(std::time::Instant::now);
+    #[cfg(windows)]
+    {
+        graphics::init();
+        if std::env::args_os().any(|a| a == "--graphics-selftest"
+            || a == "--graphics-compat-selftest") {
+            graphics::selftest();
+        }
+    }
 
     // `--tray`：开机自启时静默进托盘，不弹窗口。
     // 只有在托盘真的挂上之后才会隐藏（见 App::update），
@@ -202,7 +226,7 @@ fn main() -> eframe::Result<()> {
         #[cfg(target_os = "windows")]
         show_error_box(&format!(
             "界面初始化失败，通常是显卡驱动或 OpenGL 不可用。\n\n{e}\n\n\
-             可尝试：更新显卡驱动；或在设备管理器里开启硬件加速。\n\
+             请在本机桌面重试；如日志显示 Microsoft GDI Generic / OpenGL 1.1，请安装电脑或显卡厂商提供的对应驱动。\n\
              详细日志：%LOCALAPPDATA%\\轻舟远程\\启动日志.txt"
         ));
     }

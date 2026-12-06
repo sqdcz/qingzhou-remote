@@ -7,6 +7,8 @@ use crate::theme::{self, Palette, Theme};
 use crate::views::page_head;
 use crate::widgets::{self, button, card_ret, segmented, slider, switch, text, BtnKind};
 
+pub(crate) const UPDATES_URL: &str = concat!("http://120.220.76.234:81/?installed=", env!("CARGO_PKG_VERSION"), "#updates");
+
 pub fn show(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     page_head(ui, &pal, "设置", "本机偏好与安全选项");
@@ -34,6 +36,18 @@ pub fn show(ui: &mut Ui, st: &mut State) {
 
     section_title(ui, &pal, "安全");
     security(ui, st);
+    ui.add_space(14.0);
+
+    section_title(ui, &pal, "关于轻舟远程");
+    card_ret(ui, &pal, Margin::same(16), |ui| {
+        ui.label(format!("当前版本 {}", env!("CARGO_PKG_VERSION")));
+        ui.hyperlink_to("查看官方软件更新", UPDATES_URL);
+        ui.horizontal_wrapped(|ui| {
+            ui.hyperlink_to("官方网站", "http://120.220.76.234:81/");
+            ui.hyperlink_to("GitHub 仓库", "https://github.com/sqdcz/qingzhou-remote");
+            ui.hyperlink_to("哔哩哔哩", "https://space.bilibili.com/1219488529");
+        });
+    });
 }
 
 fn section_title(ui: &mut Ui, pal: &Palette, s: &str) {
@@ -241,7 +255,7 @@ fn server_group(ui: &mut Ui, st: &mut State) {
         }
         let (desc, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
         text(ui.painter(), pos2(desc.left(), desc.center().y), Align2::LEFT_CENTER,
-             "填中心服务器的 IP 或域名，只填 IP 时自动补 :21116；改完点保存并重连",
+             "输入信令服务器的 IP 或域名，自托管服务器默认端口为 21116",
              theme::FONT_SMALL, pal.text_tertiary);
         ui.add_space(6.0);
 
@@ -251,7 +265,7 @@ fn server_group(ui: &mut Ui, st: &mut State) {
             ui.add(
                 egui::TextEdit::singleline(&mut st.server_addr_edit)
                     .id(egui::Id::new("server-addr-input"))
-                    .hint_text("例如 1.2.3.4 或 rd.example.com")
+                    .hint_text(crate::net::DEFAULT_SIGNAL)
                     .desired_width(input_w)
                     .margin(Margin::symmetric(10, 8)),
             );
@@ -270,6 +284,11 @@ fn server_group(ui: &mut Ui, st: &mut State) {
                 st.server_busy_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
             }
         });
+
+        if ui.add_enabled(!st.server_busy, egui::Button::new("恢复官方服务器并重连")).clicked() {
+            st.server_addr_edit = crate::net::DEFAULT_SIGNAL.to_owned();
+            st.server_addr_apply = true;
+        }
 
         // 实际连的地址（含端口）。不论成功与否都显示目标地址，
         // 用户改完地址一眼能确认"确实换成新地址了"。

@@ -1,60 +1,91 @@
-//! 构建脚本：把图标 + 版本信息嵌进 Windows exe。
-//!
-//! 只在交叉/本地编译 Windows 目标时执行；其它平台直接返回，
-//! 不影响本机 Linux 回归。
-//!
-//! 为什么需要这一步：Rust 自己不会给 exe 加资源节，
-//! 没有 `.rsrc` 就表现为「资源管理器里是白纸图标、任务栏没有图标」。
-//! 做法与 `winres` 等 crate 相同：`windres` 把 .rc 编成 COFF 对象，再交给链接器。
+//! Embed the application icon and version information in Windows executables.
 
-use std::path::PathBuf;
-use std::process::Command;
+use std::{env, ffi::OsString, io::ErrorKind, path::{Path, PathBuf}, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=res/app.rc");
     println!("cargo:rerun-if-changed=res/qz.ico");
-
-    let target = std::env::var("TARGET").unwrap_or_default();
-    if !target.contains("windows") {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    let obj = out_dir.join("qz-resource.o");
-
-    // 目标三元组 → windres 的 --target 参数
-    let rc_target = if target.starts_with("x86_64") {
-        "pe-x86-64"
-    } else if target.starts_with("i686") || target.starts_with("i586") {
-        "pe-i386"
-    } else if target.starts_with("aarch64") {
-        "pe-aarch64-linux-gnu"
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("missing OUT_DIR"));
+    let mut compilers: Vec<OsString> = Vec::new();
+    let resource;
+    let args;
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Use the SDK tool from the Visual Studio developer prompt, or an explicit RC.
+        println!("cargo:rerun-if-env-changed=RC");
+        compilers.push(env::var_os("RC").unwrap_or_else(|| "rc.exe".into()));
+        resource = out.join("qz-resource.res");
+        args = vec!["/nologo", "/c65001", "/fo"];
     } else {
-        "pe-x86-64"
-    };
-
-    // 允许用环境变量覆盖，装在不同前缀的工具链也能用
-    let windres = std::env::var("WINDRES").unwrap_or_else(|_| {
-        let prefix = target.replace("-pc-windows-gnu", "-w64-mingw32");
-        format!("{prefix}-windres")
-    });
-
-    let status = Command::new(&windres)
-        .args(["--input", "res/app.rc", "--output"])
-        .arg(&obj)
-        .args(["--output-format=coff", &format!("--target={rc_target}")])
-        .status();
-
-    match status {
-        Ok(s) if s.success() => {
-            println!("cargo:rustc-link-arg={}", obj.display());
+        println!("cargo:rerun-if-env-changed=WINDRES");
+        let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("missing target architecture");
+        let (prefix, format) = match arch.as_str() {
+            "x86" => ("i686", "pe-i386"),
+            "x86_64" => ("x86_64", "pe-x86-64"),
+            "aarch64" => ("aarch64", "pe-aarch64-little"),
+            _ => panic!("unsupported Windows resource architecture: {arch}"),
+        };
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+            link_mingw_runtime(&out, prefix);
         }
-        Ok(s) => {
-            // 编不出来不能把整个构建打断：没有图标还能用，构建失败就没得用了
-            println!("cargo:warning=windres 退出码 {s}，exe 将不带图标");
+        if let Some(tool) = env::var_os("WINDRES") {
+            compilers.push(tool);
+        } else {
+            compilers.push(format!("{prefix}-w64-mingw32-windres").into());
+            compilers.push("windres".into());
         }
-        Err(e) => {
-            println!("cargo:warning=找不到 {windres}（{e}），exe 将不带图标");
+        resource = out.join("qz-resource.o");
+        args = vec!["--codepage=65001", "--output-format=coff", "--target", format, "--output"];
+    }
+
+    for compiler in &compilers {
+        // Both rc.exe and windres must be able to resolve the relative ICON entry.
+        match Command::new(compiler)
+            .current_dir("res")
+            .args(&args)
+            .arg(&resource)
+            .arg("app.rc")
+            .status()
+        {
+            Ok(status) if status.success() => {
+                println!("cargo:rustc-link-arg={}", resource.display());
+                return;
+            }
+            Ok(status) => panic!("{compiler:?} failed to compile res/app.rc ({status})"),
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => panic!("could not run {compiler:?}: {err}"),
         }
     }
+    panic!("no Windows resource compiler found: {compilers:?}. Set RC (MSVC) or WINDRES (MinGW) to the compiler path");
+}
+
+// OpenH264's cc build requests -lstdc++. rustc inserts -Bdynamic before that
+// request, so -static-libstdc++ alone can still select libstdc++.dll.a.
+fn link_mingw_runtime(out: &Path, prefix: &str) {
+    let target = env::var("TARGET").expect("missing target");
+    let cxx_keys = [format!("CXX_{target}"), format!("CXX_{}", target.replace('-', "_")), "TARGET_CXX".into(), "CXX".into()];
+    for key in &cxx_keys {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    let compilers = match cxx_keys.iter().find_map(env::var_os) {
+        Some(cxx) => vec![cxx],
+        None => vec![format!("{prefix}-w64-mingw32-g++").into(), "g++".into()],
+    };
+    for compiler in &compilers {
+        let Ok(result) = Command::new(compiler).arg("-print-file-name=libstdc++.a").output() else {
+            continue;
+        };
+        let path = PathBuf::from(String::from_utf8_lossy(&result.stdout).trim());
+        if result.status.success() && path.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
+            std::fs::copy(&path, out.join("libstdc++.a")).expect("copy static MinGW C++ runtime");
+            println!("cargo:rustc-link-search=native={}", out.display());
+            println!("cargo:rustc-link-arg=-static");
+            return;
+        }
+    }
+    panic!("could not locate libstdc++.a with {compilers:?}; set CXX to the MinGW C++ compiler");
 }

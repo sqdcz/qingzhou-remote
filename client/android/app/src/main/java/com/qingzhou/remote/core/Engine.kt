@@ -1,7 +1,11 @@
 package com.qingzhou.remote.core
 
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -38,8 +42,8 @@ class Engine private constructor() {
     var codecPreference: Int = 0
     private val main = Handler(Looper.getMainLooper())
 
-    private val _events = MutableStateFlow<Event?>(null)
-    val events: StateFlow<Event?> = _events
+    private val _events = MutableSharedFlow<Event>(extraBufferCapacity = 128, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    val events: SharedFlow<Event> = _events
 
     private val _online = MutableStateFlow(false)
     val online: StateFlow<Boolean> = _online
@@ -56,8 +60,15 @@ class Engine private constructor() {
     private val _stats = MutableStateFlow(Triple(0f, 0, 0))
     val stats: StateFlow<Triple<Float, Int, Int>> = _stats
 
-    private var poller: Thread? = null
-    @Volatile private var running = false
+    private data class Registration(val server: String, val id: String, val name: String)
+    private val worker = Handler(HandlerThread("qz-engine").apply { start() }.looper)
+    // Only the worker changes the native registration or polls it.
+    // Posted events are delivered only for the same registration generation.
+    @Volatile private var generation = 0L
+    private var registration: Registration? = null
+    @Volatile private var desired: Registration? = null
+    private val _startedServer = MutableStateFlow<String?>(null)
+    val startedServer: StateFlow<String?> = _startedServer
 
     @Synchronized
     fun handle(): Long {
@@ -65,24 +76,44 @@ class Engine private constructor() {
         return h
     }
 
+    // Both callers (Activity and foreground service) request registration on main.
     fun start(server: String, id: String, name: String) {
-        // 允许空服务器：局域网发现与手动 IP 直连不依赖信令。
         NativeBridge.nativeSetCodecPref(handle(), codecPreference)
-        NativeBridge.nativeStart(handle(), server, id, name)
-        startPoller()
+        val requested = Registration(server, id, name)
+        if (desired == requested) return
+        desired = requested
+        _startedServer.value = null
+        worker.removeCallbacks(reconfigure)
+        worker.post(reconfigure)
     }
 
-    fun stop() {
+    private val reconfigure = Runnable {
+        val requested = desired ?: return@Runnable
+        if (registration != requested) {
+            if (registration != null) stopRegistration()
+            NativeBridge.nativeStart(handle(), requested.server, requested.id, requested.name)
+            registration = requested
+            poll.run()
+        }
+        main.post { if (desired == requested) _startedServer.value = requested.server }
+    }
+
+    private fun stopRegistration() {
+        generation++
+        worker.removeCallbacks(poll)
         NativeBridge.nativeStop(handle())
+        registration = null
         _online.value = false
         _inSession.value = false
-        stopPoller()
     }
 
-    fun connect(peerId: String, pwd: String): Long =
-        NativeBridge.nativeConnect(handle(), peerId, pwd)
+    fun connect(peerId: String, pwd: String) {
+        worker.post { NativeBridge.nativeConnect(handle(), peerId, pwd) }
+    }
 
-    fun disconnect() = NativeBridge.nativeDisconnect(handle())
+    fun disconnect() {
+        worker.post { NativeBridge.nativeDisconnect(handle()) }
+    }
 
     fun control(what: Int) = NativeBridge.nativeControl(handle(), what)
 
@@ -111,44 +142,24 @@ class Engine private constructor() {
     /**
      * 事件轮询。
      *
-     * 用独立线程而不是 Handler.postDelayed：轮询间隔只有 16ms，
-     * 放在主线程消息队列里会被触摸事件插队，抖动很明显。
+     * 同一个后台 Handler 负责注册和轮询，避免切换服务器时两者重叠。
      */
-    private fun startPoller() {
-        if (running) return
-        running = true
-        poller = Thread({
-            while (running) {
-                val json = try {
-                    NativeBridge.nativePoll(handle())
-                } catch (t: Throwable) {
-                    null
-                }
-                if (!json.isNullOrEmpty()) {
-                    val list = Json.parseEvents(json)
-                    if (list.isNotEmpty()) {
-                        main.post { list.forEach(::apply) }
-                    }
-                }
-                // 16ms 对事件够用；真正的画面帧不在这里取
-                try {
-                    Thread.sleep(16)
-                } catch (_: InterruptedException) {
-                    return@Thread
+    private val poll = object : Runnable {
+        override fun run() {
+            val token = generation
+            val source = registration
+            val json = runCatching { NativeBridge.nativePoll(handle()) }.getOrNull()
+            if (!json.isNullOrEmpty()) {
+                val list = Json.parseEvents(json)
+                if (list.isNotEmpty()) main.post {
+                    if (token == generation && source == desired) list.forEach(::apply)
                 }
             }
-        }, "qz-poll").apply { isDaemon = true }
-        poller?.start()
-    }
-
-    private fun stopPoller() {
-        running = false
-        poller?.interrupt()
-        poller = null
+            worker.postDelayed(this, 16)
+        }
     }
 
     private fun apply(e: Event) {
-        _events.value = e
         when (e) {
             is Event.Online -> _online.value = true
             is Event.Offline -> {
@@ -170,6 +181,7 @@ class Engine private constructor() {
             }
             else -> {}
         }
+        _events.tryEmit(e)
     }
 
     companion object {

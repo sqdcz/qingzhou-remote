@@ -192,7 +192,7 @@ mod imp {
    Windows：ConPTY
    ========================================================================== */
 
-#[cfg(windows)]
+#[cfg(all(windows, not(target_vendor = "win7")))]
 mod imp {
     use std::ffi::c_void;
     use std::fs::File;
@@ -442,11 +442,23 @@ pub struct Terminal {
     writer_fd: std::os::unix::io::RawFd,
     #[cfg(unix)]
     writer: std::sync::Arc<std::fs::File>,
-    #[cfg(windows)]
+    #[cfg(all(windows, not(target_vendor = "win7")))]
     inner: std::sync::Arc<std::sync::Mutex<imp::Pty>>,
     pub shell: String,
 }
 
+#[cfg(target_vendor = "win7")]
+impl Terminal {
+    pub fn start<F, G>(_shell: String, _cols: u16, _rows: u16, _stop: Arc<AtomicBool>, _output: F, _close: G) -> Result<Self, String>
+    where F: Fn(TerminalMsg) + Send + 'static, G: Fn(String) + Send + 'static {
+        Err("Windows 7 不支持 ConPTY 远程终端".into())
+    }
+    pub fn write(&self, _: &[u8]) -> Result<(), String> { Err("终端不可用".into()) }
+    pub fn resize(&self, _: u16, _: u16) {}
+    pub fn close(&self) {}
+}
+
+#[cfg(not(target_vendor = "win7"))]
 impl Terminal {
     /// 起终端，输出的每一段交给 `on_output`，关闭时交给 `on_close`
     pub fn start<F, G>(

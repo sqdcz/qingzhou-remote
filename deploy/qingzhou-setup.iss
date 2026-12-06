@@ -1,4 +1,4 @@
-; 轻舟远程 · Windows 安装包（Inno Setup 6）
+﻿; 轻舟远程 · Windows 安装包（Inno Setup 6）
 ;
 ; 这是编译脚本，不是安装包本体。两条分发路线：
 ;   A. 绿色版：deploy\windows\qingzhou-native.exe 已交叉编译好，拷到 Windows 双击即用，无需安装。
@@ -15,7 +15,7 @@
 
 #define MyAppName "轻舟远程"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.0.1-beta.2"
 #endif
 #ifndef MyAppPublisher
   #define MyAppPublisher "轻舟远程开源社区"
@@ -24,8 +24,10 @@
   #define MyAppURL "https://github.com/your-org/qingzhou-remote"
 #endif
 #ifndef BinPath
-  #define BinPath "..\\client\\native\\target\\release\\qingzhou-native.exe"
+  #define BinPath "..\client\native\target\release\qingzhou-native.exe"
 #endif
+
+#define IconPath "..\client\native\res\qz.ico"
 
 [Setup]
 AppId={{A7E3C2B1-5D6F-4E8A-9C31-72F4B0D5E6A8}
@@ -37,7 +39,8 @@ AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
-UninstallDisplayIcon={app}\qingzhou-native.exe
+SetupIconFile={#IconPath}
+UninstallDisplayIcon={app}\qz.ico
 OutputDir=output
 OutputBaseFilename=qingzhou-remote-{#MyAppVersion}-setup
 Compression=lzma2/max
@@ -51,7 +54,9 @@ DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
 
 [Languages]
+#if FileExists(AddBackslash(CompilerPath) + "Languages\ChineseSimplified.isl")
 Name: "chinese"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+#endif
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
@@ -60,13 +65,14 @@ Name: "startup"; Description: "开机自动启动"; GroupDescription: "附加任
 
 [Files]
 Source: "{#BinPath}"; DestDir: "{app}"; DestName: "qingzhou-native.exe"; Flags: ignoreversion
+Source: "{#IconPath}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\qingzhou-native.exe"
-Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\qingzhou-native.exe"; Tasks: desktopicon
+Name: "{group}\{#MyAppName}"; Filename: "{app}\qingzhou-native.exe"; IconFilename: "{app}\qz.ico"
+Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"; IconFilename: "{app}\qz.ico"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\qingzhou-native.exe"; IconFilename: "{app}\qz.ico"; Tasks: desktopicon
 
 [Registry]
 ; 开机自启写 Run 键（Tasks: startup 勾选时）

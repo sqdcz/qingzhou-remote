@@ -1,0 +1,56 @@
+--- a/src/native/glow_integration.rs
++++ b/src/native/glow_integration.rs
+@@ -1008,23 +1008,32 @@
+ 
+-        let gl_context_result = unsafe {
+-            profiling::scope!("create_context");
+-            gl_config
+-                .display()
+-                .create_context(&gl_config, &context_attributes)
+-        };
+-
+-        let gl_context = match gl_context_result {
+-            Ok(it) => it,
+-            Err(err) => {
+-                log::warn!("Failed to create context using default context attributes {context_attributes:?} due to error: {err}");
+-                log::debug!(
+-                    "Retrying with fallback context attributes: {fallback_context_attributes:?}"
+-                );
+-                unsafe {
+-                    gl_config
+-                        .display()
+-                        .create_context(&gl_config, &fallback_context_attributes)?
+-                }
+-            }
+-        };
++        // The Intel Sandy Bridge Windows ICD can expose desktop GL 2.1/3.1
++        // without a 3.3 core profile or the WGL ES profile extension.
++        let compat_attributes = glutin::context::ContextAttributesBuilder::new()
++            .with_context_api(glutin::context::ContextApi::OpenGl(Some(
++                glutin::context::Version::new(2, 1),
++            )))
++            .build(glutin_raw_window_handle);
++        let compat_only = std::env::args_os().any(|arg| arg == "--graphics-compat-selftest");
++        let requests = [
++            ("default desktop", &context_attributes),
++            ("desktop GL 2.1 compatibility", &compat_attributes),
++            ("OpenGL ES", &fallback_context_attributes),
++        ];
++        let attempts = if compat_only { &requests[1..2] } else { &requests[..] };
++        let mut attempts = attempts.iter().peekable();
++        let gl_context = loop {
++            let (name, attrs) = attempts.next().expect("at least one context request");
++            match unsafe { gl_display.create_context(&gl_config, attrs) } {
++                Ok(context) => {
++                    log::info!("WGL context selected: {name}");
++                    break context;
++                }
++                Err(err) => {
++                    log::warn!("WGL context request failed: {name}: {err}");
++                    if attempts.peek().is_none() {
++                        return Err(err.into());
++                    }
++                }
++            }
++        };
+         let not_current_gl_context = Some(gl_context);

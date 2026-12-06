@@ -55,6 +55,9 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.activity.compose.BackHandler
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -97,6 +100,8 @@ private val BrandDark = Color(0xFF1A45D8)
 private fun scheme(dark: Boolean) = if (dark) {
     darkColorScheme(
         primary = Brand,
+        primaryContainer = Color(0xFF183456),
+        onPrimaryContainer = Color(0xFFD8E9FF),
         background = Color(0xFF0E1014),
         surface = Color(0xFF171A21),
         onSurface = Color(0xFFE8EAF0),
@@ -104,6 +109,8 @@ private fun scheme(dark: Boolean) = if (dark) {
 } else {
     lightColorScheme(
         primary = Brand,
+        primaryContainer = Color(0xFFE0EBFF),
+        onPrimaryContainer = Color(0xFF122D55),
         background = Color(0xFFF5F7FB),
         surface = Color.White,
         onSurface = Color(0xFF1A1D24),
@@ -131,63 +138,62 @@ private fun Root() {
     var server by remember { mutableStateOf(prefs.server) }
     var peer by remember { mutableStateOf(prefs.lastPeer) }
     var pwd by remember { mutableStateOf(prefs.lastPwd) }
-    var inSession by remember { mutableStateOf(false) }
+    val inSession by engine.inSession.collectAsStateWithLifecycle()
     var connecting by remember { mutableStateOf<String?>(null) }
-    var showSettings by remember { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
     var showKeyboard by remember { mutableStateOf(false) }
     var secondaryOn by remember { mutableStateOf(false) }
-    var lanDevices by remember { mutableStateOf(engine.lanDevices.value) }
-
-    // 局域网设备列表是 StateFlow，用轻量轮询驱动 Compose 重组。
-    LaunchedEffect(Unit) {
-        while (true) {
-            lanDevices = engine.lanDevices.value
-            delay(500)
-        }
-    }
+    val lanDevices by engine.lanDevices.collectAsStateWithLifecycle()
+    val online by engine.online.collectAsStateWithLifecycle()
+    BackHandler(enabled = showSettings && !inSession) { showSettings = false }
 
     // 首次进入：服务器地址和 ID 都从本地读，自动上线
-    LaunchedEffect(Unit) {
-        if (server.isBlank()) {
-            server = "127.0.0.1:21116"
-            prefs.server = server
-        }
+    val startedServer by engine.startedServer.collectAsStateWithLifecycle()
+    var preparedServer by remember { mutableStateOf<String?>(null) }
+    val starting = preparedServer != server || startedServer != server
+    LaunchedEffect(server) {
+        preparedServer = null
+        connecting = null
         // 接收文件落到 App 自己的外部目录，不需要存储权限，卸载时随之清理
-        val dl = File(ctx.getExternalFilesDir(null), "Downloads").apply { mkdirs() }
-        engine.setDownloadDir(dl.absolutePath)
+        withContext(Dispatchers.IO) {
+            val dl = File(ctx.getExternalFilesDir(null), "Downloads").apply { mkdirs() }
+            engine.setDownloadDir(dl.absolutePath)
+        }
         engine.codecPreference = prefs.codecPref
         engine.start(server, prefs.deviceId, prefs.deviceName)
+        preparedServer = server
     }
 
     // 事件 → 界面
     LaunchedEffect(Unit) {
+        fun notify(message: String) {
+            scope.launch { snack.showSnackbar(message) }
+        }
         engine.events.collect { e ->
             when (e) {
-                is Event.Online -> snack.showSnackbar("已连上服务器")
-                is Event.Offline -> snack.showSnackbar("服务器断开：${e.reason}（${e.retry} 秒后重试）")
+                is Event.Online -> notify("已连上服务器")
+                is Event.Offline -> notify("服务器断开：${e.reason}（${e.retry} 秒后重试）")
                 is Event.Connecting -> connecting = e.stage
                 is Event.Failed -> {
                     connecting = null
-                    snack.showSnackbar(e.reason)
+                    notify(e.reason)
                 }
                 is Event.Connected -> {
                     connecting = null
-                    inSession = true
-                    snack.showSnackbar("已连接 · ${e.path}")
+                    notify("已连接 · ${e.path}")
                 }
                 is Event.Ended -> {
-                    inSession = false
                     secondaryOn = false
                     connecting = null
-                    snack.showSnackbar(e.reason)
+                    notify(e.reason)
                 }
-                is Event.IncomingRejected -> snack.showSnackbar("${e.from} 想连你，手机版暂不支持被控")
-                is Event.FileBegin -> snack.showSnackbar(
+                is Event.IncomingRejected -> notify("${e.from} 想连你，手机版暂不支持被控")
+                is Event.FileBegin -> notify(
                     if (e.dir == "up") "正在发送 ${e.name}" else "正在接收 ${e.name}"
                 )
                 is Event.FileDone -> {
                     if (e.dir == "up") {
-                        snack.showSnackbar("已发送 ${e.name}")
+                        notify("已发送 ${e.name}")
                     } else {
                         // 收到的文件先落在 App 私有目录，这里搬到系统「下载」。
                         // 搬完之后用户在任何文件管理器里都能直接看到，不用再翻 Android/data。
@@ -215,8 +221,8 @@ private fun Root() {
                         }
                     }
                 }
-                is Event.FileFailed -> snack.showSnackbar("文件传输失败：${e.reason}")
-                is Event.Clipboard -> snack.showSnackbar("对方剪贴板：${e.text.take(40)}")
+                is Event.FileFailed -> notify("文件传输失败：${e.reason}")
+                is Event.Clipboard -> notify("对方剪贴板：${e.text.take(40)}")
                 else -> {}
             }
         }
@@ -232,10 +238,7 @@ private fun Root() {
             if (inSession) {
                 SessionScreen(
                     snack = snack,
-                    onBack = {
-                        engine.disconnect()
-                        inSession = false
-                    },
+                    onBack = { engine.disconnect() },
                     onKeyboard = { showKeyboard = true },
                     secondaryOn = secondaryOn,
                     onToggleSecondary = { view ->
@@ -251,16 +254,25 @@ private fun Root() {
                         }
                     },
                 )
+            } else if (showSettings) {
+                SettingsScreen(
+                    prefs = prefs,
+                    server = server,
+                    onClose = { showSettings = false },
+                    serverReady = !starting,
+                    onSelectServer = { selected ->
+                        if (selected != server) {
+                            prefs.selectServer(selected)
+                            server = selected
+                        }
+                    },
+                )
             } else {
                 HomeScreen(
                     deviceId = prefs.deviceId,
-                    online = engine.online.value,
+                    online = online,
                     lanDevices = lanDevices,
                     server = server,
-                    onServerChange = {
-                        server = it
-                        prefs.server = it
-                    },
                     peer = peer,
                     onPeerChange = {
                         peer = it
@@ -271,15 +283,14 @@ private fun Root() {
                         pwd = it
                         prefs.lastPwd = it
                     },
-                    connecting = connecting,
+                    connecting = if (starting) "正在连接服务器" else connecting,
                     onConnect = {
                         val target = peer.trim()
                         val lanDirect = target.contains(':')
                         if (target.isBlank() || (!lanDirect && server.isBlank())) {
                             scope.launch { snack.showSnackbar(if (lanDirect) "请填写局域网 IP:端口" else "请先填服务器地址") }
                         } else {
-                            prefs.server = server
-                            engine.start(server, prefs.deviceId, prefs.deviceName)
+                            connecting = "正在连接设备"
                             engine.connect(target, pwd)
                         }
                     },
@@ -287,13 +298,6 @@ private fun Root() {
                 )
             }
         }
-    }
-
-    if (showSettings) {
-        SettingsDialog(
-            prefs = prefs,
-            onClose = { showSettings = false },
-        )
     }
 
     if (showKeyboard) {
@@ -315,7 +319,6 @@ private fun HomeScreen(
     online: Boolean,
     lanDevices: List<Event.LanDevice>,
     server: String,
-    onServerChange: (String) -> Unit,
     peer: String,
     onPeerChange: (String) -> Unit,
     pwd: String,
@@ -347,54 +350,7 @@ private fun HomeScreen(
             StatusChip(online)
             Spacer(Modifier.weight(1f))
             IconButton(onClick = onOpenSettings) {
-                Icon(Icons.Default.Settings, contentDescription = "设置", tint = Color(0xFF6B7280))
-            }
-        }
-
-        // ── 本机设备卡片：ID 是这台机器的"电话号码"，放最大 ──────────
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Brand.copy(alpha = 0.08f)),
-            shape = RoundedCornerShape(16.dp),
-        ) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("本机 ID", fontSize = 12.sp, color = Color(0xFF6B7280))
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        if (online) "可被连接" else "等待上线",
-                        fontSize = 11.sp,
-                        color = if (online) Color(0xFF18A058) else Color(0xFF9AA0AC),
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        deviceId,
-                        fontSize = 32.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        color = Brand,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = Brand,
-                        modifier = Modifier.clickable {
-                            clip.setText(AnnotatedString(deviceId))
-                        },
-                    ) {
-                        Text(
-                            "复制",
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        )
-                    }
-                }
-                Text(
-                    "把这个 ID 告诉对方，对方就能看到并控制这台设备",
-                    fontSize = 11.sp,
-                    color = Color(0xFF8A90A0),
-                )
+                Icon(Icons.Default.Settings, contentDescription = "设置", tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
 
@@ -404,15 +360,15 @@ private fun HomeScreen(
             shape = RoundedCornerShape(16.dp),
         ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("连接其他设备", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text("连接电脑", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
 
                 OutlinedTextField(
                     value = peer,
-                    onValueChange = { v -> onPeerChange(v.filter { it.isDigit() }.take(9)) },
-                    label = { Text("对方 ID 或局域网 IP:端口") },
-                    placeholder = { Text("9 位 ID 或 192.168.1.24:21118") },
+                    onValueChange = { v -> onPeerChange(v.trim().take(255)) },
+                    label = { Text("对方设备 ID 或局域网地址") },
+                    placeholder = { Text("9 位设备 ID 或 IP:端口") },
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
@@ -430,18 +386,18 @@ private fun HomeScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Brand)
                         Spacer(Modifier.width(10.dp))
-                        Text(connecting, fontSize = 12.sp, color = Color(0xFF6B7280))
+                        Text(connecting, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
 
                 Button(
                     onClick = onConnect,
-                    enabled = connecting == null && peer.length >= 6,
+                    enabled = connecting == null && (peer.matches(Regex("[0-9]{9}")) || serverEndpoint(peer, requirePort = true) != null),
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Brand),
                 ) {
-                    Text(if (connecting == null) "开始远控" else "连接中…", fontSize = 15.sp)
+                    Text(if (connecting == null) "连接设备" else "连接中…", fontSize = 15.sp)
                 }
             }
         }
@@ -480,7 +436,6 @@ private fun HomeScreen(
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth().clickable {
                         onPeerChange(d.addr)
-                        onPwdChange(pwd)
                     },
                 ) {
                     Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -496,30 +451,23 @@ private fun HomeScreen(
             }
         }
 
-        // 服务器地址折到最下面：改了才用得上，平时不该占注意力
-        Card(
-            colors = CardDefaults.cardColors(containerColor = surface),
-            shape = RoundedCornerShape(16.dp),
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
         ) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("服务器", fontSize = 12.sp, color = Color(0xFF8A90A0))
-                OutlinedTextField(
-                    value = server,
-                    onValueChange = onServerChange,
-                    singleLine = true,
-                    placeholder = { Text("1.2.3.4:21116") },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+            Row(Modifier.fillMaxWidth().padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("本机 ID", style = MaterialTheme.typography.labelMedium)
+                    Text(deviceId.chunked(3).joinToString(" "), style = MaterialTheme.typography.titleLarge,
+                        fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                    Text(if (server == Prefs.OFFICIAL_SERVER) "官方服务器" else "自定义服务器",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                IconButton(onClick = { clip.setText(AnnotatedString(deviceId)) }) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = "复制本机 ID")
+                }
             }
         }
-
-        Text(
-            "手机是主控端：可以看电脑、操作电脑。电脑端需要运行轻舟远程，并连同一台服务器。",
-            fontSize = 11.sp,
-            color = Color(0xFF9AA0AC),
-            lineHeight = 16.sp,
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
-        )
     }
 }
 
@@ -550,54 +498,6 @@ private fun StatusChip(online: Boolean) {
             )
         }
     }
-}
-
-/* ------------------------------- 会话 ------------------------------- */
-
-@OptIn(ExperimentalMaterial3Api::class)
-
-/* ------------------------------- 对话框 ------------------------------- */
-
-@Composable
-private fun SettingsDialog(prefs: Prefs, onClose: () -> Unit) {
-    val ctx = LocalContext.current
-    var autostart by remember { mutableStateOf(prefs.autostart) }
-
-    AlertDialog(
-        onDismissRequest = onClose,
-        title = { Text("设置") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("开机自启", fontSize = 14.sp)
-                        Text(
-                            "开机后在后台保持在线，打开即连",
-                            fontSize = 11.sp,
-                            color = Color(0xFF8A90A0),
-                        )
-                    }
-                    Switch(
-                        checked = autostart,
-                        onCheckedChange = { v ->
-                            autostart = v
-                            prefs.autostart = v
-                            BootHelper.setEnabled(ctx, v)
-                        },
-                    )
-                }
-                Text("设备名：${prefs.deviceName}", fontSize = 12.sp, color = Color(0xFF8A90A0))
-                Text("版本 1.0.0", fontSize = 12.sp, color = Color(0xFF8A90A0))
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onClose) { Text("关闭") }
-        },
-    )
 }
 
 @Composable

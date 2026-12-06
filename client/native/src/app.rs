@@ -387,6 +387,7 @@ pub struct Transfer {
     pub detail: String,
     pub progress: f32,
     pub done: bool,
+    pub failed: bool,
 }
 
 /// 连接前的密码确认
@@ -580,13 +581,11 @@ impl App {
     /// 窗口如果处于**最小化**状态，Visible 是空操作，用户看不出任何变化。
     /// 必须先 `Minimized(false)`，再加上 `Focus` 与 `Raise`。
     fn show_main_window(&mut self, ctx: &egui::Context, from: &str) {
+        self.hide_at = None;
+        self.start_hidden = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        // Windows 有前台锁定：非前台进程的 SetForegroundWindow 会被忽略，
-        // 表现就是"托盘点了没反应"。这里用置顶再取消的方式绕过。
-        #[cfg(target_os = "windows")]
-        crate::platform::force_foreground();
         // 叫窗口出来的时候不自动解锁：锁定是用户主动设的保护，不能被绕过。
         log_line(&format!("显示主界面（来源：{from}）"));
     }
@@ -629,6 +628,8 @@ impl App {
         }
         // 托盘：关闭窗口只是隐藏，右键菜单可显示/锁定/退出。
         // 把 egui Context 交给托盘线程，点图标时能主动唤醒隐藏的主窗口。
+        #[cfg(windows)]
+        crate::tray::attach_window(cc);
         crate::tray::attach_context(cc.egui_ctx.clone());
         crate::tray::init();
         App {
@@ -699,7 +700,7 @@ impl eframe::App for App {
                 }
                 crate::tray::TrayAction::Update => {
                     self.show_main_window(ctx, "托盘更新");
-                    self.st.toast(format!("当前版本 {}，已是最新", env!("CARGO_PKG_VERSION")));
+                    ctx.open_url(egui::OpenUrl::new_tab(crate::views::settings::UPDATES_URL));
                 }
                 crate::tray::TrayAction::Quit => {
                     log_line("托盘「退出」");
@@ -744,15 +745,12 @@ impl eframe::App for App {
             }
         }
 
-        // 会话进行中时，Windows 文件管理器把文件拖进窗口任意位置即发送。
-        // egui 已经把文件路径放进 raw.dropped_files；这里先于各页面消费，避免重复发送。
-        if self.st.session.is_some() {
-            let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter()
-                .filter_map(|f| f.path.clone()).collect());
-            for path in dropped {
-                match self.net.send_file(path.clone()) {
-                    Ok(()) => self.st.toast(format!("开始发送 {}", path.file_name().unwrap_or_default().to_string_lossy())),
-                    Err(e) => self.st.toast(format!("发送失败：{e}")),
+        // 文件传输页和会话窗口共用一次拖放事件和同一套传输 ID。
+        if self.st.session.is_some() || self.st.view == View::Transfer {
+            let files = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+            for file in files {
+                if let Some(path) = file.path {
+                    crate::views::transfer::send_path(&mut self.st, path);
                 }
             }
         }
@@ -781,7 +779,8 @@ impl eframe::App for App {
             let mut addr = self.st.server_addr_edit.trim().to_string();
             // 只填了 IP 时补默认端口，用户不用记端口号
             if !addr.is_empty() && !addr.contains(':') {
-                addr.push_str(":21116");
+                let port = if addr == "120.220.76.234" { ":29964" } else { ":21116" };
+                addr.push_str(port);
             }
             if addr.is_empty() {
                 self.st.toast("服务器地址不能为空");
@@ -798,7 +797,7 @@ impl eframe::App for App {
                     Some(Instant::now() + std::time::Duration::from_secs(8));
                 self.net.signal_addr = addr.clone();
                 self.net.reconnect_signal(&mut self.st, ctx);
-                log_line(&format!("信令服务器改为 {addr}，已重连"));
+                log_line(&format!("信令服务器改为 {addr}，正在重连"));
             }
         }
 
@@ -1235,7 +1234,7 @@ fn brand(ui: &mut Ui, pal: &Palette, st: &State) {
     );
 
     // 版本号靠右
-    text(p, pos2(rect.right() - 14.0, rect.center().y), Align2::RIGHT_CENTER, "1.0.0", theme::FONT_TINY, pal.text_tertiary);
+    text(p, pos2(rect.right() - 14.0, rect.center().y), Align2::RIGHT_CENTER, env!("CARGO_PKG_VERSION"), theme::FONT_TINY, pal.text_tertiary);
 
     let _ = st;
 }

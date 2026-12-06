@@ -13,7 +13,7 @@
    不能只 sleep 一下就 process::exit；
 5. exe 必须真的带 .rsrc（图标嵌进去了）。
 
-用法：python3 scripts/tray-guard.py
+用法：python3 scripts/tray-guard.py [待验证的客户端 exe 路径]
 """
 import os
 import re
@@ -23,7 +23,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TRAY = os.path.join(ROOT, "client/native/src/tray.rs")
 CARGO = os.path.join(ROOT, "client/native/Cargo.toml")
-EXE = os.path.join(ROOT, "client/native/target/x86_64-pc-windows-gnu/release/qingzhou-native.exe")
+EXE = sys.argv[1] if len(sys.argv) == 2 else os.path.join(ROOT, "client/native/target/x86_64-pc-windows-gnu/release/qingzhou-native.exe")
 
 RESULTS = []
 

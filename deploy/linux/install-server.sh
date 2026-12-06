@@ -18,6 +18,9 @@ PUBLIC_HOST="${QZOJ_PUBLIC:-}"
 die() { echo "错误：$*" >&2; exit 1; }
 
 [[ $EUID -eq 0 ]] || die "请用 sudo 运行"
+for existing in "$DIR/server.env" "$DIR/qzoj-server" "$DIR/data/qzoj.db" "/etc/systemd/system/$SVC.service"; do
+  [[ ! -e "$existing" && ! -L "$existing" ]] || die "已存在部署文件 $existing。请使用 upgrade-server.py 升级，保留原配置。"
+done
 [[ -f "$BIN_SRC" ]] || die "找不到服务端二进制：$BIN_SRC（把 qzoj-server 放在同目录，或作为第一个参数传路径）"
 
 # —— 0. 架构校验 ——

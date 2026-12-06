@@ -352,61 +352,6 @@ pub fn display_count() -> u8 {
     if count == 0 { 1 } else { count }
 }
 
-/// 把主窗口强行提到最前（托盘点了「显示主界面」时用）。
-///
-/// 为什么单靠 egui 的 `ViewportCommand::Focus` 不够：
-/// Windows 有前台锁定规则——不是当前前台的进程调用 `SetForegroundWindow`
-/// 会被系统忽略，任务栏按钮闪一下但窗口不上来。用户看到的就是"点了没反应"。
-///
-/// 这里的组合拳是标准做法：
-///   1. 最小化就先 `ShowWindow(SW_RESTORE)`
-///   2. `SetWindowPos` 置顶再取消置顶，绕过前台锁
-///   3. 最后 `SetForegroundWindow` 拿焦点
-pub fn force_foreground() {
-    use std::ffi::c_void;
-
-    type HWND = *mut c_void;
-    const SW_RESTORE: i32 = 9;
-    const SWP_NOSIZE: u32 = 0x0001;
-    const SWP_NOMOVE: u32 = 0x0002;
-    const SWP_NOACTIVATE: u32 = 0x0010;
-    const HWND_TOPMOST: HWND = -1isize as HWND;
-    const HWND_NOTOPMOST: HWND = -2isize as HWND;
-
-    extern "system" {
-        fn FindWindowW(class: *const u16, title: *const u16) -> HWND;
-        fn IsIconic(hwnd: HWND) -> i32;
-        fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
-        fn SetForegroundWindow(hwnd: HWND) -> i32;
-        fn SetWindowPos(
-            hwnd: HWND,
-            insert_after: HWND,
-            x: i32,
-            y: i32,
-            cx: i32,
-            cy: i32,
-            flags: u32,
-        ) -> i32;
-    }
-
-    let title: Vec<u16> = "轻舟远程\0".encode_utf16().collect();
-    unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if hwnd.is_null() {
-            return;
-        }
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-        SetForegroundWindow(hwnd);
-        // 有些系统上焦点还是抢不过来，补一次带激活的置顶
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    }
-}
-
 /// 把本进程的窗口从屏幕采集里排除掉。
 ///
 /// 不这样做会出一个很难看的问题：被控端一旦开始共享，界面会切到一块

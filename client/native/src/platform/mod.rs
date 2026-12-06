@@ -53,14 +53,6 @@ pub trait Injector: Send {
     fn backend(&self) -> &'static str;
 }
 
-/// 把主窗口强行提到最前。非 Windows 是空实现（X11/Wayland 的 Focus 够用）。
-pub fn force_foreground() {
-    #[cfg(target_os = "windows")]
-    {
-        win::force_foreground();
-    }
-}
-
 /// 拉起本机终端程序，让它直接连 `127.0.0.1:port`。
 ///
 /// 为什么不在 egui 里自绘终端：vim / htop / ssh 需要完整的 ANSI 解析和光标控制，

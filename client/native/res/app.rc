@@ -9,8 +9,8 @@
 1 ICON "qz.ico"
 
 1 VERSIONINFO
-FILEVERSION     1,0,0,0
-PRODUCTVERSION  1,0,0,0
+FILEVERSION     1,0,1,2
+PRODUCTVERSION  1,0,1,2
 FILEOS          0x40004L
 FILETYPE        0x1L
 BEGIN
@@ -20,11 +20,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "轻舟远程"
             VALUE "FileDescription",  "轻舟远程客户端"
-            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "FileVersion",      "1.0.1-beta.2"
             VALUE "InternalName",     "qingzhou-native"
             VALUE "OriginalFilename", "qingzhou-native.exe"
             VALUE "ProductName",      "轻舟远程"
-            VALUE "ProductVersion",   "1.0.0.0"
+            VALUE "ProductVersion",   "1.0.1-beta.2"
         END
     END
     BLOCK "VarFileInfo"

@@ -1,17 +1,23 @@
-; 轻舟远程 · Windows 安装包（NSIS 3）
+﻿; 轻舟远程 · Windows 安装包（NSIS 3）
 ; 在 Linux 上就能编译：
 ;   makensis deploy/qingzhou-setup.nsi
+; 自定义已编译的 exe 路径：makensis -DBIN_PATH=... deploy/qingzhou-setup.nsi
 ; 产物：deploy/output/轻舟远程-1.0.0-安装.exe
 ;
 ; 需要先把客户端 exe 交叉编译好：
 ;   cd client/native && cargo build --release --target x86_64-pc-windows-gnu
 
 !define APP_NAME "轻舟远程"
-!define APP_VERSION "1.0.0"
+!define APP_VERSION "1.0.1-beta.2"
 !define APP_PUBLISHER "轻舟远程开源社区"
 !define APP_EXE "qingzhou-native.exe"
+!define ICON_SOURCE "..\client\native\res\qz.ico"
+!ifndef BIN_PATH
+  !define BIN_PATH "..\client\native\target\x86_64-pc-windows-gnu\release\${APP_EXE}"
+!endif
 !define APP_ID "QingzhouRemote"
 
+Unicode true
 Name "${APP_NAME} ${APP_VERSION}"
 OutFile "output\轻舟远程-${APP_VERSION}-安装.exe"
 InstallDir "$LOCALAPPDATA\${APP_NAME}"
@@ -22,8 +28,8 @@ SetCompressor /SOLID lzma
 ; 界面
 !include "MUI2.nsh"
 !define MUI_ABORTWARNING
-!define MUI_ICON "..\client\shell\icons\icon.ico"
-!define MUI_UNICON "..\client\shell\icons\icon.ico"
+!define MUI_ICON "${ICON_SOURCE}"
+!define MUI_UNICON "${ICON_SOURCE}"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "..\LICENSE"
 !insertmacro MUI_PAGE_DIRECTORY
@@ -37,20 +43,21 @@ Var startMenuFolder
 
 Section "安装" SecInstall
   SetOutPath "$INSTDIR"
-  File "..\client\native\target\x86_64-pc-windows-gnu\release\${APP_EXE}"
+  File /oname=${APP_EXE} "${BIN_PATH}"
+  File "${ICON_SOURCE}"
   File "..\README.md"
   File "..\LICENSE"
 
   ; 开始菜单
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
     CreateDirectory "$SMPROGRAMS\$startMenuFolder"
-    CreateShortcut "$SMPROGRAMS\$startMenuFolder\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
-    CreateShortcut "$SMPROGRAMS\$startMenuFolder\卸载 ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe"
+    CreateShortcut "$SMPROGRAMS\$startMenuFolder\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\qz.ico" 0
+    CreateShortcut "$SMPROGRAMS\$startMenuFolder\卸载 ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\qz.ico" 0
     WriteRegStr HKCU "Software\${APP_ID}" "StartMenuFolder" "$startMenuFolder"
   !insertmacro MUI_STARTMENU_WRITE_END
 
   ; 桌面快捷方式（可选，默认创建）
-  CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
+  CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\qz.ico" 0
 
   ; 注册表：安装路径 + 卸载信息
   WriteRegStr HKCU "Software\${APP_ID}" "InstallDir" "$INSTDIR"
@@ -59,7 +66,7 @@ Section "安装" SecInstall
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" \
     "UninstallString" "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" \
-    "DisplayIcon" "$INSTDIR\${APP_EXE}"
+    "DisplayIcon" "$INSTDIR\qz.ico"
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}" \
     "NoModificationUI" 1
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -72,6 +79,7 @@ SectionEnd
 
 Section "Uninstall"
   Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\qz.ico"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\Uninstall.exe"

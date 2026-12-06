@@ -21,6 +21,8 @@ use crate::Config;
 
 /// 心跳超时：客户端每秒发一次，超过这个时间判离线
 const IDLE_TIMEOUT: Duration = Duration::from_secs(35);
+// 在线路由保存在 peers；管理页面的最后在线时间最多每 30 秒刷盘一次。
+const PERSIST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct Peer {
     pub tx: mpsc::UnboundedSender<Vec<u8>>,
@@ -171,7 +173,6 @@ impl Signal {
             "设备上线 {}（{} / {}）来自 {}",
             id, hello.name, hello.platform.label(), public
         ));
-        db::add_event(&self.db, "info", "device", &format!("{} 上线（{}）", id, hello.name));
 
         // 写 task：所有对外发送都经过这里，避免多处并发写同一个 socket
         let (mut rd, mut wr) = conn.into_parts_read_write();
@@ -214,6 +215,7 @@ impl Signal {
         use tokio::io::AsyncReadExt;
         let mut buf: Vec<u8> = Vec::with_capacity(8192);
         let mut last_beat = Instant::now();
+        let mut last_persisted = last_beat;
 
         loop {
             if last_beat.elapsed() > IDLE_TIMEOUT {
@@ -222,7 +224,8 @@ impl Signal {
 
             // 用 select 让心跳超时也能及时打断阻塞读
             let mut chunk = [0u8; 16 * 1024];
-            let n = tokio::time::timeout(Duration::from_secs(5), rd.read(&mut chunk))
+            let remaining = IDLE_TIMEOUT.saturating_sub(last_beat.elapsed());
+            let n = tokio::time::timeout(remaining, rd.read(&mut chunk))
                 .await
                 .map_err(|_| "读超时".to_string())?
                 .map_err(|e| e.to_string())?;
@@ -243,7 +246,10 @@ impl Signal {
 
                 if kind == Kind::Heartbeat {
                     last_beat = Instant::now();
-                    db::touch(&self.db, id);
+                    if last_beat.duration_since(last_persisted) >= PERSIST_HEARTBEAT_INTERVAL {
+                        db::touch(&self.db, id);
+                        last_persisted = Instant::now();
+                    }
                     if let Some(p) = self.peers.lock().unwrap().get(id) {
                         *p.last_seen.lock().unwrap() = Instant::now();
                     }

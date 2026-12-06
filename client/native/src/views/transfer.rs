@@ -5,11 +5,13 @@ use egui::{pos2, vec2, Align2, CornerRadius, Margin, Rect, Sense, Stroke, Stroke
 use crate::app::State;
 use crate::theme::{self, Palette};
 use crate::views::page_head;
-use crate::widgets::{self, button, card_ret, draw_icon, text, BtnKind, Icon};
+use crate::widgets::{self, card_ret, draw_icon, text, Icon};
+#[cfg(windows)]
+use crate::widgets::{button, BtnKind};
 
 pub fn show(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
-    page_head(ui, &pal, "文件传输", "拖入文件即传，支持断点续传");
+    page_head(ui, &pal, "文件传输", "将文件拖入已连接的会话进行传输");
     ui.add_space(2.0);
 
     drop_zone(ui, st);
@@ -24,7 +26,7 @@ fn drop_zone(ui: &mut Ui, st: &mut State) {
     let p = ui.painter();
 
     // 拖拽悬停时高亮边框
-    let hovering = resp.hovered() && ui.ctx().input(|i| !i.raw.dropped_files.is_empty());
+    let hovering = resp.hovered() && ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
     let border = if hovering { pal.brand } else { pal.border_strong };
     let fill = if hovering { pal.brand_subtle } else { pal.card };
 
@@ -60,36 +62,56 @@ fn drop_zone(ui: &mut Ui, st: &mut State) {
         p,
         pos2(rect.center().x, rect.top() + 92.0),
         Align2::CENTER_CENTER,
-        "或点击选择文件。传输走独立通道，不影响画面流畅度",
+        "文件将发送到当前连接的设备",
         theme::FONT_SMALL,
         pal.text_secondary,
     );
 
-    let br = Rect::from_center_size(pos2(rect.center().x, rect.top() + 116.0), vec2(84.0, 26.0));
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(br)
-            .layout(egui::Layout::top_down(egui::Align::LEFT)),
-    );
-    if button(&mut child, &pal, "选择文件", BtnKind::Ghost, vec2(84.0, 26.0)).clicked() {
-        // 用系统文件选择器（rfd 太重，这里走 xdg-open/ explorer 不合适），
-        // 改为提示用户拖放；拖放是主路径。
-        st.toast("把文件直接拖到上面的区域即可发送");
-    }
-
-    // 拖放文件：egui 已经把路径放进 raw.dropped_files
-    let dropped: Vec<_> = ui.ctx().input(|i| i.raw.dropped_files.clone());
-    for f in dropped {
-        if let Some(path) = f.path {
-            match crate::file_transfer::send_file_current(path.clone()) {
-                Ok(_) => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    st.toast(format!("开始发送 {name}"));
-                }
-                Err(e) => st.toast(format!("发送失败：{e}")),
+    #[cfg(windows)]
+    {
+        let br = Rect::from_center_size(pos2(rect.center().x, rect.top() + 116.0), vec2(84.0, 26.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br));
+        if button(&mut child, &pal, "选择文件", BtnKind::Ghost, vec2(84.0, 26.0)).clicked() {
+            if !crate::file_transfer::has_session() {
+                st.toast("请先连接设备，再选择文件");
+                return;
+            }
+            match pick_file() {
+                Ok(Some(path)) => send_path(st, path),
+                Ok(None) => {}
+                Err(error) => st.toast(error),
             }
         }
     }
+}
+
+pub(crate) fn send_path(st: &mut State, path: std::path::PathBuf) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    match crate::file_transfer::send_file_current(path) {
+        Ok(()) => st.toast(format!("开始发送 {name}")),
+        Err(error) => st.toast(format!("发送失败：{error}")),
+    }
+}
+
+#[cfg(windows)]
+fn pick_file() -> Result<Option<std::path::PathBuf>, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+
+    let mut buffer = vec![0u16; 32768];
+    let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    dialog.hwndOwner = unsafe { GetActiveWindow() };
+    dialog.lpstrFile = buffer.as_mut_ptr();
+    dialog.nMaxFile = buffer.len() as u32;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        let code = unsafe { CommDlgExtendedError() };
+        return if code == 0 { Ok(None) } else { Err(format!("文件选择器错误 {code:#x}")) };
+    }
+    let length = buffer.iter().position(|&ch| ch == 0).unwrap_or(buffer.len());
+    Ok(Some(std::ffi::OsString::from_wide(&buffer[..length]).into()))
 }
 
 fn dashed_rect(p: &egui::Painter, rect: Rect, color: egui::Color32) {
@@ -179,7 +201,9 @@ fn item(ui: &mut Ui, pal: &Palette, t: &crate::app::Transfer) {
     );
 
     // 右侧状态
-    let (label, col, bg) = if t.done {
+    let (label, col, bg) = if t.failed {
+        ("传输失败", pal.danger, pal.danger_subtle)
+    } else if t.done {
         ("已完成", pal.success, pal.success_subtle)
     } else {
         ("传输中", pal.brand_text, pal.brand_subtle)

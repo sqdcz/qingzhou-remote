@@ -1,0 +1,176 @@
+/* ==========================================================================
+   轻舟远程 · 设计令牌
+   双主题通过 data-theme="light" / "dark" 切换，全部颜色只在这里定义。
+   ========================================================================== */
+
+:root {
+  /* 尺寸 */
+  --sidebar-w: 208px;
+  --titlebar-h: 44px;
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 14px;
+
+  /* 字体 */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", "Cascadia Code", Consolas,
+    "Liberation Mono", monospace;
+
+  /* 动效 */
+  --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+  --dur: 160ms;
+}
+
+/* ---------- 浅色 ---------- */
+[data-theme="light"] {
+  --bg-app: #f6f7f9;
+  --bg-sidebar: #fbfbfc;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f2f3f5;
+  --bg-hover: #eeeff2;
+  --bg-active: #e8eaee;
+  --bg-input: #ffffff;
+
+  --border: #e4e6ea;
+  --border-strong: #d3d6dc;
+
+  --text-primary: #16181d;
+  --text-secondary: #5b616e;
+  --text-tertiary: #8b909c;
+  --text-inverse: #ffffff;
+
+  --brand: #2c6ef2;
+  --brand-hover: #1f5cdb;
+  --brand-subtle: #eaf1fe;
+  --brand-text: #1f5cdb;
+
+  --success: #17a673;
+  --success-subtle: #e6f7f0;
+  --warning: #d98817;
+  --warning-subtle: #fdf3e3;
+  --danger: #dc3b3b;
+  --danger-subtle: #fdecec;
+
+  --shadow-sm: 0 1px 2px rgba(16, 20, 28, 0.06);
+  --shadow: 0 4px 14px rgba(16, 20, 28, 0.08), 0 1px 3px rgba(16, 20, 28, 0.04);
+  --shadow-lg: 0 18px 48px rgba(16, 20, 28, 0.16);
+
+  --overlay: rgba(16, 20, 28, 0.32);
+}
+
+/* ---------- 深色 ---------- */
+[data-theme="dark"] {
+  --bg-app: #16181c;
+  --bg-sidebar: #1b1e23;
+  --bg-surface: #20242a;
+  --bg-subtle: #262b32;
+  --bg-hover: #2a2f37;
+  --bg-active: #30363f;
+  --bg-input: #1b1e23;
+
+  --border: #2e333b;
+  --border-strong: #3d434d;
+
+  --text-primary: #eff1f4;
+  --text-secondary: #a3aab6;
+  --text-tertiary: #737a86;
+  --text-inverse: #16181c;
+
+  --brand: #4c86f7;
+  --brand-hover: #6b9cf9;
+  --brand-subtle: rgba(76, 134, 247, 0.14);
+  --brand-text: #82aefb;
+
+  --success: #2fbf8a;
+  --success-subtle: rgba(47, 191, 138, 0.14);
+  --warning: #e2a13c;
+  --warning-subtle: rgba(226, 161, 60, 0.14);
+  --danger: #f0605f;
+  --danger-subtle: rgba(240, 96, 95, 0.14);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow: 0 4px 16px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3);
+  --shadow-lg: 0 20px 52px rgba(0, 0, 0, 0.6);
+
+  --overlay: rgba(0, 0, 0, 0.55);
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  background: var(--bg-app);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  user-select: none;
+}
+
+button {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+
+input {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+  border: none;
+  background: none;
+  outline: none;
+  user-select: text;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border: 3px solid transparent;
+  background-clip: content-box;
+  border-radius: 8px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-tertiary);
+  background-clip: content-box;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 图标统一描边风格 */
+.icon {
+  width: 16px;
+  height: 16px;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex-shrink: 0;
+}
+.icon-lg {
+  width: 20px;
+  height: 20px;
+}
+.icon-sm {
+  width: 14px;
+  height: 14px;
+}

@@ -175,21 +175,23 @@ internal fun SessionScreen(
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            val name = queryName(ctx, uri) ?: "file"
-            val dst = File(ctx.cacheDir, "send").apply { mkdirs() }.resolve(name)
-            val ok = withContext(Dispatchers.IO) {
+            val dst = withContext(Dispatchers.IO) {
                 runCatching {
-                    ctx.contentResolver.openInputStream(uri)?.use { ins ->
-                        dst.outputStream().use { ins.copyTo(it) }
+                    val name = queryName(ctx, uri)?.substringAfterLast('/')
+                        ?.takeUnless { it.isBlank() || it == "." || it == ".." } ?: "file"
+                    val file = File(ctx.cacheDir, "send").apply { mkdirs() }.resolve(name)
+                    ctx.contentResolver.openInputStream(uri)?.use { input ->
+                        file.outputStream().use { input.copyTo(it) }
+                        file
                     }
-                    true
-                }.getOrDefault(false)
+                }.getOrNull()
             }
-            if (!ok) {
+            if (dst == null) {
                 snack.showSnackbar("读取文件失败")
                 return@launch
             }
-            if (engine.sendFile(dst.absolutePath) == 0L) snack.showSnackbar("发送失败，检查是否已连接")
+            val id = withContext(Dispatchers.IO) { engine.sendFile(dst.absolutePath) }
+            if (id == 0L) snack.showSnackbar("发送失败，检查是否已连接")
         }
     }
 
@@ -398,9 +400,9 @@ internal fun SessionScreen(
                 }
 
                 Spacer(Modifier.height(14.dp))
-                SheetLabel("分辨率 / 码率")
+                SheetLabel("画质")
                 SegRow(
-                    options = listOf("720p", "1080p", "原画"),
+                    options = listOf("流畅", "均衡", "清晰"),
                     selected = quality,
                     vip = emptyList(),
                 ) {
@@ -410,7 +412,8 @@ internal fun SessionScreen(
                 }
 
                 Text(
-                    listOf("1280×720 · 码率上限 1.5 Mbps", "1920×1080 · 码率上限 3 Mbps", "原屏分辨率 · 码率上限 6 Mbps")[quality.coerceIn(0, 2)],
+                    listOf("宽度最高 1280 像素", "宽度最高 1920 像素", "原屏分辨率")[quality.coerceIn(0, 2)] +
+                        " · 实际码率见上方传输数据",
                     color = Color(0xFF8A8F98), fontSize = 10.sp,
                     modifier = Modifier.padding(start = 2.dp, top = 4.dp),
                 )
@@ -444,6 +447,14 @@ internal fun SessionScreen(
                     engine.videoPref(quality, fps)
                 }
 
+                if (fps >= 60) {
+                    Text(
+                        "连续滚动时若实测帧率持续低于 30 fps，可先切到 30 帧并降低画质。",
+                        color = Color(0xFF8A8F98), fontSize = 10.sp,
+                        modifier = Modifier.padding(start = 2.dp, top = 4.dp),
+                    )
+                }
+
                 Spacer(Modifier.height(12.dp))
                 SheetLabel("显示比例")
                 SegRow(
@@ -452,7 +463,7 @@ internal fun SessionScreen(
                     vip = emptyList(),
                 ) {
                     val want = if (it == 0) RemoteView.FitMode.FIT else RemoteView.FitMode.FILL
-                    while (view?.fitMode != want) view?.cycleFitMode()
+                    view?.let { current -> if (current.fitMode != want) current.cycleFitMode() }
                 }
 
                 Spacer(Modifier.height(12.dp))

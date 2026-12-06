@@ -109,8 +109,14 @@ impl Encoder {
     fn encode_h264(&mut self, frame: RawFrame, force_key: bool) -> Vec<VideoFrame> {
         let (sw, sh) = (frame.width, frame.height);
 
-        // 完全没变就什么都不发。H.264 的 P 帧虽然小，但白编一次也要吃 CPU
-        if !force_key {
+        let pw = (sw as usize + 1) & !1;
+        let ph = (sh as usize + 1) & !1;
+        let rebuild = self.h264.as_ref().map(|h| (h.w, h.h, h.quality, h.fps))
+            != Some((pw, ph, self.quality, self.fps));
+        let key = force_key || rebuild || self.prev.is_none();
+
+        // 新编码器需要先发送关键帧，即使画面没有变化。
+        if !key {
             if let Some(p) = self.prev.as_ref() {
                 if p.width == sw && p.height == sh && p.pixels == frame.pixels {
                     return Vec::new();
@@ -118,13 +124,8 @@ impl Encoder {
             }
         }
 
-        // H.264 的色度是 2×2 采样，宽高必须是偶数；屏幕尺寸偶尔是奇数，
-        // 补齐到偶数，多出来的边不影响观看（主控端按 sw×sh 显示）
-        let pw = (sw as usize + 1) & !1;
-        let ph = (sh as usize + 1) & !1;
-
-        if self.h264.as_ref().map(|h| (h.w, h.h)) != Some((pw, ph)) {
-            match H264Enc::new(pw, ph, self.quality) {
+        if rebuild {
+            match H264Enc::new(pw, ph, self.quality, self.fps) {
                 Ok(h) => self.h264 = Some(h),
                 Err(e) => {
                     // 编码器起不来（内存不足等）就退回 JPEG，别让会话直接黑掉
@@ -138,17 +139,18 @@ impl Encoder {
 
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
-        let data = match enc.push(&frame.pixels, sw as usize, sh as usize, force_key || seq == 1) {
+        let data = match enc.push(&frame.pixels, sw as usize, sh as usize, key) {
             Ok(d) => d,
             Err(e) => {
                 crate::app::log_line(&format!("H.264 编码失败：{e}"));
                 Vec::new()
             }
         };
-        self.prev = Some(frame);
         if data.is_empty() {
+            self.prev = None;
             return Vec::new();
         }
+        self.prev = Some(frame);
         vec![VideoFrame {
             seq,
             x: 0,
@@ -158,7 +160,7 @@ impl Encoder {
             screen_w: sw,
             screen_h: sh,
             data,
-            key: force_key,
+            key,
         }]
     }
 
@@ -265,16 +267,22 @@ fn downscale_rgba(src: RawFrame, max_w: u32) -> RawFrame {
     let dw = (max_w as usize).max(2) & !1;
     let dh = ((sh as f64 * dw as f64 / sw as f64).round() as usize).max(2) & !1;
     let mut out = vec![0u8; dw * dh * 4];
+    // 每一行使用相同的水平采样位置和权重。
+    let columns: Vec<_> = (0..dw)
+        .map(|x| {
+            let sx = (x as f64 + 0.5) * sw as f64 / dw as f64 - 0.5;
+            let x0 = sx.floor().max(0.0) as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = (sx - x0 as f64).clamp(0.0, 1.0) as f32;
+            (x0, x1, fx)
+        })
+        .collect();
     for y in 0..dh {
         let sy = (y as f64 + 0.5) * sh as f64 / dh as f64 - 0.5;
         let y0 = sy.floor().max(0.0) as usize;
         let y1 = (y0 + 1).min(sh - 1);
         let fy = (sy - y0 as f64).clamp(0.0, 1.0) as f32;
-        for x in 0..dw {
-            let sx = (x as f64 + 0.5) * sw as f64 / dw as f64 - 0.5;
-            let x0 = sx.floor().max(0.0) as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let fx = (sx - x0 as f64).clamp(0.0, 1.0) as f32;
+        for (x, &(x0, x1, fx)) in columns.iter().enumerate() {
             let i00 = (y0 * sw + x0) * 4;
             let i10 = (y0 * sw + x1) * 4;
             let i01 = (y1 * sw + x0) * 4;
@@ -314,19 +322,21 @@ struct H264Enc {
     enc: openh264::encoder::Encoder,
     w: usize,
     h: usize,
+    quality: u8,
+    fps: u32,
     /// RGBA → RGB 的复用缓冲，别每帧都分配几兆
     rgb: Vec<u8>,
     yuv: openh264::formats::YUVBuffer,
 }
 
 impl H264Enc {
-    fn new(w: usize, h: usize, quality: u8) -> Result<Self, String> {
+    fn new(w: usize, h: usize, quality: u8, fps: u32) -> Result<Self, String> {
         use openh264::encoder::{Encoder, EncoderConfig};
         use openh264::OpenH264API;
 
         let cfg = EncoderConfig::new()
             .set_bitrate_bps(bitrate_for(quality, w, h))
-            .max_frame_rate(30.0)
+            .max_frame_rate(fps as f32)
             // 必须关掉库的跳帧：它为了凑码率会把帧丢掉，连**关键帧**也丢，
             // 结果主控端拿到一串没有参考帧的 P 帧，画面全黑（真机实测踩到过）。
             // 代价是 OpenH264 会打一条"码率无法控制"的警告，可以接受。
@@ -337,6 +347,8 @@ impl H264Enc {
             enc,
             w,
             h,
+            quality,
+            fps,
             rgb: vec![0u8; w * h * 3],
             yuv: openh264::formats::YUVBuffer::new(w, h),
         })
@@ -1003,6 +1015,21 @@ mod h264_tests {
         let mut enc = Encoder::with_codec(CODEC_H264, 1);
         assert_eq!(enc.encode(gradient(320, 240), true).len(), 1);
         assert!(enc.encode(gradient(320, 240), false).is_empty(), "没变化不该发");
+    }
+
+    #[test]
+    fn h264_pref_changes_send_decodable_keyframes_on_static_screen() {
+        let mut enc = Encoder::with_codec(CODEC_H264, 1);
+        for (quality, fps) in [(1, 30), (1, 60), (2, 60)] {
+            enc.quality = quality;
+            enc.fps = fps;
+            let frames = enc.encode(gradient(640, 480), false);
+            assert_eq!(frames.len(), 1);
+            assert!(frames[0].key);
+            let mut dec = crate::net::videodec::Decoder::new(CODEC_H264);
+            assert!(dec.decode(&frames[0].data).unwrap().is_some());
+            assert!(enc.encode(gradient(640, 480), false).is_empty());
+        }
     }
 
     /// 奇数尺寸的屏幕：补齐到偶数后仍要能编能解，不能崩

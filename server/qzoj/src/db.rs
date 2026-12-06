@@ -16,12 +16,16 @@ pub fn open(path: &Path) -> Result<Db, String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    let mut conn = Connection::open(path).map_err(|e| e.to_string())?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| e.to_string())?;
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|e| e.to_string())?;
-    migrate(&conn)?;
+    // 创建表、索引和初始套餐共用一次提交；失败时整批回滚。
+    let migration = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    migrate(&migration)?;
+    migration.commit().map_err(|e| e.to_string())?;
     Ok(Arc::new(Mutex::new(conn)))
 }
 
@@ -136,7 +140,8 @@ pub fn now() -> i64 {
 
 /// 注册或更新设备。首次出现时发体验流量。
 pub fn upsert_device(db: &Db, hello: &DeviceHello) -> Result<(), String> {
-    let conn = db.lock().unwrap();
+    let mut database = db.lock().unwrap();
+    let conn = database.transaction().map_err(|e| e.to_string())?;
     let ts = now();
     conn.execute(
         "INSERT INTO devices(id,name,platform,version,created_at,last_seen,online)
@@ -147,33 +152,29 @@ pub fn upsert_device(db: &Db, hello: &DeviceHello) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
 
     // 新设备：开配额账本并发放体验流量
-    let granted: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM quotas WHERE device_id=?1",
-            params![hello.id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    if granted == 0 {
-        let expire = ts + 30 * 86400;
-        conn.execute(
-            "INSERT INTO quotas(device_id,trial_granted,used_bytes,paid_bytes,trial_expire,updated_at)
-             VALUES(?1,?2,0,0,?3,?4)",
-            params![hello.id, qzoj_proto::TRIAL_QUOTA_BYTES as i64, expire, ts],
-        )
-        .map_err(|e| e.to_string())?;
+    let inserted = conn.execute(
+        "INSERT INTO quotas(device_id,trial_granted,used_bytes,paid_bytes,trial_expire,updated_at)
+         VALUES(?1,?2,0,0,?3,?4) ON CONFLICT(device_id) DO NOTHING",
+        params![hello.id, qzoj_proto::TRIAL_QUOTA_BYTES as i64, ts + 30 * 86400, ts],
+    ).map_err(|e| e.to_string())?;
+    if inserted == 1 {
         conn.execute(
             "INSERT INTO events(level,kind,msg,at) VALUES('info','device',?1,?2)",
             params![format!("新设备接入：{}（{}）", hello.id, hello.name), ts],
         )
-        .ok();
+        .map_err(|e| e.to_string())?;
     }
-    Ok(())
+    // 上线审计与设备更新共用一次 WAL 提交，避免在发回 HelloAck 前再次等待云盘。
+    conn.execute(
+        "INSERT INTO events(level,kind,msg,at) VALUES('info','device',?1,?2)",
+        params![format!("{} 上线（{}）", hello.id, hello.name), ts],
+    ).map_err(|e| e.to_string())?;
+    conn.commit().map_err(|e| e.to_string())
 }
 
 pub fn set_offline(db: &Db, id: &str) {
     let conn = db.lock().unwrap();
-    let _ = conn.execute("UPDATE devices SET online=0 WHERE id=?1", params![id]);
+    let _ = conn.execute("UPDATE devices SET online=0, last_seen=?2 WHERE id=?1", params![id, now()]);
 }
 
 pub fn is_banned(db: &Db, id: &str) -> bool {
@@ -745,4 +746,35 @@ pub fn set_device_quota(
     drop(conn);
     add_event(db, "info", "quota", &what);
     Ok(())
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    #[test]
+    fn failed_first_registration_rolls_back_and_retry_grants_once() {
+        let db = open(Path::new(":memory:")).unwrap();
+        let hello = DeviceHello {
+            id: "fixture".into(), name: "test device".into(),
+            platform: "test".into(), version: "1".into(),
+        };
+        db.lock().unwrap().execute_batch("CREATE TRIGGER reject_quota BEFORE INSERT ON quotas
+            BEGIN SELECT RAISE(ABORT, 'test quota write failure'); END;").unwrap();
+        assert!(upsert_device(&db, &hello).is_err());
+        {
+            let conn = db.lock().unwrap();
+            let devices: i64 = conn.query_row("SELECT COUNT(*) FROM devices", [], |r| r.get(0)).unwrap();
+            assert_eq!(devices, 0);
+            conn.execute_batch("DROP TRIGGER reject_quota").unwrap();
+        }
+        upsert_device(&db, &hello).unwrap();
+        db.lock().unwrap().execute("UPDATE quotas SET used_bytes=42 WHERE device_id=?1", [&hello.id]).unwrap();
+        upsert_device(&db, &hello).unwrap();
+        let conn = db.lock().unwrap();
+        let used: i64 = conn.query_row("SELECT used_bytes FROM quotas WHERE device_id=?1", [&hello.id], |r| r.get(0)).unwrap();
+        let first: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE msg LIKE '新设备接入：%'", [], |r| r.get(0)).unwrap();
+        let online: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE msg LIKE '% 上线（%'", [], |r| r.get(0)).unwrap();
+        assert_eq!((used, first, online), (42, 1, 2));
+    }
 }

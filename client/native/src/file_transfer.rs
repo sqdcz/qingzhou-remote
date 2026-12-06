@@ -3,11 +3,13 @@
 //! 走数据通道的 FileOffer / FileChunk / FileAck 消息，
 //! 与画面共用一条连接，但用独立的 id 区分多个文件。
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use qzoj_proto::*;
 
@@ -64,90 +66,130 @@ fn dirs_fallback() -> PathBuf {
     std::env::temp_dir().join("qingzhou-remote")
 }
 
-fn update(pm: &ProgressMap, id: u64, sent: u64, done: bool) {
+fn update(pm: &ProgressMap, id: u64, incoming: bool, sent: u64, done: bool, failed: bool) {
     let mut list = pm.lock().unwrap();
-    if let Some(p) = list.iter_mut().find(|p| p.id == id) {
+    if let Some(p) = list.iter_mut().find(|p| p.id == id && p.incoming == incoming) {
         p.sent = sent;
         p.done = done;
+        p.failed = failed;
     }
 }
 
 fn push(pm: &ProgressMap, p: Progress) {
     let mut list = pm.lock().unwrap();
-    list.retain(|x| x.id != p.id);
+    list.retain(|x| x.id != p.id || x.incoming != p.incoming);
     list.push(p);
 }
 
-/// id → 对端已确认字节数。发送线程靠它做窗口流控，避免把大文件一次性塞进队列。
-static ACKS: OnceLock<Mutex<std::collections::HashMap<u64, Arc<std::sync::atomic::AtomicU64>>>> = OnceLock::new();
-
-fn ack_map() -> &'static Mutex<std::collections::HashMap<u64, Arc<std::sync::atomic::AtomicU64>>> {
-    ACKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+#[derive(Default)]
+enum AckState {
+    #[default]
+    Pending,
+    Received(u64),
+    Rejected,
 }
 
-fn wait_ack(ack: &std::sync::atomic::AtomicU64, target: u64, timeout: std::time::Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    while ack.load(std::sync::atomic::Ordering::Acquire) < target {
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+#[derive(Default)]
+struct SendAck {
+    state: Mutex<AckState>,
+    changed: Condvar,
+}
+
+impl SendAck {
+    fn record(&self, ack: FileAck) {
+        let mut state = self.state.lock().unwrap();
+        *state = match *state {
+            AckState::Rejected => return,
+            _ if !ack.accept => AckState::Rejected,
+            AckState::Pending => AckState::Received(ack.received),
+            AckState::Received(previous) => AckState::Received(previous.max(ack.received)),
+        };
+        self.changed.notify_all();
     }
-    true
+
+    fn wait_for(&self, target: u64, timeout: Duration) -> bool {
+        let state = self.state.lock().unwrap();
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| match *state {
+                AckState::Pending => true,
+                AckState::Received(received) => received < target,
+                AckState::Rejected => false,
+            })
+            .unwrap();
+        matches!(*state, AckState::Received(received) if received >= target)
+    }
+}
+
+type AckMap = Mutex<HashMap<u64, Arc<SendAck>>>;
+static ACKS: OnceLock<AckMap> = OnceLock::new();
+
+fn ack_map() -> &'static AckMap {
+    ACKS.get_or_init(Default::default)
 }
 
 /// 发送一个文件（在独立线程里跑，不卡 UI）
 pub fn send_file(out: Outbox, pm: ProgressMap, path: PathBuf, id: u64) -> Result<(), String> {
-    let mut f = File::open(&path).map_err(|e| e.to_string())?;
-    let size = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut file = File::open(&path).map_err(|e| e.to_string())?;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("只能发送单个文件".into());
+    }
+    let size = metadata.len();
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     push(&pm, Progress { id, name: name.clone(), sent: 0, total: size, done: false, incoming: false, failed: false });
     crate::store::audit("发送文件", &format!("{name} ({size} 字节)"));
 
-    out.send(&Msg::FileOffer(FileOffer { id, name: name.clone(), size }))?;
-    let ack = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let ack = Arc::new(SendAck::default());
     ack_map().lock().unwrap().insert(id, ack.clone());
-    thread::Builder::new()
+    if let Err(error) = out.send(&Msg::FileOffer(FileOffer { id, name: name.clone(), size })) {
+        ack_map().lock().unwrap().remove(&id);
+        update(&pm, id, false, 0, true, true);
+        return Err(error);
+    }
+
+    let worker_progress = pm.clone();
+    let worker = thread::Builder::new()
         .name("qz-file-send".into())
         .spawn(move || {
             let mut buf = vec![0u8; CHUNK];
-            let mut sent = 0u64;
+            let mut sent = 0;
             let mut failed = false;
-            loop {
-                match f.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let chunk = FileChunk { id, offset: sent, data: buf[..n].to_vec() };
-                        if out.send(&Msg::FileChunk(chunk)).is_err() { failed = true; break; }
-                        sent += n as u64;
-                        update(&pm, id, sent, false);
-                        // 2 MiB 窗口：既不会把 GB 级文件全塞内存，也不会一包一等导致龟速
-                        if sent - ack.load(std::sync::atomic::Ordering::Acquire) >= 2 * 1024 * 1024 {
-                            if !wait_ack(&ack, sent - 1024 * 1024, std::time::Duration::from_secs(15)) {
-                                failed = true; break;
-                            }
-                        }
-                    }
-                    Err(_) => { failed = true; break; }
+            while sent < size {
+                let chunk_size = (size - sent).min(CHUNK as u64) as usize;
+                if file.read_exact(&mut buf[..chunk_size]).is_err() {
+                    failed = true;
+                    break;
+                }
+                let chunk = FileChunk { id, offset: sent, data: buf[..chunk_size].to_vec() };
+                if out.send(&Msg::FileChunk(chunk)).is_err() {
+                    failed = true;
+                    break;
+                }
+                sent += chunk_size as u64;
+                update(&worker_progress, id, false, sent, false, false);
+
+                // 每次最多领先对端已确认进度 2 MiB。
+                let target = sent.saturating_sub(2 * 1024 * 1024);
+                if !ack.wait_for(target, Duration::from_secs(15)) {
+                    failed = true;
+                    break;
                 }
             }
-            // 只有对端确认收完才算传完；否则界面上的 100% 是假的。
-            if !failed && size > 0 && !wait_ack(&ack, size, std::time::Duration::from_secs(30)) {
-                failed = true;
+            if !failed {
+                failed = !ack.wait_for(size, Duration::from_secs(30));
             }
+            drop(file);
             ack_map().lock().unwrap().remove(&id);
-            if failed {
-                if let Some(p) = pm.lock().unwrap().iter_mut().find(|p| p.id == id) {
-                    p.done = true;
-                    p.failed = true;
-                }
-                crate::store::audit("文件发送失败", &format!("{name}，已确认 {}/{} 字节", ack.load(std::sync::atomic::Ordering::Acquire), size));
-            } else {
-                update(&pm, id, sent, true);
-                crate::store::audit("文件发送完成", &format!("{name} ({size} 字节)"));
-            }
-        })
-        .map_err(|e| e.to_string())?;
+            update(&worker_progress, id, false, sent, true, failed);
+            let action = if failed { "文件发送失败" } else { "文件发送完成" };
+            crate::store::audit(action, &format!("{name} ({sent}/{size} 字节)"));
+        });
+    if let Err(error) = worker {
+        ack_map().lock().unwrap().remove(&id);
+        update(&pm, id, false, 0, true, true);
+        return Err(error.to_string());
+    }
     Ok(())
 }
 
@@ -155,7 +197,7 @@ pub fn send_file(out: Outbox, pm: ProgressMap, path: PathBuf, id: u64) -> Result
 pub struct Receiver {
     pm: ProgressMap,
     dir: PathBuf,
-    files: Arc<Mutex<std::collections::HashMap<u64, RecvFile>>>,
+    files: HashMap<u64, RecvFile>,
 }
 
 struct RecvFile {
@@ -176,87 +218,98 @@ impl Receiver {
     /// 指定接收目录。UI 使用默认下载目录，测试注入临时目录。
     pub fn with_dir(pm: ProgressMap, dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&dir);
-        Self { pm, dir, files: Arc::new(Mutex::new(std::collections::HashMap::new())) }
+        Self { pm, dir, files: HashMap::new() }
     }
 
     pub fn on_offer(&mut self, offer: FileOffer, out: &Outbox) {
-        let safe = safe_file_name(&offer.name);
-        let dir = self.dir.clone();
-        let final_path = unique_path(&dir, &safe);
-        let temp_path = final_path.with_file_name(format!(
-            ".{}.part", final_path.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        match OpenOptions::new().create(true).write(true).truncate(true).open(&temp_path) {
-            Ok(f) => {
-                push(&self.pm, Progress {
-                    id: offer.id, name: safe.clone(), sent: 0, total: offer.size,
-                    done: false, incoming: true, failed: false,
-                });
-                crate::store::audit("接收文件", &format!("{safe} ({})", offer.size));
-                self.files.lock().unwrap().insert(offer.id, RecvFile {
-                    name: safe, final_path, temp_path, file: f,
-                    received: 0, total: offer.size, last_ack: 0,
-                });
-                let _ = out.send(&Msg::FileAck(FileAck { id: offer.id, received: 0, accept: true }));
-            }
-            Err(_) => {
+        let name = safe_file_name(&offer.name);
+        let final_path = unique_path(&self.dir, &name);
+        let temp_path = partial_path(&final_path);
+        push(&self.pm, Progress {
+            id: offer.id, name: name.clone(), sent: 0, total: offer.size,
+            done: false, incoming: true, failed: false,
+        });
+        let file = match OpenOptions::new().create_new(true).write(true).open(&temp_path) {
+            Ok(file) => file,
+            Err(error) => {
+                update(&self.pm, offer.id, true, 0, true, true);
+                crate::store::audit("文件落盘失败", &format!("{name}: {error}"));
                 let _ = out.send(&Msg::FileAck(FileAck { id: offer.id, received: 0, accept: false }));
+                return;
             }
+        };
+        crate::store::audit("接收文件", &format!("{name} ({})", offer.size));
+        let transfer = RecvFile {
+            name, final_path, temp_path, file, received: 0, total: offer.size, last_ack: 0,
+        };
+        if offer.size == 0 {
+            self.finish_receive(offer.id, transfer, Ok(()), out);
+        } else {
+            self.files.insert(offer.id, transfer);
+            let _ = out.send(&Msg::FileAck(FileAck { id: offer.id, received: 0, accept: true }));
         }
     }
 
     pub fn on_chunk(&mut self, chunk: FileChunk, out: &Outbox) {
-        let mut finished: Option<(String, PathBuf, PathBuf)> = None;
-        {
-            let mut files = self.files.lock().unwrap();
-            let Some(r) = files.get_mut(&chunk.id) else { return };
-            if chunk.offset > r.total || chunk.offset + chunk.data.len() as u64 > r.total {
-                return;
-            }
-            // 按 offset 写入而不是盲目追加：重复包不会把文件写坏，乱序包也能恢复。
-            if r.file.seek(SeekFrom::Start(chunk.offset)).and_then(|_| r.file.write_all(&chunk.data)).is_err() {
-                return;
-            }
-            // 只能按「连续已收」推进：乱序收到末尾包时不能直接把 received 顶到总数，
-            // 否则会误判传完、提前落盘，前面没到的包就全丢了。
-            if chunk.offset <= r.received {
-                r.received = r.received.max(chunk.offset + chunk.data.len() as u64);
-            }
-            let done = r.total > 0 && r.received >= r.total;
-            if done || r.received - r.last_ack >= 512 * 1024 {
-                r.last_ack = r.received;
-                let _ = out.send(&Msg::FileAck(FileAck { id: chunk.id, received: r.received, accept: true }));
-            }
-            if done {
-                let _ = r.file.flush();
-                let _ = r.file.sync_all();
-                finished = Some((r.name.clone(), r.final_path.clone(), r.temp_path.clone()));
-            }
+        let Some(transfer) = self.files.get_mut(&chunk.id) else { return };
+        let Some(end) = chunk.offset.checked_add(chunk.data.len() as u64) else { return };
+        if end > transfer.total {
+            return;
         }
-        if let Some((name, final_path, temp_path)) = finished {
-            self.files.lock().unwrap().remove(&chunk.id);
-            let ok = std::fs::rename(&temp_path, &final_path).is_ok();
-            // 不能在同一语句里先锁 pm 取 total、再调内部还会锁 pm 的 update：
-            // 同一个 Mutex 被同线程重入会死锁（真机文件传到 100% 时卡住就是这里）。
-            let total = self.pm.lock().unwrap().iter().find(|p| p.id == chunk.id).map(|p| p.total).unwrap_or(0);
-            drop(self.files.lock().unwrap());
-            update(&self.pm, chunk.id, total, true);
-            crate::store::audit(if ok { "文件接收完成" } else { "文件落盘失败" }, &name);
-        } else {
-            let received = self.files.lock().unwrap().get(&chunk.id).map(|r| r.received).unwrap_or(0);
-            update(&self.pm, chunk.id, received, false);
+        let written = transfer.file.seek(SeekFrom::Start(chunk.offset))
+            .and_then(|_| transfer.file.write_all(&chunk.data));
+        if written.is_ok() && chunk.offset <= transfer.received {
+            transfer.received = transfer.received.max(end);
+        }
+        if written.is_err() || transfer.received == transfer.total {
+            let transfer = self.files.remove(&chunk.id).unwrap();
+            self.finish_receive(chunk.id, transfer, written, out);
+            return;
+        }
+        let received = transfer.received;
+        let send_ack = received - transfer.last_ack >= 512 * 1024;
+        if send_ack {
+            transfer.last_ack = received;
+        }
+        update(&self.pm, chunk.id, true, received, false, false);
+        if send_ack {
+            let _ = out.send(&Msg::FileAck(FileAck { id: chunk.id, received, accept: true }));
+        }
+    }
+
+    fn finish_receive(&self, id: u64, transfer: RecvFile, written: std::io::Result<()>, out: &Outbox) {
+        let RecvFile { name, final_path, temp_path, mut file, received, .. } = transfer;
+        let synced = written.and_then(|_| file.flush()).and_then(|_| file.sync_all());
+        drop(file);
+        let saved = synced.and_then(|_| std::fs::rename(&temp_path, &final_path));
+        update(&self.pm, id, true, received, true, saved.is_err());
+        let accept = saved.is_ok();
+        // 旧客户端也不能把失败回执误认成已收完。
+        let confirmed = if accept { received } else { 0 };
+        let _ = out.send(&Msg::FileAck(FileAck { id, received: confirmed, accept }));
+        match saved {
+            Ok(()) => crate::store::audit("文件接收完成", &name),
+            Err(error) => {
+                let _ = std::fs::remove_file(temp_path);
+                crate::store::audit("文件落盘失败", &format!("{name}: {error}"));
+            }
         }
     }
 
     pub fn on_ack(&mut self, ack: FileAck) {
-        if let Some(v) = ack_map().lock().unwrap().get(&ack.id) {
-            v.fetch_max(ack.received, std::sync::atomic::Ordering::Release);
+        if let Some(state) = ack_map().lock().unwrap().get(&ack.id) {
+            state.record(ack);
         }
-        if !ack.accept {
-            let list = self.pm.lock().unwrap();
-            if let Some(p) = list.iter().find(|p| p.id == ack.id) {
-                crate::store::audit("对方拒绝文件", &p.name);
-            }
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        for (id, transfer) in self.files.drain() {
+            let RecvFile { file, temp_path, received, .. } = transfer;
+            drop(file);
+            let _ = std::fs::remove_file(temp_path);
+            update(&self.pm, id, true, received, true, true);
         }
     }
 }
@@ -272,22 +325,24 @@ fn safe_file_name(name: &str) -> String {
     if s.is_empty() { "file".into() } else { s }
 }
 
+fn partial_path(path: &std::path::Path) -> PathBuf {
+    path.with_file_name(format!(".{}.part", path.file_name().unwrap_or_default().to_string_lossy()))
+}
+
 fn unique_path(dir: &std::path::Path, name: &str) -> PathBuf {
     let first = dir.join(name);
-    if !first.exists() { return first; }
+    if !first.exists() && !partial_path(&first).exists() { return first; }
     let p = std::path::Path::new(name);
     let stem = p.file_stem().unwrap_or_default().to_string_lossy();
     let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     for i in 1..10000 {
         let candidate = dir.join(format!("{stem} ({i}){ext}"));
-        if !candidate.exists() { return candidate; }
+        if !candidate.exists() && !partial_path(&candidate).exists() { return candidate; }
     }
     dir.join(format!("{stem} ({}){ext}", std::process::id()))
 }
 
 /* ---------------- 全局进度表（UI 与传输线程共用） ---------------- */
-
-use std::sync::OnceLock;
 
 static GLOBAL_PM: OnceLock<ProgressMap> = OnceLock::new();
 
@@ -301,10 +356,11 @@ pub fn ui_progress() -> Vec<crate::app::Transfer> {
     let guard = list.lock().unwrap();
     guard.iter().map(|p| crate::app::Transfer {
         name: p.name.clone(),
-        detail: format!("{:.1} / {:.1} MB{}{}", p.sent as f64 / 1e6, p.total as f64 / 1e6,
-            if p.incoming { " · 接收" } else { " · 发送" }, if p.failed { " · 失败" } else { "" }),
-        progress: if p.total > 0 { p.sent as f32 / p.total as f32 } else { 0.0 },
+        detail: format!("{:.1} / {:.1} MB{}", p.sent as f64 / 1e6, p.total as f64 / 1e6,
+            if p.incoming { " · 接收" } else { " · 发送" }),
+        progress: if p.total > 0 { p.sent as f32 / p.total as f32 } else if p.done && !p.failed { 1.0 } else { 0.0 },
         done: p.done,
+        failed: p.failed,
     }).collect()
 }
 
@@ -361,15 +417,18 @@ mod tests {
     }
 
     #[test]
-    fn ack_registry_tracks_highest_confirmed_offset() {
-        let id = 998877u64;
-        let ack = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        ack_map().lock().unwrap().insert(id, ack.clone());
-        ack.store(1024, std::sync::atomic::Ordering::Release);
-        ack.fetch_max(2048, std::sync::atomic::Ordering::Release);
-        ack.fetch_max(512, std::sync::atomic::Ordering::Release);
-        assert_eq!(ack.load(std::sync::atomic::Ordering::Acquire), 2048);
-        ack_map().lock().unwrap().remove(&id);
+    fn ack_tracks_highest_offset_and_rejection_is_terminal() {
+        let state = SendAck::default();
+        assert!(!state.wait_for(0, Duration::ZERO));
+        state.record(FileAck { id: 1, received: 0, accept: true });
+        assert!(state.wait_for(0, Duration::ZERO));
+        state.record(FileAck { id: 1, received: 2048, accept: true });
+        state.record(FileAck { id: 1, received: 512, accept: true });
+        assert!(state.wait_for(2048, Duration::ZERO));
+        assert!(!state.wait_for(2049, Duration::ZERO));
+        state.record(FileAck { id: 1, received: 2048, accept: false });
+        state.record(FileAck { id: 1, received: 4096, accept: true });
+        assert!(!state.wait_for(0, Duration::ZERO));
     }
 }
 
@@ -416,13 +475,111 @@ mod transfer_e2e {
     }
 
     #[test]
-    fn ack_advances_send_window() {
-        let id = 12345u64;
-        let ack = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        ack_map().lock().unwrap().insert(id, ack.clone());
-        let mut r = Receiver::with_dir(ProgressMap::default(), std::env::temp_dir());
-        r.on_ack(FileAck { id, received: 4096, accept: true });
-        assert_eq!(ack.load(std::sync::atomic::Ordering::Acquire), 4096);
-        ack_map().lock().unwrap().remove(&id);
+    fn disconnected_receiver_discards_partial_file() {
+        let dir = std::env::temp_dir().join(format!("qz-recv-disconnect-{}", std::process::id()));
+        let pm = ProgressMap::default();
+        let out = Outbox::detached();
+        let mut receiver = Receiver::with_dir(pm.clone(), dir.clone());
+        let name = "retry.bin";
+        let target = dir.join(name);
+        receiver.on_offer(FileOffer { id: 1, name: name.into(), size: 2 }, &out);
+        receiver.on_chunk(FileChunk { id: 1, offset: 0, data: vec![42] }, &out);
+        assert!(partial_path(&target).exists());
+
+        drop(receiver);
+        assert!(!partial_path(&target).exists());
+        assert!(!target.exists());
+        assert!(pm.lock().unwrap()[0].failed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn check_transfer(id: u64, payload: &[u8], block_destination: bool) {
+        use crate::net::transport::{Conn, Path};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join(format!("qz-transfer-{id}-{}", std::process::id()));
+        let source_dir = dir.join("source");
+        let destination = dir.join("destination");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source = source_dir.join("transfer.bin");
+        let target = destination.join("transfer.bin");
+        std::fs::write(&source, payload).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let mut sender_conn = Conn::adopt(stream, Path::Lan);
+        let mut receiver_conn = Conn::adopt(peer, Path::Lan);
+        let send_progress = ProgressMap::default();
+        let receive_progress = ProgressMap::default();
+        let mut sender = Receiver::with_dir(send_progress.clone(), source_dir);
+        let mut receiver = Receiver::with_dir(receive_progress.clone(), destination);
+        send_file(sender_conn.outbox(), send_progress.clone(), source, id).unwrap();
+
+        let timeout = Duration::from_secs(5);
+        let receiver_rx = receiver_conn.take_rx();
+        let sender_rx = sender_conn.take_rx();
+        let (kind, bytes) = receiver_rx.recv_timeout(timeout).unwrap();
+        assert_eq!(kind, Kind::FileOffer);
+        let offer: FileOffer = decode(&bytes).unwrap();
+        receiver.on_offer(offer, &receiver_conn.outbox());
+        let (kind, bytes) = sender_rx.recv_timeout(timeout).unwrap();
+        assert_eq!(kind, Kind::FileAck);
+        let ack: FileAck = decode(&bytes).unwrap();
+        assert!(ack.accept);
+        assert_eq!(ack.received, 0);
+        if payload.is_empty() {
+            assert!(target.is_file(), "空文件必须在确认前已保存");
+        }
+        sender.on_ack(ack);
+
+        if !payload.is_empty() {
+            if block_destination {
+                std::fs::create_dir(&target).unwrap();
+            }
+            let (kind, bytes) = receiver_rx.recv_timeout(timeout).unwrap();
+            assert_eq!(kind, Kind::FileChunk);
+            receiver.on_chunk(decode(&bytes).unwrap(), &receiver_conn.outbox());
+            let (kind, bytes) = sender_rx.recv_timeout(timeout).unwrap();
+            assert_eq!(kind, Kind::FileAck);
+            let ack: FileAck = decode(&bytes).unwrap();
+            assert_eq!(ack.accept, !block_destination);
+            let confirmed = if block_destination { 0 } else { payload.len() as u64 };
+            assert_eq!(ack.received, confirmed);
+            sender.on_ack(ack);
+        }
+
+        let deadline = Instant::now() + timeout;
+        while !send_progress.lock().unwrap()[0].done {
+            assert!(Instant::now() < deadline, "发送端未结束传输");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(send_progress.lock().unwrap()[0].failed, block_destination);
+        let received = &receive_progress.lock().unwrap()[0];
+        assert!(received.done);
+        assert_eq!(received.failed, block_destination);
+        assert!(!partial_path(&target).exists());
+        if !block_destination {
+            assert_eq!(std::fs::read(target).unwrap(), payload);
+        }
+        sender_conn.close();
+        receiver_conn.close();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_file_is_saved_before_sender_is_confirmed() {
+        check_transfer(12345, b"", false);
+    }
+
+    #[test]
+    fn nonempty_file_is_saved_and_confirmed() {
+        check_transfer(34567, b"content", false);
+    }
+
+    #[test]
+    fn rename_failure_is_reported_on_both_sides() {
+        check_transfer(45678, b"content", true);
     }
 }

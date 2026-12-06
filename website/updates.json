@@ -1,0 +1,31 @@
+{
+  "version": "1.0.0",
+  "upstream": "https://github.com/sqdcz/qingzhou-remote/releases/tag/v1.0.0",
+  "packages": {
+    "windows": {
+      "url": "releases/v1.0.0/QingzhouRemote-Setup-1.0.0.exe",
+      "size": 1803845,
+      "sha256": "089082755872a30026b5cb6210800acdc84bd8fe4b6b71f2d1b2320a4db4770f"
+    },
+    "portable": {
+      "url": "releases/v1.0.0/QingzhouRemote-Portable-1.0.0.exe",
+      "size": 3894272,
+      "sha256": "0c9225e21372152697f028e254532ad49b44a3ad187aea348293b43ff1ec390c"
+    },
+    "android": {
+      "url": "releases/v1.0.0/QingzhouRemote-Android-1.0.0.apk",
+      "size": 12621220,
+      "sha256": "10daaee01323b05be6c21657342aa178adee7315a9b7ca170206ffca080174f4"
+    },
+    "linux64": {
+      "url": "releases/v1.0.0/QingzhouRemote-Server-Linux-x64.zip",
+      "size": 1051621,
+      "sha256": "064b1968094c6819cdbd5a4549ecd44799725124f52bf184d13b236c3dba497e"
+    },
+    "linuxarm": {
+      "url": "releases/v1.0.0/QingzhouRemote-Server-Linux-arm64.zip",
+      "size": 1043471,
+      "sha256": "1d5060504c87e225d1944041c988a311bd5f02313803ad926829ecfa62b38ddf"
+    }
+  }
+}

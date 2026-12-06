@@ -15,6 +15,7 @@
 """
 import os
 import re
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -24,8 +25,8 @@ AND = os.path.join(ROOT, "client/android")
 BRIDGE = os.path.join(AND, "app/src/main/java/com/qingzhou/remote/core/NativeBridge.kt")
 JNI = os.path.join(AND, "app/src/main/jniLibs")
 APK_DIR = os.path.join(AND, "app/build/outputs/apk")
-NM = "/tmp/android-sdk/ndk/26.1.10909125/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
-AAPT = "/tmp/android-sdk/build-tools/34.0.0/aapt2"
+NM = os.environ.get("LLVM_NM") or shutil.which("llvm-nm") or "/tmp/android-sdk/ndk/26.1.10909125/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+AAPT = os.environ.get("AAPT2") or shutil.which("aapt2") or "/tmp/android-sdk/build-tools/34.0.0/aapt2"
 
 ABIS = {
     "arm64-v8a": "aarch64",
@@ -141,19 +142,23 @@ def main():
     # 本轮：画面黑边、假成功、控制完善、假直连自动切中继。
     # 这些都是「构建能过、运行时才暴露」的问题，靠静态护栏钉住根因。
     rv = open(os.path.join(AND, "app/src/main/java/com/qingzhou/remote/ui/RemoteView.kt"), encoding="utf-8").read()
+    ui_dir = os.path.join(AND, "app/src/main/java/com/qingzhou/remote/ui")
+    canvas = open(os.path.join(ui_dir, "RemoteCanvasView.kt"), encoding="utf-8").read()
+    surface = open(os.path.join(ui_dir, "H264SurfaceView.kt"), encoding="utf-8").read()
+    session = open(os.path.join(ui_dir, "SessionScreen.kt"), encoding="utf-8").read()
     check("RemoteView 有 FILL/FIT 显示模式（消黑边）", "enum class FitMode" in rv and "FILL" in rv)
-    check("onDraw 走统一 transform（坐标不再两套算法）", "transform(" in rv)
-    check("触控板语义：移动不误触左键", "touching = true" in rv and "moved = true" in rv and "if (!moved)" in rv)
+    check("onDraw 走统一 transform（坐标不再两套算法）", canvas.count("val t = transform(bmp)") >= 2)
+    check("触控板语义：移动不误触左键", "touching = true" in canvas and "moved = true" in canvas and "if (!moved)" in canvas and "if (touching && !moved)" in surface)
     check("有滚轮手势", "scroll(" in rv)
     check("外部可触发右键/滚轮（控制板用）", "fun clickButton" in rv and "fun scroll" in rv)
-    check("控制板 UI 已挂到会话页", "showPad" in app and "控制板" in app)
-    check("显示模式切换入口存在", "cycleFitMode" in app)
+    check("控制板 UI 已挂到会话页", "if (showPad)" in session and "view?.clickButton(1)" in session and "view?.scroll(1)" in session)
+    check("显示模式切换入口存在", "cycleFitMode()" in session and "canvas.cycleFitMode()" in rv and "surface.cycleFitMode()" in rv)
 
     core = open(os.path.join(ROOT, "client/android-core/src/lib.rs"), encoding="utf-8").read()
     check("首帧到达才报 connected（不假成功）", "announced_connected" in core and "if frames > 0" in core)
     check("首帧超时字段存在", "first_frame_deadline" in core)
     check("假直连超时后自动切中继", "viewer_is_direct" in core and "RelayRequest" in core)
-    check("直连/中继分别标记", "open_viewer(conn, true)" in core and "open_viewer(conn, false)" in core)
+    check("直连/中继分别标记", "open_viewer(conn, true, codec)" in core and "open_viewer(conn, false, codec)" in core)
 
     return summary()
 

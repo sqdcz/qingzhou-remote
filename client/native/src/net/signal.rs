@@ -45,19 +45,24 @@ pub struct SignalClient {
 }
 
 impl SignalClient {
-    /// 连上服务器并完成注册。同步进行，最多等 4 秒。
+    /// 后台注册；拨号和等待回应共享本次尝试的截止时间。
     /// `ctx` 用于在异步事件到达时主动唤醒界面，避免靠高频轮询。
-    pub fn connect(addr: &str, hello: Hello, ctx: egui::Context) -> Result<Self, String> {
+    pub fn connect(
+        addr: &str, hello: Hello, ctx: egui::Context, cancelled: &AtomicBool, deadline: Instant,
+    ) -> Result<Self, String> {
         let t0 = Instant::now();
         let stream = dial(addr, Duration::from_secs(4))?;
+        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err("信令注册已取消或超时".into());
+        }
         let mut conn = Conn::adopt(stream, Path::Unknown);
         let id = hello.id.clone();
         conn.send(&Msg::Hello(hello))?;
 
         // 等 HelloAck。第一个包就是往返测量的样本
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(4));
         let ack: HelloAck = loop {
-            if Instant::now() > deadline {
+            if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
                 return Err("服务器没有回应注册请求".into());
             }
             match conn.try_recv() {

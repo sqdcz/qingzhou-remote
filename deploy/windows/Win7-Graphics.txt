@@ -1,0 +1,7 @@
+轻舟远程 · Windows 7 SP1 x64 显卡测试包
+
+解压全部文件，在电脑本机桌面运行 qingzhou-native.exe。需要 Win7 SP1 x64 和 Universal C Runtime（KB2999226 或后续更新）。此包仍需在实际 Pentium G640 / Intel HD 上验证。
+
+启动时先请求默认桌面 OpenGL，再试桌面 OpenGL 2.1 兼容上下文，最后试 OpenGL ES。实际可用版本由当前驱动和会话决定。老显卡通常需要电脑或显卡厂商提供的 Win7 x64 驱动。Microsoft GDI Generic 只提供 OpenGL 1.1，不能运行 egui 的着色器。若原厂驱动仍无法绘图，Win7-Mesa.md 说明如何单独测试软件渲染。
+
+双击 Win7-Graphics-Test.cmd 会打开两个短暂的测试窗口，分别验证自动选择和强制桌面兼容请求。测试启动真实 egui 渲染器，绘制红绿区域并读取帧缓冲。请将 %TEMP%\Qingzhou-Win7-Graphics.txt 中的上下文、显卡、着色器、像素和退出码发给维护者。它只启动测试窗口，不连接远程主机。如果程序在加载时退出，Win7-Startup-Report.cmd 可读出本机应用错误记录。

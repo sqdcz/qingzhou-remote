@@ -35,7 +35,7 @@ static READY: AtomicBool = AtomicBool::new(false);
 static ALIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn is_ready() -> bool {
-    READY.load(Ordering::Relaxed)
+    READY.load(Ordering::Acquire)
 }
 
 /// 托盘菜单动作
@@ -70,9 +70,33 @@ pub fn try_recv() -> Option<TrayAction> {
     guard.try_recv().ok()
 }
 
-/// 主动请求 egui 重绘一帧。窗口隐藏且在线、没有 toast 时主循环是静止的，
-/// 没有这一下唤醒，update() 里的 try_recv() / activate 检测永远跑不到。
-/// Context 是 Send+Sync 的，从托盘线程调用是安全的。
+// Only the root viewport is registered, before the tray thread starts.
+#[cfg(windows)]
+static MAIN_WINDOW: OnceLock<isize> = OnceLock::new();
+
+#[cfg(windows)]
+pub fn attach_window(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = cc.window_handle() {
+        if let RawWindowHandle::Win32(window) = handle.as_raw() {
+            let _ = MAIN_WINDOW.set(window.hwnd.get());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn reveal_window() {
+    if let Some(&handle) = MAIN_WINDOW.get() {
+        unsafe {
+            let hwnd = handle as win::HWND;
+            // Hidden windows may not redraw until Windows makes them visible again.
+            let command = if win::IsIconic(hwnd) != 0 { 9 /* SW_RESTORE */ } else { 5 /* SW_SHOW */ };
+            win::ShowWindowAsync(hwnd, command);
+            win::SetForegroundWindow(hwnd);
+        }
+    }
+}
+
 fn wake() {
     if let Some(ctx) = CTX.get() {
         ctx.request_repaint();
@@ -81,6 +105,10 @@ fn wake() {
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn send(a: TrayAction) {
+    #[cfg(windows)]
+    if a != TrayAction::Quit {
+        reveal_window();
+    }
     if let Some(tx) = TX.get() {
         let _ = tx.send(a);
     }
@@ -104,7 +132,7 @@ pub fn activate_pending() -> bool {
 /// 窗口标题固定 `QINGZHOU_TRAY_WINDOW`，新进程用 `FindWindowW` 找它即可——
 /// 这比命名事件更可靠：窗口在 `DestroyWindow` 之后必然找不到了，不会误判。
 #[cfg(target_os = "windows")]
-const WM_QZ_ACTIVATE: u32 = 0x8000 + 1; // WM_APP + 1
+pub(crate) const WM_QZ_ACTIVATE: u32 = 0x8000 + 1; // WM_APP + 1
 #[cfg(target_os = "windows")]
 const TRAY_WINDOW_TITLE: &str = "QINGZHOU_TRAY_WINDOW";
 /// 通知图标回调消息
@@ -144,6 +172,7 @@ mod win {
         pub lparam: LPARAM,
         pub time: u32,
         pub pt: POINT,
+        pub l_private: u32,
     }
     #[repr(C)]
     pub struct WNDCLASSW {
@@ -168,8 +197,8 @@ mod win {
         pub h_icon: HICON,
         pub sz_tip: [u16; 128],
         pub dw_state: u32,
-        pub sz_state: [u16; 256],
-        pub sz_info: [u16; 64],
+        pub dw_state_mask: u32,
+        pub sz_info: [u16; 256],
         pub u_timeout_or_version: u32,
         pub sz_info_title: [u16; 64],
         pub dw_info_flags: u32,
@@ -189,6 +218,8 @@ mod win {
     pub const WM_DESTROY: u32 = 0x0002;
     pub const WM_CLOSE: u32 = 0x0010;
     pub const WM_CONTEXTMENU: u32 = 0x007B;
+    pub const NIN_SELECT: u32 = 0x0400;
+    pub const NIN_KEYSELECT: u32 = 0x0401;
     pub const WM_LBUTTONUP: u32 = 0x0202;
     pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
     pub const WM_RBUTTONUP: u32 = 0x0205;
@@ -258,6 +289,8 @@ mod win {
         ) -> i32;
         pub fn GetCursorPos(pt: *mut POINT) -> i32;
         pub fn SetForegroundWindow(hwnd: HWND) -> i32;
+        pub fn IsIconic(hwnd: HWND) -> i32;
+        pub fn ShowWindowAsync(hwnd: HWND, command: i32) -> i32;
 
         pub fn RegisterWindowMessageW(name: *const u16) -> u32;
         pub fn GetSystemMetrics(index: i32) -> i32;
@@ -270,6 +303,7 @@ mod win {
             load: u32,
         ) -> *mut c_void;
         pub fn CreateIconIndirect(info: *const ICONINFO) -> HICON;
+        pub fn DestroyIcon(icon: HICON) -> i32;
         pub fn CreateDIBSection(
             dc: *mut c_void,
             bmi: *const BITMAPINFOHEADER,
@@ -415,7 +449,7 @@ mod win {
             }
 
             // 掩码位图：全 0 = 完全由 alpha 决定（32bpp 图标的常规做法）
-            let mask_bits = vec![0u8; ((size * size) / 8) as usize];
+            let mask_bits = vec![0u8; (((size + 15) / 16) * 2 * size) as usize];
             let hbm_mask = CreateBitmap(size, size, 1, 1, mask_bits.as_ptr() as *const c_void);
 
             let info = ICONINFO {
@@ -452,10 +486,17 @@ mod win {
 }
 
 #[cfg(target_os = "windows")]
-static mut TRAY_HWND: win::HWND = std::ptr::null_mut();
+static TRAY_HWND: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 /// 图标句柄只创建一次，全程复用。重建/心跳都用它，避免反复 LoadImage 泄漏 GDI 句柄。
 #[cfg(target_os = "windows")]
 static mut TRAY_HICON: win::HICON = std::ptr::null_mut();
+
+// NOTIFYICON_VERSION_4 packs the icon ID in HIWORD(lParam).
+#[cfg(any(target_os = "windows", test))]
+fn tray_event(lparam: isize) -> u32 {
+    (lparam as u32) & 0xffff
+}
 
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn tray_wnd_proc(
@@ -477,7 +518,7 @@ unsafe extern "system" fn tray_wnd_proc(
         return 0;
     }
     // 心跳兜底：TaskbarCreated 不一定每次任务栏刷新都发。
-    if msg == WM_TIMER {
+    if msg == WM_TIMER && wparam == TRAY_TIMER_ID {
         ensure_icon(hwnd);
         return 0;
     }
@@ -485,17 +526,16 @@ unsafe extern "system" fn tray_wnd_proc(
     match msg {
         WM_QZ_ACTIVATE => {
             // 另一个进程双击了图标，让我们把窗口叫出来。
-            // 这里只置一个原子标志；真正的 ShowWindow 由 egui 主线程那一帧执行
-            // （窗口句柄属于 winit，别人动它会打架）。
+            // 先通知 Windows 异步显示窗口，再让 egui 同步视图状态。
             ACTIVATE.store(true, Ordering::Relaxed);
-            // 同上：隐藏窗口停了重绘，必须主动叫一帧才能处理这个标志
+            reveal_window();
             wake();
             0
         }
         WM_QZ_TRAY => {
             // 低字是鼠标事件类型
-            match lparam as u32 {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+            match tray_event(lparam) {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT => {
                     send(TrayAction::TrayClick);
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
@@ -590,6 +630,7 @@ unsafe fn reinstall_icon(hwnd: win::HWND) {
 
     let mut nid = make_nid(hwnd);
     if Shell_NotifyIconW(NIM_ADD, &mut nid) == 0 {
+        READY.store(false, Ordering::Release);
         crate::app::log_line_raw("托盘图标重建失败（NIM_ADD）");
         return;
     }
@@ -597,7 +638,8 @@ unsafe fn reinstall_icon(hwnd: win::HWND) {
     nid_v.u_flags = 0;
     nid_v.u_timeout_or_version = 4;
     Shell_NotifyIconW(NIM_SETVERSION, &mut nid_v);
-    crate::app::log_line_raw("托盘图标已重建（资源管理器重启）");
+    READY.store(true, Ordering::Release);
+    crate::app::log_line_raw("托盘图标已就绪");
 }
 
 /// 心跳：探测图标是否还在。NIM_MODIFY 对已存在的图标是幂等刷新，
@@ -608,6 +650,8 @@ unsafe fn ensure_icon(hwnd: win::HWND) {
     let mut nid = make_nid(hwnd);
     if Shell_NotifyIconW(NIM_MODIFY, &mut nid) == 0 {
         reinstall_icon(hwnd);
+    } else {
+        READY.store(true, Ordering::Release);
     }
 }
 
@@ -658,27 +702,15 @@ pub fn init() {
                 ));
                 return;
             }
-            TRAY_HWND = hwnd;
+            TRAY_HWND.store(hwnd, Ordering::Release);
 
             TRAY_HICON = load_app_icon();
-            let mut nid = make_nid(hwnd);
-            if Shell_NotifyIconW(NIM_ADD, &mut nid) == 0 {
-                crate::app::log_line_raw("Shell_NotifyIcon 失败：图标未挂上");
-                DestroyWindow(hwnd);
-                return;
-            }
-            // Vista+ 要求补一次 NIM_SETVERSION 才能收到正常的鼠标消息；
-            // 版本号 4 放在 u_timeout_or_version 里。
-            let mut nid_v = make_nid(hwnd);
-            nid_v.u_flags = 0;
-            nid_v.u_timeout_or_version = 4;
-            Shell_NotifyIconW(NIM_SETVERSION, &mut nid_v);
-
-            READY.store(true, Ordering::Relaxed);
-            ALIVE.store(true, Ordering::Relaxed);
+            // Explorer may still be starting. Keep the activation window and timer alive.
+            reinstall_icon(hwnd);
+            ALIVE.store(true, Ordering::Release);
             // 心跳定时器：图标被 explorer 吞掉又没发 TaskbarCreated 时兜底
             SetTimer(hwnd, TRAY_TIMER_ID, TRAY_HEARTBEAT_MS, std::ptr::null());
-            crate::app::log_line_raw("系统托盘已就绪（自有消息窗口 + 60s 心跳）");
+            crate::app::log_line_raw("托盘消息窗口已启动（60 秒心跳）");
 
             // 自己的消息泵：菜单、鼠标、TaskbarCreated 全在这一条线程上处理
             let mut msg: MSG = std::mem::zeroed();
@@ -686,7 +718,12 @@ pub fn init() {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            ALIVE.store(false, Ordering::Relaxed);
+            if !TRAY_HICON.is_null() {
+                DestroyIcon(TRAY_HICON);
+                TRAY_HICON = std::ptr::null_mut();
+            }
+            TRAY_HWND.store(std::ptr::null_mut(), Ordering::Release);
+            ALIVE.store(false, Ordering::Release);
             READY.store(false, Ordering::Relaxed);
         });
 
@@ -708,11 +745,11 @@ pub fn init() {
 /// 残留图标会被系统在鼠标划过通知区域时回收。宁可少等，也不能让「退出」看起来卡住。
 #[cfg(target_os = "windows")]
 pub fn shutdown() {
-    if !ALIVE.load(Ordering::Relaxed) {
+    if !ALIVE.load(Ordering::Acquire) {
         return;
     }
     unsafe {
-        let hwnd = TRAY_HWND;
+        let hwnd = TRAY_HWND.load(Ordering::Acquire);
         if hwnd.is_null() {
             return;
         }
@@ -730,3 +767,72 @@ pub fn shutdown() {
 
 #[cfg(not(target_os = "windows"))]
 pub fn shutdown() {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn decodes_legacy_and_version_four_tray_events() {
+        for event in [0x0202, 0x0203, 0x007b, 0x0400, 0x0401] {
+            assert_eq!(super::tray_event(event), event as u32);
+            assert_eq!(super::tray_event((1 << 16) | event), event as u32);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with Explorer"]
+    fn shell_callbacks_restore_a_hidden_window() {
+        use super::{win::*, *};
+        use std::{ptr, time::{Duration, Instant}};
+
+        extern "system" {
+            fn IsWindowVisible(hwnd: HWND) -> i32;
+            fn PeekMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32, remove: u32) -> i32;
+            fn ShowWindow(hwnd: HWND, command: i32) -> i32;
+        }
+        unsafe {
+            // Use a separate window and icon owned by this test process.
+            let window = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("Qingzhou tray test").as_ptr(),
+                0, 0, 0, 64, 64, ptr::null_mut(), ptr::null_mut(), GetModuleHandleW(ptr::null()), ptr::null_mut());
+            assert!(!window.is_null());
+            MAIN_WINDOW.set(window as isize).unwrap();
+            init();
+            let until = Instant::now() + Duration::from_secs(5);
+            while !is_ready() && Instant::now() < until { std::thread::sleep(Duration::from_millis(20)); }
+            assert!(is_ready(), "Explorer did not register the test icon");
+            let tray = TRAY_HWND.load(Ordering::Acquire);
+            for (msg, param) in [(WM_QZ_TRAY, ((TRAY_UID << 16) | WM_LBUTTONDBLCLK) as isize),
+                                 (WM_QZ_TRAY, ((TRAY_UID << 16) | NIN_KEYSELECT) as isize),
+                                 (WM_QZ_ACTIVATE, 0)] {
+                ShowWindow(window, 0);
+                assert_eq!(IsWindowVisible(window), 0);
+                assert_ne!(PostMessageW(tray, msg, 0, param), 0);
+                let until = Instant::now() + Duration::from_secs(3);
+                while IsWindowVisible(window) == 0 && Instant::now() < until {
+                    let mut event: MSG = std::mem::zeroed();
+                    while PeekMessageW(&mut event, ptr::null_mut(), 0, 0, 1) != 0 {
+                        TranslateMessage(&event);
+                        DispatchMessageW(&event);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_ne!(IsWindowVisible(window), 0, "activation {msg:x}/{param:x} timed out");
+            }
+            shutdown();
+            DestroyWindow(window);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn notify_icon_layout_matches_windows_sdk() {
+        use super::win::NOTIFYICONDATAW;
+        let (size, version_offset) = if cfg!(target_pointer_width = "64") {
+            (976, 816)
+        } else {
+            (956, 800)
+        };
+        assert_eq!(std::mem::size_of::<NOTIFYICONDATAW>(), size);
+        assert_eq!(std::mem::offset_of!(NOTIFYICONDATAW, u_timeout_or_version), version_offset);
+    }
+}

@@ -26,9 +26,20 @@ class Prefs(ctx: Context) {
         }
         set(v) = sp.edit().putString("device_id", v).apply()
 
-    var server: String
-        get() = sp.getString("server", "") ?: ""
-        set(v) = sp.edit().putString("server", v).apply()
+    companion object {
+        const val OFFICIAL_SERVER = "120.220.76.234:29964"
+    }
+
+    val server: String
+        get() = sp.getString("server", null)?.takeIf { it.isNotBlank() } ?: OFFICIAL_SERVER
+
+    val customServer: String
+        get() = sp.getString("custom_server", null) ?: server.takeUnless { it == OFFICIAL_SERVER }.orEmpty()
+
+    fun selectServer(address: String) {
+        val custom = if (address == OFFICIAL_SERVER) customServer else address
+        sp.edit().putString("server", address).putString("custom_server", custom).apply()
+    }
 
     /** 上次连过的对方，进首页自动填上，省得每次输 */
     var lastPeer: String

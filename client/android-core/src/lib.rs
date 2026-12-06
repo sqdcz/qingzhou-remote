@@ -16,9 +16,9 @@
 //! ## 线程模型
 //!
 //! ```text
-//!   Kotlin UI 线程 ── poll()/takeFrame() 每 16ms 一次 ──┐
-//!                                                       │ 无锁、非阻塞
-//!   后台：qz-a-recv 收帧 → 覆盖式槽位 ────────────────────┘
+//!   Kotlin qz-engine 线程 ── 注册、轮询及会话生命周期 (Core 互斥锁)
+//!   Kotlin UI 线程 ── 当前 Viewer 快照 ── takeFrame()/会话操作
+//!   后台：qz-a-recv 收帧 → 覆盖式槽位
 //!   后台：qz-a-input / qz-a-ctrl 发送
 //!   后台：qz-sig-recv 信令
 //! ```
@@ -35,7 +35,7 @@ use files::Files;
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use jni::objects::{JByteArray, JClass, JString};
@@ -105,6 +105,25 @@ enum DirectResult {
     Fail(String),
 }
 
+// Reading the current session takes only this short lock. JNI render and session
+// callbacks must never wait for registration or a relay handshake in Core::poll.
+#[derive(Clone, Default)]
+struct CurrentViewer(Arc<Mutex<Option<Arc<Viewer>>>>);
+
+impl CurrentViewer {
+    fn get(&self) -> Option<Arc<Viewer>> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn take(&self) -> Option<Arc<Viewer>> {
+        self.0.lock().unwrap().take()
+    }
+
+    fn set(&self, viewer: Viewer) {
+        self.0.lock().unwrap().replace(Arc::new(viewer));
+    }
+}
+
 pub struct Core {
     server: String,
     device_id: String,
@@ -114,7 +133,7 @@ pub struct Core {
     /// 局域网发现（只扫描，不广播；手机版目前只做主控端）
     lan: Option<qzoj_proto::lan::Discovery>,
     lan_started: bool,
-    viewer: Option<Viewer>,
+    viewer: CurrentViewer,
     phase: Phase,
     /// 第一帧画面到了才上报 connected，避免"显示连接成功却是黑屏"。
     /// 每次起 viewer 时重置。
@@ -171,7 +190,7 @@ impl Core {
             signal: None,
             lan: None,
             lan_started: false,
-            viewer: None,
+            viewer: CurrentViewer::default(),
             phase: Phase::Idle,
             announced_connected: false,
             pending_path: String::new(),
@@ -410,7 +429,7 @@ impl Core {
         // 这里再传 Some 会用一个全新的 Cipher 覆盖掉，序号从 0 重来，双方立刻对不上，
         // 症状是一帧都解不出来——所以必须传 None。
         let v = Viewer::start(conn, None, codec, self.files.clone());
-        self.viewer = Some(v);
+        self.viewer.set(v);
         self.phase = Phase::Viewing;
         self.deadline = None;
         // 关键：这里还不能报 connected——画面一帧都没到，报了就是"假成功"。
@@ -434,14 +453,14 @@ impl Core {
         self.direct_rx = None;
         self.direct_wait_until = None;
         self.pending_cands.clear();
-        self.viewer = None;
+        self.viewer.take();
         self.announced_connected = false;
         self.first_frame_deadline = None;
         self.ev("failed", &format!("\"reason\":{}", jstr(reason)));
     }
 
     fn end_session(&mut self, reason: &str) {
-        self.viewer = None;
+        self.viewer.take();
         self.phase = Phase::Idle;
         self.announced_connected = false;
         self.first_frame_deadline = None;
@@ -561,12 +580,12 @@ impl Core {
         // 2.5) Viewing：第一帧真正到了才报 connected。
         // 之前 Viewer::start 一返回就报，画面还没来，用户看到"连接成功"却是黑屏。
         if self.phase == Phase::Viewing && !self.announced_connected {
-            let frames = self.viewer.as_ref()
+            let frames = self.viewer.get()
                 .map(|v| v.shared.frames.load(std::sync::atomic::Ordering::Relaxed))
                 .unwrap_or(0);
             if frames > 0 {
                 // 真画面到了：锁定链路，撤掉首帧超时
-                let (w, h) = self.viewer.as_ref().map(|v| *v.shared.screen.lock().unwrap()).unwrap_or((0, 0));
+                let (w, h) = self.viewer.get().map(|v| *v.shared.screen.lock().unwrap()).unwrap_or((0, 0));
                 self.announced_connected = true;
                 self.first_frame_deadline = None;
                 self.ev(
@@ -699,11 +718,11 @@ impl Core {
         // 5) 会话
         //
         // 这里先把要发的事件算成字符串，等借用结束再 emit——
-        // `self.viewer.as_ref()` 是不可变借用，中间调 `self.ev` 会撞借用检查。
+        // `self.viewer.get()` 是不可变借用，中间调 `self.ev` 会撞借用检查。
         let mut ended: Option<String> = None;
         let mut clip_json: Option<String> = None;
         let mut stats_json: Option<String> = None;
-        if let Some(v) = self.viewer.as_ref() {
+        if let Some(v) = self.viewer.get() {
             if !v.alive() {
                 let reason = v
                     .shared
@@ -817,14 +836,24 @@ fn new_session_id() -> u64 {
 ///
 /// 约定的两条铁律：
 /// * 所有函数都**不会抛异常**，出错返回空/0，具体原因通过 `poll` 事件给出；
-/// * `poll` / `takeFrame` / `sendXxx` 都必须是**非阻塞**的，它们在 UI 线程上跑。
-struct Handle(Box<Core>);
+/// * `poll` 与注册在后台串行执行；画面与会话回调只读取当前 Viewer 快照。
+struct Handle {
+    core: Mutex<Core>,
+    viewer: CurrentViewer,
+}
 
-fn take<'a>(h: jlong) -> Option<&'a mut Core> {
-    if h == 0 {
-        return None;
-    }
-    unsafe { Some(&mut (*(h as *mut Handle)).0) }
+// The app owns one process-lifetime handle. A JNI caller must finish using it
+// before nativeDestroy, as with any native handle owned by the JVM.
+fn handle<'a>(h: jlong) -> Option<&'a Handle> {
+    unsafe { (h as *const Handle).as_ref() }
+}
+
+fn core<'a>(h: jlong) -> Option<MutexGuard<'a, Core>> {
+    handle(h)?.core.lock().ok()
+}
+
+fn viewer(h: jlong) -> Option<Arc<Viewer>> {
+    handle(h)?.viewer.get()
 }
 
 #[no_mangle]
@@ -832,7 +861,8 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeCreate<'
     _env: JNIEnv<'l>,
     _cls: JClass<'l>,
 ) -> jlong {
-    let h = Box::new(Handle(Box::new(Core::new())));
+    let core = Core::new();
+    let h = Box::new(Handle { viewer: core.viewer.clone(), core: Mutex::new(core) });
     Box::into_raw(h) as jlong
 }
 
@@ -846,9 +876,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeDestroy<
         return;
     }
     unsafe {
-        let mut boxed = Box::from_raw(h as *mut Handle);
-        boxed.0.drop_signal();
-        boxed.0.viewer = None;
+        drop(Box::from_raw(h as *mut Handle));
     }
 }
 
@@ -873,7 +901,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStart<'l
     id: JString<'l>,
     name: JString<'l>,
 ) -> jboolean {
-    let Some(c) = take(h) else { return 0 };
+    let Some(mut c) = core(h) else { return 0 };
     c.server = env.get_string(&server).map(|s| s.into()).unwrap_or_default();
     c.device_id = env.get_string(&id).map(|s| s.into()).unwrap_or_default();
     c.device_name = env.get_string(&name).map(|s| s.into()).unwrap_or_default();
@@ -895,9 +923,9 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStop<'l>
     _cls: JClass<'l>,
     h: jlong,
 ) {
-    let Some(c) = take(h) else { return };
+    let Some(mut c) = core(h) else { return };
     c.want_online = false;
-    c.viewer = None;
+    c.viewer.take();
     c.lan = None;
     c.lan_started = false;
     c.drop_signal();
@@ -913,7 +941,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeConnect<
     peer: JString<'l>,
     pwd: JString<'l>,
 ) -> jlong {
-    let Some(c) = take(h) else { return 0 };
+    let Some(mut c) = core(h) else { return 0 };
     let peer: String = env.get_string(&peer).map(|s| s.into()).unwrap_or_default();
     let pwd: String = env.get_string(&pwd).map(|s| s.into()).unwrap_or_default();
     if peer.is_empty() {
@@ -930,8 +958,8 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeDisconne
     _cls: JClass<'l>,
     h: jlong,
 ) {
-    let Some(c) = take(h) else { return };
-    c.viewer = None;
+    let Some(mut c) = core(h) else { return };
+    c.viewer.take();
     c.phase = Phase::Idle;
     c.direct_rx = None;
     c.deadline = None;
@@ -945,7 +973,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativePoll<'l>
     _cls: JClass<'l>,
     h: jlong,
 ) -> jstring {
-    let Some(c) = take(h) else { return std::ptr::null_mut() };
+    let Some(mut c) = core(h) else { return std::ptr::null_mut() };
     let s = c.poll();
     if s.is_empty() {
         return std::ptr::null_mut();
@@ -977,8 +1005,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeTakeFram
     _cls: JClass<'l>,
     h: jlong,
 ) -> jbyteArray {
-    let Some(c) = take(h) else { return std::ptr::null_mut() };
-    let Some(f) = c.viewer.as_ref().and_then(|v| v.take_frame()) else {
+    let Some(f) = viewer(h).and_then(|v| v.take_frame()) else {
         return std::ptr::null_mut();
     };
     let buf = pack(&f);
@@ -1017,8 +1044,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativePointer<
     button: jint,
     arg: jint,
 ) {
-    let Some(c) = take(h) else { return };
-    let Some(v) = c.viewer.as_ref() else { return };
+    let Some(v) = viewer(h) else { return };
     let btn = match button {
         1 => MouseButton::Right,
         2 => MouseButton::Middle,
@@ -1042,8 +1068,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeKey<'l>(
     code: jint,
     down: jboolean,
 ) {
-    let Some(c) = take(h) else { return };
-    let Some(v) = c.viewer.as_ref() else { return };
+    let Some(v) = viewer(h) else { return };
     v.input(InputKind::Key { code: code as u32, down: down != 0 });
 }
 
@@ -1055,12 +1080,11 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeText<'l>
     h: jlong,
     text: JString<'l>,
 ) {
-    let Some(c) = take(h) else { return };
     let t: String = env.get_string(&text).map(|s| s.into()).unwrap_or_default();
     if t.is_empty() {
         return;
     }
-    if let Some(v) = c.viewer.as_ref() {
+    if let Some(v) = viewer(h) {
         v.input(InputKind::Text(t));
     }
 }
@@ -1073,8 +1097,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeControl<
     h: jlong,
     what: jint,
 ) {
-    let Some(c) = take(h) else { return };
-    let Some(v) = c.viewer.as_ref() else { return };
+    let Some(v) = viewer(h) else { return };
     match what {
         0 => v.control(Control::Keyframe),
         1 => v.control(Control::Disconnect),
@@ -1097,8 +1120,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeVideoPre
     quality: jint,
     fps: jint,
 ) {
-    let Some(c) = take(h) else { return };
-    let Some(v) = c.viewer.as_ref() else { return };
+    let Some(v) = viewer(h) else { return };
     v.control(Control::VideoPref {
         quality: quality.clamp(0, 2) as u8,
         fps: fps.clamp(10, 60) as u8,
@@ -1113,12 +1135,11 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeClipboar
     h: jlong,
     text: JString<'l>,
 ) {
-    let Some(c) = take(h) else { return };
     let t: String = env.get_string(&text).map(|s| s.into()).unwrap_or_default();
     if t.is_empty() {
         return;
     }
-    if let Some(v) = c.viewer.as_ref() {
+    if let Some(v) = viewer(h) {
         let msg = ClipboardMsg { text: t };
         v.send_clipboard(msg);
     }
@@ -1132,10 +1153,10 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeSetDownl
     h: jlong,
     dir: JString<'l>,
 ) {
-    let Some(c) = take(h) else { return };
+    let Some(files) = core(h).map(|c| c.files.clone()) else { return };
     let d: String = env.get_string(&dir).map(|s| s.into()).unwrap_or_default();
     if !d.is_empty() {
-        c.files.set_dir(&d);
+        files.set_dir(&d);
         crate::info(&format!("文件保存目录：{d}"));
     }
 }
@@ -1148,14 +1169,15 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeSendFile
     h: jlong,
     path: JString<'l>,
 ) -> jlong {
-    let Some(c) = take(h) else { return 0 };
     let p: String = env.get_string(&path).map(|s| s.into()).unwrap_or_default();
-    let Some(v) = c.viewer.as_ref() else {
-        c.ev("file_failed", &format!("\"reason\":{}", jstr("还没有连接会话")));
+    let Some(v) = viewer(h) else {
+        if let Some(mut c) = core(h) {
+            c.ev("file_failed", &format!("\"reason\":{}", jstr("还没有连接会话")));
+        }
         return 0;
     };
     let out = v.outbox();
-    c.files.send(&out, &p) as jlong
+    v.files.send(&out, &p) as jlong
 }
 
 /// 副屏：把远端屏幕上的一块矩形作为独立屏投送。
@@ -1170,8 +1192,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeSecondar
     w: jint,
     hh: jint,
 ) {
-    let Some(c) = take(h) else { return };
-    let Some(v) = c.viewer.as_ref() else { return };
+    let Some(v) = viewer(h) else { return };
     if x < 0 {
         v.control(Control::Secondary(None));
     } else {
@@ -1192,8 +1213,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStats<'l
     _cls: JClass<'l>,
     h: jlong,
 ) -> jstring {
-    let Some(c) = take(h) else { return std::ptr::null_mut() };
-    let s = match c.viewer.as_ref() {
+    let s = match viewer(h) {
         Some(v) => {
             let sh = &v.shared;
             use std::sync::atomic::Ordering as O;
@@ -1215,6 +1235,23 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStats<'l
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_callbacks_can_read_while_poll_owns_core() {
+        let core = Core::new();
+        let handle = Arc::new(Handle { viewer: core.viewer.clone(), core: Mutex::new(core) });
+        let guard = handle.core.lock().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let other = handle.clone();
+        let reader = std::thread::spawn(move || {
+            let h = Arc::as_ptr(&other) as jlong;
+            tx.send(viewer(h).is_none()).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(guard);
+        reader.join().unwrap();
+        assert_eq!(result, Ok(true));
+    }
 
     #[test]
     fn pack_layout_is_stable() {
