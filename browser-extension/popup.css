@@ -1,0 +1,45 @@
+:root {
+  color-scheme: light dark;
+  font: 14px / 1.5 system-ui, sans-serif;
+}
+
+body {
+  width: 19rem;
+  margin: 0;
+  padding: 1rem;
+}
+
+form {
+  display: grid;
+  gap: 0.6rem;
+}
+
+label {
+  font-weight: 650;
+}
+
+input,
+button {
+  border: 1px solid ButtonBorder;
+  border-radius: 0.4rem;
+  padding: 0.55rem 0.65rem;
+  font: inherit;
+}
+
+button {
+  background: #185cab;
+  color: white;
+  cursor: pointer;
+}
+
+p {
+  margin: 0;
+}
+
+#error {
+  color: light-dark(#a71722, #ffadb2);
+}
+
+#error:empty {
+  display: none;
+}

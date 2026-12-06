@@ -63,9 +63,7 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
     var touchpadMode = true
         private set
 
-    private var zoom = 1f
-    private var panX = 0f
-    private var panY = 0f
+    private val viewport = RemoteViewport(::updateTransform) { sendAbs(padRx, padRy, 3, 0, it) }
     private var padRx = 0f
     private var padRy = 0f
     private var padInit = false
@@ -76,12 +74,6 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
     private var downY = 0f
     private var lastX = 0f
     private var lastY = 0f
-    private var pinchDist = 0f
-    private var pinchCx = 0f
-    private var pinchCy = 0f
-    private var zoomStart = 1f
-    private var scrollStartY = 0f
-    private var scrollAcc = 0
 
     init {
         setBackgroundColor(0xFF000000.toInt())
@@ -112,13 +104,13 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
 
     fun cycleFitMode(): FitMode {
         fitMode = if (fitMode == FitMode.FILL) FitMode.FIT else FitMode.FILL
-        zoom = 1f; panX = 0f; panY = 0f
+        viewport.reset()
         updateTransform()
         return fitMode
     }
 
     fun resetView() {
-        zoom = 1f; panX = 0f; panY = 0f
+        viewport.reset()
         updateTransform()
     }
 
@@ -299,15 +291,17 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
         val vw = width.toFloat(); val vh = height.toFloat()
         if (videoW <= 0 || videoH <= 0 || vw <= 0 || vh <= 0) return floatArrayOf(1f, 0f, 0f, 0f, 0f)
         val base = if (fitMode == FitMode.FILL) max(vw / videoW, vh / videoH) else min(vw / videoW, vh / videoH)
-        val sc = base * zoom
+        val sc = base * viewport.zoom
         val dw = videoW * sc; val dh = videoH * sc
-        return floatArrayOf(sc, (vw - dw) / 2f + panX, (vh - dh) / 2f + panY, dw, dh)
+        return floatArrayOf(sc, (vw - dw) / 2f + viewport.panX, (vh - dh) / 2f + viewport.panY, dw, dh)
     }
 
     private fun updateTransform() {
+        if (videoW <= 0 || videoH <= 0 || texture.width <= 0 || texture.height <= 0) return
         val t = transform()
         texture.setTransform(Matrix().apply {
-            setScale(t[0], t[0])
+            // TextureView 先把视频铺到组件大小，矩阵再把它映射到目标矩形。
+            setScale(t[3] / texture.width, t[4] / texture.height)
             postTranslate(t[1], t[2])
         })
         updateCursor()
@@ -337,29 +331,9 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (e.pointerCount >= 2) {
-            if (touching) { touching = false; moved = false }
-            when (e.actionMasked) {
-                MotionEvent.ACTION_POINTER_DOWN -> {
-                    pinchDist = hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1))
-                    pinchCx = (e.getX(0) + e.getX(1)) / 2f; pinchCy = (e.getY(0) + e.getY(1)) / 2f
-                    zoomStart = zoom; scrollStartY = pinchCy; scrollAcc = 0
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val d = hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1))
-                    val cx = (e.getX(0) + e.getX(1)) / 2f; val cy = (e.getY(0) + e.getY(1)) / 2f
-                    if (abs(d - pinchDist) > 12f) {
-                        if (pinchDist > 1f) zoom = (zoomStart * d / pinchDist).coerceIn(0.8f, 4f)
-                        panX += cx - pinchCx; panY += cy - pinchCy
-                        pinchCx = cx; pinchCy = cy; pinchDist = d
-                        updateTransform()
-                    } else {
-                        val step = ((cy - scrollStartY) / 24f).toInt()
-                        if (step != scrollAcc) { sendAbs(padRx, padRy, 3, 0, -(step - scrollAcc)); scrollAcc = step }
-                    }
-                }
-                MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> pinchDist = 0f
-            }
+        if (viewport.handleTouch(e, width, height)) {
+            touching = false
+            moved = false
             return true
         }
 
@@ -373,6 +347,7 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
                     touching = true; moved = false
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (!touching) return true
                     if (abs(e.x - downX) + abs(e.y - downY) > 6f) moved = true
                     if (moved) {
                         val k = (videoW.toFloat() / width.coerceAtLeast(1)).coerceIn(0.5f, 6f) * 0.9f
@@ -423,12 +398,6 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
 
     private var moveX = 0f
     private var moveY = 0f
-
-    private fun hypot(dx: Float, dy: Float): Float {
-        val a = max(abs(dx), abs(dy)); if (a == 0f) return 0f
-        val b = min(abs(dx), abs(dy)); val r = b / a
-        return a * kotlin.math.sqrt(1f + r * r)
-    }
 
     private class CursorView(context: Context) : View(context) {
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xEEFFFFFF.toInt() }

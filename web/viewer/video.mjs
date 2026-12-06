@@ -1,0 +1,123 @@
+const MAX_SIDE = 8192;
+const MAX_PIXELS = 33_554_432;
+const MAX_QUEUE_BYTES = 24 * 1024 * 1024;
+const MAX_QUEUED = 32;
+
+export function readVideo(reader) {
+  const seq = reader.u32();
+  const x = reader.u32();
+  const y = reader.u32();
+  const width = reader.u32();
+  const height = reader.u32();
+  const screenWidth = reader.u32();
+  const screenHeight = reader.u32();
+  const data = reader.vector();
+  const key = reader.bool();
+  reader.end();
+  const full = x === 0 && y === 0 && width === screenWidth && height === screenHeight;
+  if (!width || !height || screenWidth > MAX_SIDE || screenHeight > MAX_SIDE ||
+      screenWidth * screenHeight > MAX_PIXELS || x + width > screenWidth || y + height > screenHeight ||
+      (key && !full) || data[0] !== 0xff || data[1] !== 0xd8) {
+    throw new Error('远端画面格式无效。');
+  }
+  return { seq, x, y, width, height, screenWidth, screenHeight, data, full };
+}
+
+export class JpegScreen {
+  #canvas;
+  #context;
+  #queue = [];
+  #queuedBytes = 0;
+  #busy = false;
+  #closed = false;
+  #previous;
+  #revision = 0;
+  #requested = 0;
+  #onFrame;
+  #onKeyframe;
+
+  constructor(canvas, onFrame, onKeyframe) {
+    this.#canvas = canvas;
+    this.#context = canvas.getContext('2d', { alpha: false });
+    if (!this.#context) throw new Error('浏览器无法绘制远端画面。');
+    this.#onFrame = onFrame;
+    this.#onKeyframe = onKeyframe;
+  }
+
+  receive(reader) {
+    const next = readVideo(reader);
+    const expected = this.#previous && ((this.#previous.seq + 1) >>> 0);
+    const sameSize = this.#previous && next.screenWidth === this.#previous.screenWidth &&
+      next.screenHeight === this.#previous.screenHeight;
+    if (!next.full && (!sameSize || next.seq !== expected)) {
+      if (this.#previous) this.#resetQueue();
+      this.#request();
+      return;
+    }
+    if (next.full || this.#queue.length >= MAX_QUEUED || this.#queuedBytes + next.data.length > MAX_QUEUE_BYTES) {
+      this.#resetQueue(!next.full);
+      if (!next.full) {
+        this.#request();
+        return;
+      }
+    }
+    this.#previous = { seq: next.seq, screenWidth: next.screenWidth, screenHeight: next.screenHeight };
+    this.#queue.push(next);
+    this.#queuedBytes += next.data.length;
+    if (!this.#busy) void this.#draw();
+  }
+
+  #resetQueue(invalidate = true) {
+    this.#queue = [];
+    this.#queuedBytes = 0;
+    this.#previous = undefined;
+    if (invalidate) this.#revision++;
+  }
+
+  #request() {
+    if (Date.now() - this.#requested < 500) return;
+    this.#requested = Date.now();
+    this.#onKeyframe();
+  }
+
+  async #draw() {
+    this.#busy = true;
+    try {
+      while (this.#queue.length && !this.#closed) {
+        const next = this.#queue.shift();
+        const revision = this.#revision;
+        this.#queuedBytes -= next.data.length;
+        let image;
+        try {
+          image = await createImageBitmap(new Blob([next.data], { type: 'image/jpeg' }));
+          if (this.#closed || revision !== this.#revision) continue;
+          if (image.width !== next.width || image.height !== next.height) {
+            throw new Error('JPEG 尺寸不匹配');
+          }
+          if (next.full && (this.#canvas.width !== next.screenWidth || this.#canvas.height !== next.screenHeight)) {
+            this.#canvas.width = next.screenWidth;
+            this.#canvas.height = next.screenHeight;
+          }
+          this.#context.drawImage(image, next.x, next.y);
+          this.#onFrame(next.screenWidth, next.screenHeight);
+        } catch {
+          if (!this.#closed && revision === this.#revision) {
+            this.#resetQueue();
+            this.#request();
+          }
+        } finally {
+          image?.close();
+        }
+      }
+    } finally {
+      this.#busy = false;
+    }
+  }
+
+  close() {
+    this.#closed = true;
+    this.#resetQueue();
+    this.#canvas.width = 1;
+    this.#canvas.height = 1;
+  }
+}

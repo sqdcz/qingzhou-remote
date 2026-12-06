@@ -20,6 +20,7 @@ use crate::net::Framed;
 use crate::Config;
 
 /// 心跳超时：客户端每秒发一次，超过这个时间判离线
+const RELAY_GRANT_WINDOW: Duration = Duration::from_secs(120);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(35);
 // 在线路由保存在 peers；管理页面的最后在线时间最多每 30 秒刷盘一次。
 const PERSIST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -36,11 +37,12 @@ pub struct Signal {
     peers: Mutex<HashMap<String, Arc<Peer>>>,
     db: Db,
     cfg: Config,
+    presence: Option<std::sync::mpsc::SyncSender<Presence>>,
     /// 分配出去的会话。字段留全了但暂时只用来占位，
     /// 后续做"单账号最多 3 路并发"时要用到
     live: Mutex<HashMap<SessionId, LiveSession>>,
     /// 已发起但还没应答的会话：session -> (发起方, 被控方)
-    pending: Mutex<HashMap<SessionId, (String, String)>>,
+    pending: Mutex<HashMap<SessionId, (String, String, Instant)>>,
 }
 
 #[allow(dead_code)]
@@ -51,12 +53,37 @@ struct LiveSession {
     started: Instant,
 }
 
+enum Presence {
+    Online(DeviceHello),
+    Heartbeat(String),
+    Offline(String),
+}
+
 impl Signal {
-    pub fn new(db: Db, cfg: Config) -> Arc<Self> {
+    pub fn new(db: Db, cfg: Config, background_presence: bool) -> Arc<Self> {
+        let presence = if background_presence {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1024);
+            let database = db.clone();
+            std::thread::spawn(move || {
+                while let Ok(update) = rx.recv() {
+                    match update {
+                        Presence::Online(hello) => {
+                            if let Err(error) = db::upsert_device(&database, &hello) {
+                                log::warn(&format!("设备上线写入失败：{error}"));
+                            }
+                        }
+                        Presence::Heartbeat(id) => db::touch(&database, &id),
+                        Presence::Offline(id) => db::set_offline(&database, &id),
+                    }
+                }
+            });
+            Some(tx)
+        } else { None };
         Arc::new(Self {
             peers: Mutex::new(HashMap::new()),
             db,
             cfg,
+            presence,
             live: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
         })
@@ -118,7 +145,15 @@ impl Signal {
         }
 
         let id = hello.id.clone();
-        if db::is_banned(&self.db, &id) {
+        let banned = if self.presence.is_some() {
+            let path = self.cfg.db_path.clone();
+            let device = id.clone();
+            tokio::task::spawn_blocking(move || db::check_banned_read_only(&path, &device))
+                .await.map_err(|e| e.to_string())??
+        } else {
+            db::is_banned(&self.db, &id)
+        };
+        if banned {
             let ack = HelloAck {
                 ok: false,
                 reason: "该设备已被停用，请联系客服".into(),
@@ -129,15 +164,18 @@ impl Signal {
             return Ok(());
         }
 
-        db::upsert_device(
-            &self.db,
-            &DeviceHello {
-                id: id.clone(),
-                name: hello.name.clone(),
-                platform: hello.platform.label().to_string(),
-                version: hello.version.clone(),
-            },
-        )?;
+        let hello_record = DeviceHello {
+            id: id.clone(),
+            name: hello.name.clone(),
+            platform: hello.platform.label().to_string(),
+            version: hello.version.clone(),
+        };
+        let background_record = if self.presence.is_some() {
+            Some(hello_record)
+        } else {
+            db::upsert_device(&self.db, &hello_record)?;
+            None
+        };
 
         // 起写队列
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -152,6 +190,12 @@ impl Signal {
         // 同一 ID 重复登录：踢掉旧的
         {
             let mut map = self.peers.lock().unwrap();
+            if hello.platform == Platform::Web && map.contains_key(&id) {
+                return Err("该设备编号已在线，请刷新网页取得新编号".into());
+            }
+            if let (Some(queue), Some(record)) = (&self.presence, background_record) {
+                queue.try_send(Presence::Online(record)).map_err(|e| e.to_string())?;
+            }
             if let Some(old) = map.insert(id.clone(), peer.clone()) {
                 let _ = old.tx.send(qzoj_proto::encode(Kind::Bye, &[]));
             }
@@ -163,7 +207,7 @@ impl Signal {
             server_time: db::now(),
             observed: Some(public.clone()),
         };
-        let _ = peer.tx.send(qzoj_proto::encode_msg(Kind::HelloAck, &ack));
+        let _ = conn.write(Kind::HelloAck, &bincode::serialize(&ack).unwrap()).await;
 
         log::debug(&format!(
             "Hello 详情：{} / {} / {:?} / {}",
@@ -191,16 +235,19 @@ impl Signal {
         let id2 = id.clone();
         let result = this.clone().read_loop(&mut rd, &id2).await;
 
-        // 清理
+        // A superseded connection must not mark its replacement offline.
         {
             let mut map = this.peers.lock().unwrap();
-            if let Some(p) = map.get(&id) {
-                if Arc::ptr_eq(p, &peer) {
-                    map.remove(&id);
+            if map.get(&id).is_some_and(|p| Arc::ptr_eq(p, &peer)) {
+                map.remove(&id);
+                if let Some(queue) = &this.presence {
+                    let _ = queue.try_send(Presence::Offline(id.clone()));
                 }
             }
         }
-        db::set_offline(&this.db, &id);
+        if this.presence.is_none() {
+            db::set_offline(&this.db, &id);
+        }
         let _ = peer.tx.send(qzoj_proto::encode(Kind::Bye, &[]));
         writer.abort();
         log::info(&format!("设备下线 {id}"));
@@ -247,7 +294,11 @@ impl Signal {
                 if kind == Kind::Heartbeat {
                     last_beat = Instant::now();
                     if last_beat.duration_since(last_persisted) >= PERSIST_HEARTBEAT_INTERVAL {
-                        db::touch(&self.db, id);
+                        if let Some(queue) = &self.presence {
+                            let _ = queue.try_send(Presence::Heartbeat(id.to_owned()));
+                        } else {
+                            db::touch(&self.db, id);
+                        }
                         last_persisted = Instant::now();
                     }
                     if let Some(p) = self.peers.lock().unwrap().get(id) {
@@ -353,18 +404,19 @@ impl Signal {
             return Ok(());
         };
 
-        let from_public = self
-            .peers
-            .lock()
-            .unwrap()
-            .get(from)
-            .map(|p| p.public.clone());
+        let source = self.peers.lock().unwrap().get(from).cloned()
+            .ok_or_else(|| "连接发起方已离线".to_string())?;
+        let from_public = Some(source.public.clone());
 
         // 记下谁发起的，应答时要用
-        self.pending
-            .lock()
-            .unwrap()
-            .insert(req.session, (from.to_string(), req.target.clone()));
+        {
+            let mut pending = self.pending.lock().unwrap();
+            pending.retain(|_, (_, _, at)| at.elapsed() < RELAY_GRANT_WINDOW);
+            if pending.contains_key(&req.session) || self.live.lock().unwrap().contains_key(&req.session) {
+                return Err("会话编号已使用".into());
+            }
+            pending.insert(req.session, (from.to_string(), req.target.clone(), Instant::now()));
+        }
 
         // 排查"连不上"时最需要这一行。只打长度不打内容——密码不能进日志。
         log::debug(&format!(
@@ -378,9 +430,9 @@ impl Signal {
         let incoming = Incoming {
             session: req.session,
             from: from.to_string(),
-            from_name: req.from_name,
-            from_platform: req.from_platform,
-            ask_confirm: req.ask_confirm,
+            from_name: source.name.clone(),
+            from_platform: source.platform,
+            ask_confirm: req.ask_confirm || source.platform == Platform::Web,
             peer_public: from_public,
             // 密码只在两端之间传递，服务端不落库、不打日志
             pwd: req.pwd,
@@ -391,13 +443,19 @@ impl Signal {
     }
 
     fn handle_answer(&self, from: &str, ans: Answer) -> Result<(), String> {
-        let pair = self.pending.lock().unwrap().remove(&ans.session);
+        let pair = {
+            let mut pending = self.pending.lock().unwrap();
+            if pending.get(&ans.session).is_some_and(|(_, target, _)| target != from) {
+                return Err(format!("会话 {} 的应答方不符", ans.session));
+            }
+            pending.remove(&ans.session)
+        };
         // 密码对不对由被控端判定，服务器只负责如实转告发起方
         let pwd_ok = ans.pwd_ok;
         let reject_reason = ans.reason.clone();
         let (initiator, callee) = match pair {
-            Some(v) => v,
-            None => return Err(format!("会话 {} 不在等待应答状态", ans.session)),
+            Some((caller, target, at)) if at.elapsed() < RELAY_GRANT_WINDOW => (caller, target),
+            _ => return Err(format!("会话 {} 不在等待应答状态", ans.session)),
         };
         if callee != from {
             return Err(format!("会话 {} 的应答方不符", ans.session));
@@ -442,10 +500,10 @@ impl Signal {
             peer_platform: from_platform,
             candidates: if accept { candidates } else { Vec::new() },
         };
-        let _ = peer.tx.send(qzoj_proto::encode_msg(Kind::AnswerBack, &back));
-
         if accept {
-            self.live.lock().unwrap().insert(
+            let mut live = self.live.lock().unwrap();
+            live.retain(|_, session| session.started.elapsed() < RELAY_GRANT_WINDOW);
+            live.insert(
                 ans.session,
                 LiveSession {
                     from: initiator.clone(),
@@ -454,6 +512,7 @@ impl Signal {
                     started: Instant::now(),
                 },
             );
+            drop(live);
             db::open_session(&self.db, ans.session, &initiator, from, "p2p");
             if !pwd_ok {
                 log::warn(&format!("会话 {} 密码校验未通过，已拒绝", ans.session));
@@ -461,10 +520,21 @@ impl Signal {
         } else if ans.accept && !pwd_ok {
             log::warn(&format!("会话 {} 密码不正确，已通知发起方", ans.session));
         }
+        let _ = peer.tx.send(qzoj_proto::encode_msg(Kind::AnswerBack, &back));
         Ok(())
     }
 
     fn grant_relay(&self, from: &str, req: RelayRequest) -> Result<(), String> {
+        let allowed = self.live.lock().unwrap().get(&req.session).is_some_and(|session| {
+            session.from == from && session.to == req.target && session.started.elapsed() < RELAY_GRANT_WINDOW
+        });
+        if !allowed {
+            let rejected = RelayGrant { session: req.session, ok: false,
+                reason: "中继请求缺少有效的已同意会话，请重新连接".into(),
+                relay: String::new(), token: String::new(), as_host: false };
+            self.send_to(from, Kind::RelayGrant, &rejected);
+            return Ok(());
+        }
         let token = crate::make_relay_token(&self.cfg.secret, req.session);
         let relay = format!("{}:{}", self.cfg.public_host, self.cfg.relay_port);
         // 主控端：initiator = true

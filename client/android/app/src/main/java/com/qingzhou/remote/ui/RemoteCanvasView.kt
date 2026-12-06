@@ -64,8 +64,7 @@ class RemoteCanvasView(context: Context) : View(context) {
 
     fun cycleFitMode(): FitMode {
         fitMode = if (fitMode == FitMode.FILL) FitMode.FIT else FitMode.FILL
-        panX = 0f
-        panY = 0f
+        viewport.recenter()
         invalidate()
         return fitMode
     }
@@ -89,10 +88,7 @@ class RemoteCanvasView(context: Context) : View(context) {
         }
     }
 
-    /** 本地缩放：1 = 刚铺满 */
-    private var zoom = 1f
-    private var panX = 0f
-    private var panY = 0f
+    private val viewport = RemoteViewport(::invalidate) { send(3, 0, it) }
 
     /**
      * 画面变换参数。FILL 用 max(宽比, 高比) 保证铺满（多余部分裁掉，可双指平移看）；
@@ -104,11 +100,11 @@ class RemoteCanvasView(context: Context) : View(context) {
         val bw = bmp.width.toFloat()
         val bh = bmp.height.toFloat()
         val base = if (fitMode == FitMode.FILL) max(vw / bw, vh / bh) else min(vw / bw, vh / bh)
-        val s = base * zoom
+        val s = base * viewport.zoom
         val dw = bw * s
         val dh = bh * s
-        val left = (vw - dw) / 2f + panX
-        val top = (vh - dh) / 2f + panY
+        val left = (vw - dw) / 2f + viewport.panX
+        val top = (vh - dh) / 2f + viewport.panY
         return floatArrayOf(s, left, top, dw, dh)
     }
 
@@ -136,9 +132,7 @@ class RemoteCanvasView(context: Context) : View(context) {
     fun remoteSize(): Pair<Int, Int> = sw to sh
 
     fun resetView() {
-        zoom = 1f
-        panX = 0f
-        panY = 0f
+        viewport.reset()
         invalidate()
     }
 
@@ -177,9 +171,7 @@ class RemoteCanvasView(context: Context) : View(context) {
             Canvas(screen!!).drawColor(Color.BLACK)
             sw = nsw
             sh = nsh
-            zoom = 1f
-            panX = 0f
-            panY = 0f
+            viewport.reset()
         }
 
         // H.264 不走 Bitmap：交给外层 TextureView + MediaCodec Surface。
@@ -215,7 +207,6 @@ class RemoteCanvasView(context: Context) : View(context) {
 
         // 绘制和触摸映射共用 transform，绝不各算一套（否则点了偏）
         val t = transform(bmp)
-        val s = t[0]
         val left = t[1]
         val top = t[2]
         val dw = t[3]
@@ -231,12 +222,6 @@ class RemoteCanvasView(context: Context) : View(context) {
     private var downAt = 0L
     private var downX = 0f
     private var downY = 0f
-
-    // 双指缩放
-    private var pinchDist = 0f
-    private var pinchCx = 0f
-    private var pinchCy = 0f
-    private var zoomStart = 1f
 
     private fun toRemote(x: Float, y: Float): Pair<Int, Int> {
         val bmp = screen ?: return 0 to 0
@@ -300,55 +285,11 @@ class RemoteCanvasView(context: Context) : View(context) {
 
     private var touching = false
     private var moved = false          // 本次触摸是否已经移动（区分点击与滑动）
-    private var pinching = false       // 双指是否捏合/平移（而非滚动）
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        val pointers = e.pointerCount
-
-        // 双指：捏合缩放/平移，或上下滑滚动
-        if (pointers >= 2) {
-            if (touching) { touching = false; moved = false }
-            when (e.actionMasked) {
-                MotionEvent.ACTION_POINTER_DOWN -> {
-                    val d = hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1))
-                    pinchDist = d
-                    pinchCx = (e.getX(0) + e.getX(1)) / 2f
-                    pinchCy = (e.getY(0) + e.getY(1)) / 2f
-                    zoomStart = zoom
-                    scrollStartY = pinchCy
-                    scrollAcc = 0
-                    pinching = false
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val d = hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1))
-                    val cx = (e.getX(0) + e.getX(1)) / 2f
-                    val cy = (e.getY(0) + e.getY(1)) / 2f
-                    // 距离变化超过 12px 才算捏合缩放；否则当滚动
-                    if (kotlin.math.abs(d - pinchDist) > 12f) {
-                        pinching = true
-                        if (pinchDist > 1f) {
-                            zoom = (zoomStart * (d / pinchDist)).coerceIn(0.8f, 4f)
-                        }
-                        panX += cx - pinchCx
-                        panY += cy - pinchCy
-                        pinchCx = cx
-                        pinchCy = cy
-                        pinchDist = d
-                        invalidate()
-                    } else {
-                        // 双指整体上下滑 = 滚轮。滑得越远，增量越大
-                        val dy = cy - scrollStartY
-                        val step = (dy / 24f).toInt()
-                        if (step != scrollAcc) {
-                            send(3, 0, -(step - scrollAcc))   // 3 = Wheel
-                            scrollAcc = step
-                        }
-                    }
-                }
-                MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    pinchDist = 0f
-                }
-            }
+        if (viewport.handleTouch(e, width, height)) {
+            touching = false
+            moved = false
             return true
         }
 
@@ -429,6 +370,7 @@ class RemoteCanvasView(context: Context) : View(context) {
                 moved = false
             }
             MotionEvent.ACTION_MOVE -> {
+                if (!touching) return
                 val dx = e.x - padLastX
                 val dy = e.y - padLastY
                 padLastX = e.x
@@ -497,18 +439,6 @@ class RemoteCanvasView(context: Context) : View(context) {
         )
     }
 
-    // 双指滚动累计量
-    private var scrollStartY = 0f
-    private var scrollAcc = 0
-
-    private fun hypot(dx: Float, dy: Float): Float {
-        val a = max(abs(dx), abs(dy))
-        if (a == 0f) return 0f
-        val b = min(abs(dx), abs(dy))
-        val r = b / a
-        return a * kotlin.math.sqrt(1f + r * r)
-    }
-
     /**
      * 当前可见的远端矩形（像素）。给「设为副屏」用：
      * 用户双指放大到想看的区域，点一下副屏，就把这块单独投送。
@@ -537,5 +467,100 @@ class RemoteCanvasView(context: Context) : View(context) {
         screen?.recycle()
         screen = null
         super.onDetachedFromWindow()
+    }
+}
+
+/** JPEG 和 H.264 共用的本地视口与双指手势。 */
+internal class RemoteViewport(
+    private val onTransformChanged: () -> Unit,
+    private val onScroll: (Int) -> Unit,
+) {
+    var zoom = 1f
+        private set
+    var panX = 0f
+        private set
+    var panY = 0f
+        private set
+
+    private var multiTouch = false
+    private var pinching = false
+    private var span = 0f
+    private var focusX = 0f
+    private var focusY = 0f
+    private var scrollSteps = 0
+
+    fun recenter() {
+        panX = 0f
+        panY = 0f
+    }
+
+    fun reset() {
+        zoom = 1f
+        recenter()
+    }
+
+    /** 从第二根手指按下起，消费整段触摸序列，包括最后一根手指的抬起。 */
+    fun handleTouch(event: MotionEvent, width: Int, height: Int): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                multiTouch = false
+                pinching = false
+                return false
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val consumed = multiTouch
+                multiTouch = false
+                return consumed
+            }
+        }
+        if (event.pointerCount < 2) return multiTouch
+        multiTouch = true
+
+        // POINTER_UP 仍包含正在抬起的手指。用剩余手指重设基准，避免画面跳动。
+        val lifted = if (event.actionMasked == MotionEvent.ACTION_POINTER_UP) event.actionIndex else -1
+        if (lifted >= 0 && event.pointerCount == 2) return true
+        val first = if (lifted == 0) 1 else 0
+        val next = first + 1
+        val second = if (lifted == next) next + 1 else next
+        val x0 = event.getX(first)
+        val y0 = event.getY(first)
+        val x1 = event.getX(second)
+        val y1 = event.getY(second)
+        val currentSpan = kotlin.math.hypot(x0 - x1, y0 - y1)
+        val currentX = (x0 + x1) / 2f
+        val currentY = (y0 + y1) / 2f
+
+        when (event.actionMasked) {
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
+                span = currentSpan
+                focusX = currentX
+                focusY = currentY
+                scrollSteps = 0
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (pinching || abs(currentSpan - span) > 12f) {
+                    pinching = true
+                    val nextZoom = if (span > 1f) (zoom * (currentSpan / span)).coerceIn(0.8f, 4f) else zoom
+                    val scale = nextZoom / zoom
+                    val centerX = width / 2f
+                    val centerY = height / 2f
+                    // 旧焦点下的内容在缩放后跟随新焦点。使用实际应用的缩放比，触及边界时仍可平移。
+                    panX = currentX - centerX - (focusX - centerX - panX) * scale
+                    panY = currentY - centerY - (focusY - centerY - panY) * scale
+                    zoom = nextZoom
+                    span = currentSpan
+                    focusX = currentX
+                    focusY = currentY
+                    onTransformChanged()
+                } else {
+                    val steps = ((currentY - focusY) / 24f).toInt()
+                    if (steps != scrollSteps) {
+                        onScroll(-(steps - scrollSteps))
+                        scrollSteps = steps
+                    }
+                }
+            }
+        }
+        return true
     }
 }

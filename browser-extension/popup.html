@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>轻舟远程网页被控</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.mjs"></script>
+</head>
+<body>
+  <form id="launcher" autocomplete="off">
+    <label for="origin">轻舟服务器地址</label>
+    <input id="origin" type="text" inputmode="url" placeholder="https://qingzhou.example"
+           aria-describedby="origin-hint" spellcheck="false" required autofocus>
+    <p id="origin-hint">请输入你有权访问的 HTTPS 源地址，可包含端口。开发时可使用本机回环 HTTP 地址。</p>
+    <button type="submit">打开网页被控</button>
+    <p id="error" role="alert"></p>
+  </form>
+</body>
+</html>

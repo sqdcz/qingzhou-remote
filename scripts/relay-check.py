@@ -17,7 +17,9 @@ Windows 被控、两边不在同一局域网时的实际路径。
 前置：server/qzoj 已 cargo build --release（必须含中继双发的修复）
 """
 
+import argparse
 import os
+import tempfile
 import socket
 import struct
 import subprocess
@@ -25,12 +27,11 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SERVER = os.path.join(ROOT, "server/qzoj/target/release/qzoj-server")
+SERVER = os.path.join(ROOT, "server/qzoj/target/release/qzoj-server" + (".exe" if os.name == "nt" else ""))
 
 SIGNAL_PORT = 21946
 RELAY_PORT = 21947
 API_PORT = 18091
-DB = "/tmp/qz-relay-test.db"
 ADMIN_TOKEN = "relay-token"
 
 KIND = {
@@ -140,12 +141,12 @@ class Conn:
             pass
 
 
-def start_server():
-    if os.path.exists(DB):
-        os.remove(DB)
+def start_server(binary, directory):
     env = {
         **os.environ,
-        "QZOJ_DB": DB,
+        "QZOJ_DB": os.path.join(directory, "relay.db"),
+        "QZOJ_LISTEN": "127.0.0.1",
+        "QZOJ_PUBLIC": "127.0.0.1",
         "QZOJ_SIGNAL_PORT": str(SIGNAL_PORT),
         "QZOJ_RELAY_PORT": str(RELAY_PORT),
         "QZOJ_API_PORT": str(API_PORT),
@@ -153,10 +154,8 @@ def start_server():
         "QZOJ_UNLIMITED": "1",
         "QZOJ_LOG_LEVEL": "debug",
     }
-    p = subprocess.Popen(
-        [SERVER], env=env,
-        stdout=open("/tmp/qz-relay-server.log", "wb"), stderr=subprocess.STDOUT,
-    )
+    with open(os.path.join(directory, "server.log"), "wb") as log:
+        p = subprocess.Popen([binary], env=env, stdout=log, stderr=subprocess.STDOUT)
     for _ in range(80):
         try:
             with socket.create_connection(("127.0.0.1", SIGNAL_PORT), timeout=0.5):
@@ -164,6 +163,7 @@ def start_server():
         except OSError:
             time.sleep(0.15)
     p.kill()
+    p.wait()
     raise SystemExit("服务端起不来（先编 server/qzoj）")
 
 
@@ -220,8 +220,9 @@ def drain(c):
     return k, p
 
 
-def main():
-    srv = start_server()
+def run_case(binary, directory, initiator_first):
+    RESULT.clear()
+    srv = start_server(binary, directory)
     master = slave = rm = rs = None
     try:
         print("== 跨网中继配对（直连失败后的唯一退路） ==")
@@ -231,8 +232,23 @@ def main():
               f"主控={master_id} 被控={slave_id}")
 
         session = 20261203001
-        # 主控申请中继：target 填被控的 id
-        master.send(KIND["RelayRequest"], w_u64(session) + w_str(slave_id))
+        relay_request = w_u64(session) + w_str(slave_id)
+        master.send(KIND["RelayRequest"], relay_request)
+        _, rejected = master.wait([KIND["RelayGrant"]], timeout=5)
+        check("确认前不会签发中继令牌", rejected is not None and not parse_grant(rejected)["ok"])
+        master.send(KIND["Connect"], w_u64(session) + w_str(slave_id) + w_str("测试主控")
+                    + w_u32(2) + w_u8(True) + w_str("fixture"))
+        _, incoming = slave.wait([KIND["Incoming"]], timeout=5)
+        if not incoming or r_u64(incoming, 0)[0] != session:
+            raise SystemExit("被控端没有收到正常连接请求")
+        slave.send(KIND["Answer"], w_u64(session) + w_u8(True) + w_str("") + w_u8(True))
+        _, answer = master.wait([KIND["AnswerBack"]], timeout=5)
+        if not answer or r_u64(answer, 0)[0] != session or answer[8] != 1:
+            raise SystemExit("主控端没有收到被控端确认")
+        slave.send(KIND["RelayRequest"], w_u64(session) + w_str(master_id))
+        _, wrong_role = slave.wait([KIND["RelayGrant"]], timeout=5)
+        check("令牌只发给已确认会话的发起方", wrong_role is not None and not parse_grant(wrong_role)["ok"])
+        master.send(KIND["RelayRequest"], relay_request)
 
         # 关键断言：服务端要给【双方】都发 RelayGrant
         km, pm = master.wait([KIND["RelayGrant"]], timeout=8)
@@ -253,21 +269,14 @@ def main():
         check("主控 grant.as_host=false", gm["as_host"] is False)
         check("被控 grant.as_host=true", gs["as_host"] is True)
 
-        # 双方拿 token 进中继。主控 initiator=true，被控 initiator=false。
-        # 被控先连，先挂起等主控；主控再连，触发配对。
-        rs, ack_s = relay_auth(session, gs["token"], False, timeout=8)
-        check("被控先进中继（waiting=true）",
-              ack_s is not None and ack_s["ok"] and ack_s["waiting"],
-              str(ack_s))
-
-        rm, ack_m = relay_auth(session, gm["token"], True, timeout=8)
-        check("主控进中继配对成功（waiting=false）",
-              ack_m is not None and ack_m["ok"] and not ack_m["waiting"],
-              str(ack_m))
-
-        # 说明：先到的一方（被控）挂进 waiting map 后就直接进 pipe 了，
-        # 服务端不会再给它写第二个 ack——所以这里不检查被控的 ack，
-        # 用下面的「双向数据能穿透」来证明它确实配上了。
+        first, first_ack = relay_auth(session, gm["token"], initiator_first, timeout=8)
+        second, second_ack = relay_auth(session, gm["token"], not initiator_first, timeout=8)
+        rm, rs = (first, second) if initiator_first else (second, first)
+        check("先到的一端等待配对", first_ack is not None and first_ack["ok"] and first_ack["waiting"])
+        check("后到的一端收到配对确认", second_ack is not None and second_ack["ok"] and not second_ack["waiting"])
+        kind, payload = first.wait([KIND["RelayAuth"]], timeout=5)
+        check("先到的一端也收到配对完成确认",
+              kind == KIND["RelayAuth"] and payload == w_u8(True) + w_str("") + w_u8(False))
 
         # 双向传数据：中继对收到的帧会原样转发给对端
         ping = b"PING-from-master"
@@ -295,6 +304,19 @@ def main():
             srv.wait(timeout=5)
         except subprocess.TimeoutExpired:
             srv.kill()
+            srv.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--server", default=SERVER, help="path to a compiled server executable")
+    args = parser.parse_args()
+    outcomes = []
+    for initiator_first in (False, True):
+        print("被控端先到" if not initiator_first else "主控端先到", flush=True)
+        with tempfile.TemporaryDirectory(prefix="qz-relay-") as directory:
+            outcomes.append(run_case(os.path.abspath(args.server), directory, initiator_first))
+    return int(any(outcomes))
 
 
 if __name__ == "__main__":

@@ -110,7 +110,12 @@ pub fn run(role_arg: &str) -> Result<(), String> {
         .expect("运行时创建失败");
 
     let result = rt.block_on(async move {
-        let db = db::open(&cfg.db_path)?;
+        let signal_wal_normal = role == "signal"
+            && std::env::var("QZOJ_SIGNAL_WAL_NORMAL").as_deref() == Ok("1");
+        let db = db::open(&cfg.db_path, signal_wal_normal)?;
+        if signal_wal_normal {
+            log::info("信令 SQLite WAL 使用 NORMAL 同步模式");
+        }
         db::migrate_settings(&db);
         // QZOJ_UNLIMITED 只作为**首次启动的默认值**；之后以数据库为准，
         // 因为后台可以随时改，环境变量每次启动都覆盖会让人以为开关失效。
@@ -153,7 +158,7 @@ pub fn run(role_arg: &str) -> Result<(), String> {
 
         match role.as_str() {
             "signal" => {
-                let s = signal::Signal::new(db, cfg);
+                let s = signal::Signal::new(db, cfg, signal_wal_normal);
                 s.run().await
             }
             "relay" => {
@@ -168,7 +173,7 @@ pub fn run(role_arg: &str) -> Result<(), String> {
                 // 单机部署：三个服务并发跑，任意一个退出就整体退出
                 let c2 = cfg.clone();
                 let c3 = cfg.clone();
-                let s = signal::Signal::new(db.clone(), cfg);
+                let s = signal::Signal::new(db.clone(), cfg, false);
                 let r = relay::Relay::new(c2, db.clone());
                 let db3 = db;
                 let a = tokio::spawn(async move {

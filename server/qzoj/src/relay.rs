@@ -40,8 +40,7 @@ pub struct Relay {
 }
 
 struct Waiting {
-    stream: TcpStream,
-    from: String,
+    ready: tokio::sync::oneshot::Receiver<(Framed, String)>,
     at: Instant,
 }
 
@@ -76,7 +75,7 @@ impl Relay {
                 for k in expired {
                     // 取出流时要显式关闭，否则对端会一直等
                     if let Some(w) = this.waiting.lock().unwrap().remove(&k) {
-                        drop(w.stream);
+                        drop(w);
                         log::warn(&format!("会话 {} 等待对方超时，已关闭", k.0));
                     }
                 }
@@ -127,56 +126,39 @@ impl Relay {
         let key = (req.session, req.initiator);
         let peer_key = (req.session, !req.initiator);
 
-        // 看对方在不在
+        // Reserve or claim a slot before awaiting any I/O. Otherwise peers arriving
+        // together can both see an empty map and wait for each other indefinitely.
+        let (sender, receiver) = tokio::sync::oneshot::channel();
         let peer = {
             let mut map = self.waiting.lock().unwrap();
-            map.remove(&peer_key)
+            let peer = map.remove(&peer_key);
+            if peer.is_none() {
+                map.insert(key, Waiting { ready: receiver, at: Instant::now() });
+            }
+            peer
         };
 
-        match peer {
-            Some(p) => {
-                // 配对成功：告诉双方可以开始了
-                let ack = RelayAuthAck {
-                    ok: true,
-                    reason: String::new(),
-                    waiting: false,
-                };
-                conn.write(Kind::RelayAuth, &bincode::serialize(&ack).unwrap())
-                    .await?;
+        let ready = RelayAuthAck { ok: true, reason: String::new(), waiting: false };
+        let ready = bincode::serialize(&ready).map_err(|e| e.to_string())?;
+        if let Some(peer) = peer {
+            let remaining = WAIT_TIMEOUT.saturating_sub(peer.at.elapsed());
+            let (mut waiting, waiting_from) = tokio::time::timeout(remaining, peer.ready)
+                .await.map_err(|_| "等待对端中继超时".to_string())?
+                .map_err(|_| "对端中继连接已关闭".to_string())?;
 
-                let (a, b) = (conn.into_stream(), p.stream);
-                let kbps = crate::access::speed_limit(&self.db);
-                log::info(&format!(
-                    "中继会话 {} 接通：{} <-> {}（{}）{}",
-                    req.session, from, p.from, if req.initiator { "主控先到" } else { "被控先到" },
-                    if kbps > 0 { format!("，限速 {kbps} kbps") } else { String::new() }
-                ));
-                self.pipe(req.session, a, b, kbps).await
-            }
-            None => {
-                // 对方还没来：回一句"等着"，然后挂起
-                let ack = RelayAuthAck {
-                    ok: true,
-                    reason: String::new(),
-                    waiting: true,
-                };
-                conn.write(Kind::RelayAuth, &bincode::serialize(&ack).unwrap())
-                    .await?;
-                let stream = conn.into_stream();
-                self.waiting.lock().unwrap().insert(
-                    key,
-                    Waiting {
-                        stream,
-                        from,
-                        at: Instant::now(),
-                    },
-                );
-                Ok(())
-            }
+            // Both desktop and Android wait for waiting=false, including the first peer.
+            waiting.write(Kind::RelayAuth, &ready).await?;
+            conn.write(Kind::RelayAuth, &ready).await?;
+            let kbps = crate::access::speed_limit(&self.db);
+            log::info(&format!("中继会话 {} 接通：{} <-> {}", req.session, from, waiting_from));
+            self.pipe(req.session, conn.into_stream(), waiting.into_stream(), kbps).await
+        } else {
+            let ack = RelayAuthAck { ok: true, reason: String::new(), waiting: true };
+            conn.write(Kind::RelayAuth, &bincode::serialize(&ack).unwrap()).await?;
+            sender.send((conn, from)).map_err(|_| "等待对端中继已取消".to_string())
         }
     }
 
-    /// 双向转发 + 计量
     async fn pipe(
         &self,
         session: SessionId,

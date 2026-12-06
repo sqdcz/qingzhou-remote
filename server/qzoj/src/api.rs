@@ -21,7 +21,7 @@ use crate::Config;
 /// 后台页面（编译期内嵌，部署时只要一个二进制）
 const ADMIN_HTML: &str = include_str!("../web/index.html");
 /// 网页被控端页面。和后台是两个独立的 HTML，互不影响
-const WEB_HTML: &str = include_str!("../../../web/index.html");
+
 /// 后台首页右上角的入口，替换 `<!--WEB_ENTRY-->` 占位
 const WEB_ENTRY: &str = r#"<a class="weblink" href="/web" target="_blank" rel="noopener" title="用浏览器作为被控端">网页被控</a>"#;
 
@@ -37,6 +37,8 @@ pub async fn run(cfg: Config, db: Db) -> Result<(), String> {
         token: cfg.admin_token.clone(),
         // 桥接固定走本机回环：信令可能只监听 127.0.0.1，走公网地址反而连不上
         signal_port: cfg.signal_port,
+        relay_port: cfg.relay_port,
+        relay_secret: cfg.secret,
     });
 
     loop {
@@ -56,6 +58,8 @@ struct Ctx {
     token: String,
     /// 本机信令端口，WebSocket 桥接要往这里转
     signal_port: u16,
+    relay_port: u16,
+    relay_secret: String,
 }
 
 struct Req {
@@ -100,12 +104,22 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
         }
     }
 
-    let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+    if head_end > 64 * 1024 {
+        return Ok(());
+    }
+    let head = String::from_utf8_lossy(&raw[..head_end]);
     let mut lines = head.lines();
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
-    let target = parts.next().unwrap_or("/").to_string();
+    let target = parts.next().unwrap_or("/");
+    let (path, query) = split_query(target);
+
+    if method == "GET" {
+        if let Some((media_type, bytes)) = viewer_asset(&path) {
+            return respond_with_headers(&mut sock, 200, media_type, bytes, VIEWER_HEADERS).await;
+        }
+    }
 
     let mut content_len = 0usize;
     let mut auth = String::new();
@@ -122,22 +136,23 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
         }
     }
 
-    // WebSocket 升级：浏览器被控端走这条路。
-    // 必须在读 body 之前拦下——升级请求没有 body，接着往下读会一直阻塞到超时。
-    if let Some(key) = ws::find_key(&head) {
-        let accept = ws::accept_key(&key);
-        // 不能用 Rust 的行续接（反斜杠换行）：续接会保留下一行的缩进，
-        // 响应头里就会冒出十几个空格，浏览器解析 Sec-WebSocket-Accept 时拿到空值直接断。
-        let resp = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        sock.write_all(resp.as_bytes()).await.map_err(|e| e.to_string())?;
-        sock.flush().await.ok();
-        // 握手读完时可能已经把第一帧一起读进来了，必须原样交给桥接，
-        // 否则浏览器发的第一条 Hello 直接丢，表现是"连上了但一直不上线"
-        let leftover = raw[head_end..].to_vec();
-        let signal = format!("127.0.0.1:{}", ctx.signal_port);
-        return ws::bridge(sock, leftover, signal).await;
+    if matches!(path.as_str(), "/ws" | "/relay-ws") {
+        let relay = path == "/relay-ws";
+        let key = match ws::handshake_key(&head, relay, _peer.ip().is_loopback()) {
+            Ok(key) => key,
+            Err(ws::HandshakeError::Invalid) => {
+                return respond(&mut sock, 400, "text/plain", b"Invalid WebSocket handshake").await;
+            }
+            Err(ws::HandshakeError::Origin) => {
+                return respond(&mut sock, 403, "text/plain", b"WebSocket origin denied").await;
+            }
+        };
+        ws::upgrade(&mut sock, key).await?;
+        let leftover = raw.split_off(head_end);
+        if relay {
+            return ws::relay_bridge(sock, leftover, ctx.relay_port, &ctx.relay_secret, &ctx.db).await;
+        }
+        return ws::signal_bridge(sock, leftover, ctx.signal_port).await;
     }
 
     // 读 body
@@ -151,7 +166,6 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
     }
     let body = String::from_utf8_lossy(&body[..body.len().min(content_len.max(body.len()))]).to_string();
 
-    let (path, query) = split_query(&target);
     // 认证方案名 Bearer 按 RFC 6750 大小写不敏感，这里两种都认
     let scheme_len = "Bearer ".len();
     let authed = auth
@@ -170,6 +184,43 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
 
     let (status, ctype, payload) = route(&ctx, req).await?;
     respond(&mut sock, status, &ctype, &payload).await
+}
+
+const VIEWER_HEADERS: &str = concat!(
+    "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; ",
+    "connect-src 'self'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n",
+    "Permissions-Policy: display-capture=(self), camera=(), microphone=()\r\n",
+    "Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n",
+);
+
+fn viewer_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
+    const JS: &str = "text/javascript; charset=utf-8";
+    Some(match path {
+        "/web" | "/web/" | "/web/index.html" => ("text/html; charset=utf-8", include_bytes!("../../../web/index.html")),
+        "/host/main.mjs" => (JS, include_bytes!("../../../web/host/main.mjs")),
+        "/host/session.mjs" => (JS, include_bytes!("../../../web/host/session.mjs")),
+        "/host/capture.mjs" => (JS, include_bytes!("../../../web/host/capture.mjs")),
+        "/host/host.css" => ("text/css; charset=utf-8", include_bytes!("../../../web/host/host.css")),
+        "/viewer" | "/viewer/" | "/viewer.html" => (
+            "text/html; charset=utf-8",
+            include_bytes!("../../../web/viewer.html"),
+        ),
+        "/viewer/viewer.css" => ("text/css; charset=utf-8", include_bytes!("../../../web/viewer/viewer.css")),
+        "/viewer/main.mjs" => (JS, include_bytes!("../../../web/viewer/main.mjs")),
+        "/viewer/session.mjs" => (JS, include_bytes!("../../../web/viewer/session.mjs")),
+        "/viewer/protocol.mjs" => (JS, include_bytes!("../../../web/viewer/protocol.mjs")),
+        "/viewer/input.mjs" => (JS, include_bytes!("../../../web/viewer/input.mjs")),
+        "/viewer/video.mjs" => (JS, include_bytes!("../../../web/viewer/video.mjs")),
+        "/viewer/vendor/chacha.mjs" => (JS, include_bytes!("../../../web/viewer/vendor/chacha.mjs")),
+        "/viewer/vendor/_arx.mjs" => (JS, include_bytes!("../../../web/viewer/vendor/_arx.mjs")),
+        "/viewer/vendor/_poly1305.mjs" => (JS, include_bytes!("../../../web/viewer/vendor/_poly1305.mjs")),
+        "/viewer/vendor/utils.mjs" => (JS, include_bytes!("../../../web/viewer/vendor/utils.mjs")),
+        "/viewer/vendor/LICENSE" => (
+            "text/plain; charset=utf-8",
+            include_bytes!("../../../web/viewer/vendor/LICENSE"),
+        ),
+        _ => return None,
+    })
 }
 
 fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -220,9 +271,7 @@ async fn route(ctx: &Ctx, req: Req) -> Result<(u16, String, Vec<u8>), String> {
     let html = "text/html; charset=utf-8".to_string();
 
     // 网页被控端
-    if req.path == "/web" || req.path == "/web/" || req.path == "/web/index.html" {
-        return Ok((200, html, WEB_HTML.as_bytes().to_vec()));
-    }
+
 
     // 后台首页。顺手把「网页被控」的入口塞进去，不然没人知道有这个页面
     if req.path == "/" || req.path == "/index.html" {
@@ -422,16 +471,27 @@ async fn respond(
     ctype: &str,
     body: &[u8],
 ) -> Result<(), String> {
+    respond_with_headers(sock, status, ctype, body, "").await
+}
+
+async fn respond_with_headers(
+    sock: &mut TcpStream,
+    status: u16,
+    ctype: &str,
+    body: &[u8],
+    headers: &str,
+) -> Result<(), String> {
     let reason = match status {
         200 => "OK",
         204 => "No Content",
+        400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         _ => "OK",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{headers}\r\n",
         body.len()
     );
     sock.write_all(head.as_bytes()).await.map_err(|e| e.to_string())?;

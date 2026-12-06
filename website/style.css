@@ -2,3 +2,5 @@
 .features,.trial{border-top:1px solid var(--rule);padding:44px 0 58px}.features h3{font-size:24px}.trial>p{max-width:55em;color:#385459;margin-bottom:22px}@media(max-width:530px){header{flex-wrap:wrap;height:auto;gap:8px;padding-block:10px}header nav{gap:12px;font-size:13px}.hero h1{font-size:clamp(37px,10vw,52px)}.features,.trial{padding:32px 0}}
 
 #updates{scroll-margin-top:20px}#release-status{margin:0 0 20px;color:var(--teal)}.release-check{margin-top:24px}.release-check summary{cursor:pointer;font-weight:650}.release-check li{margin-block:7px;overflow-wrap:anywhere}.release-check code{font-size:.84em}.release-check a{text-decoration:underline}
+
+.device-download-note{margin:10px 0 0;color:#385459;font-size:14px}#download:focus{outline:none}

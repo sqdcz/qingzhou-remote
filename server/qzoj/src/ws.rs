@@ -1,32 +1,20 @@
-//! WebSocket 桥接：让浏览器也能当客户端。
-//!
-//! ## 为什么要桥接而不是让浏览器直连信令
-//!
-//! 信令是裸 TCP + 自定义帧头，浏览器只能开 WebSocket（或 WebTransport），
-//! 拿不到裸 socket。所以在管理接口的同一个端口上挂一个 `/ws` 路径，
-//! 由服务端做一次转发：
-//!
-//! ```text
-//!   浏览器 ──WebSocket 二进制帧──> 本模块 ──TCP 帧──> 信令（本机）
-//! ```
-//!
-//! 每个 WebSocket 连接配一个到 `127.0.0.1:信令端口` 的 TCP 连接，
-//! 两个方向各一个拷贝任务。
-//!
-//! ## 为什么自己写 WebSocket
-//!
-//! 只用到一个子集：二进制帧、无扩展、无压缩、服务端不做分段。
-//! 引 `tokio-tungstenite` 会带进 http/rand/utf8 一堆依赖，
-//! 编译时间翻倍，而这里总共不到 200 行。
+//! 桥接浏览器 WebSocket 与本机信令或中继协议。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::time::Duration;
 
+use bincode::Options;
+use qzoj_proto::{Kind, RelayAuthAck, RelayAuthReq, SessionId};
+use rusqlite::OptionalExtension;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+use tokio::time::timeout;
 
-use crate::log;
+use crate::db::{self, Db};
 
-/// WebSocket 帧的操作码
 const OP_CONT: u8 = 0x0;
 const OP_TEXT: u8 = 0x1;
 const OP_BINARY: u8 = 0x2;
@@ -34,11 +22,10 @@ const OP_CLOSE: u8 = 0x8;
 const OP_PING: u8 = 0x9;
 const OP_PONG: u8 = 0xA;
 
-/// 单条 WebSocket 消息上限。视频帧 1080p 高质量约 300 KB，
-/// 留 8 MB 足够，也挡住恶意大包
-const MAX_WS_MSG: usize = 8 * 1024 * 1024;
-
-static BRIDGE_ID: AtomicU64 = AtomicU64::new(1);
+const MAX_WS_MSG: usize = qzoj_proto::MAX_FRAME_LEN + 4;
+const MAX_RELAY_AUTH: usize = 64;
+const RELAY_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const RELAY_ACCEPT_WINDOW: Duration = Duration::from_secs(120);
 
 /// 计算 Sec-WebSocket-Accept 需要的 SHA-1。
 /// 只用于握手，不承担任何安全职责，所以自己写 80 行比引一个 crate 划算。
@@ -112,146 +99,227 @@ fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
         out.push(T[(n >> 18) as usize & 63] as char);
         out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
 
-/// 解析收到的 HTTP 握手请求头，取出 `Sec-WebSocket-Key`
-pub fn find_key(head: &str) -> Option<String> {
-    for line in head.lines() {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
-                return Some(value.trim().to_string());
-            }
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HandshakeError {
+    Invalid,
+    Origin,
+}
+
+pub(crate) fn handshake_key(
+    head: &str,
+    require_same_origin: bool,
+    local_proxy: bool,
+) -> Result<&str, HandshakeError> {
+    let mut lines = head.split("\r\n");
+    let mut request = lines.next().unwrap_or_default().split_whitespace();
+    if request.next() != Some("GET")
+        || request.next().is_none()
+        || request.next() != Some("HTTP/1.1")
+        || request.next().is_some()
+    {
+        return Err(HandshakeError::Invalid);
+    }
+
+    let mut headers = HashMap::new();
+    for line in lines.take_while(|line| !line.is_empty()) {
+        let (name, value) = line.split_once(':').ok_or(HandshakeError::Invalid)?;
+        let name = name.to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "connection"
+                | "host"
+                | "origin"
+                | "upgrade"
+                | "sec-websocket-key"
+                | "sec-websocket-version"
+                | "x-forwarded-proto"
+        ) && headers.insert(name, value.trim()).is_some()
+        {
+            return Err(HandshakeError::Invalid);
         }
     }
-    None
-}
+    let key = *headers
+        .get("sec-websocket-key")
+        .ok_or(HandshakeError::Invalid)?;
+    let host = *headers.get("host").ok_or(HandshakeError::Invalid)?;
+    if !headers.get("connection").is_some_and(|value| {
+        value
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+    }) || !headers
+        .get("upgrade")
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+        || headers.get("sec-websocket-version") != Some(&"13")
+        || !valid_key(key)
+        || !valid_authority(host)
+    {
+        return Err(HandshakeError::Invalid);
+    }
 
-/// 从 TCP 流里读一个 WebSocket 帧（处理掩码、分片、控制帧）
-struct WsReader<'a> {
-    stream: &'a mut tokio::net::tcp::OwnedReadHalf,
-    buf: Vec<u8>,
-}
-
-impl<'a> WsReader<'a> {
-    async fn fill(&mut self) -> Result<bool, String> {
-        let mut tmp = [0u8; 32 * 1024];
-        let n = self.stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Ok(false);
+    if require_same_origin {
+        // The HTTP listener can sit behind a local TLS terminator which preserves Host.
+        let scheme = if local_proxy && headers.get("x-forwarded-proto") == Some(&"https") {
+            "https"
+        } else {
+            "http"
+        };
+        let origin = headers.get("origin").ok_or(HandshakeError::Origin)?;
+        let (origin_scheme, authority) = origin.split_once("://").ok_or(HandshakeError::Origin)?;
+        let default_port = if scheme == "https" { ":443" } else { ":80" };
+        if origin_scheme != scheme
+            || !valid_authority(authority)
+            || !host
+                .strip_suffix(default_port)
+                .unwrap_or(host)
+                .eq_ignore_ascii_case(authority.strip_suffix(default_port).unwrap_or(authority))
+        {
+            return Err(HandshakeError::Origin);
         }
-        self.buf.extend_from_slice(&tmp[..n]);
+    }
+    Ok(key)
+}
+
+fn valid_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    bytes.len() == 24
+        && &bytes[22..] == b"=="
+        && matches!(bytes[21], b'A' | b'Q' | b'g' | b'w')
+        && bytes[..21]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/".contains(b))
+}
+
+fn valid_authority(authority: &str) -> bool {
+    !authority.is_empty()
+        && authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+}
+
+pub(crate) async fn upgrade(sock: &mut TcpStream, key: &str) -> Result<(), String> {
+    let accept = accept_key(key);
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    sock.write_all(response.as_bytes())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+struct WsReader {
+    stream: OwnedReadHalf,
+    buf: Vec<u8>,
+    fragmented: Option<(u8, Vec<u8>)>,
+}
+
+impl WsReader {
+    async fn fill(&mut self, len: usize) -> Result<bool, String> {
+        let mut chunk = [0; 32 * 1024];
+        while self.buf.len() < len {
+            let n = self
+                .stream
+                .read(&mut chunk)
+                .await
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(false);
+            }
+            self.buf.extend_from_slice(&chunk[..n]);
+        }
         Ok(true)
     }
 
-    /// 读一条**完整消息**（自动拼接分片）。
-    /// 返回 `(opcode, payload)`；`None` 表示对端关闭。
-    async fn read_msg(&mut self) -> Result<Option<(u8, Vec<u8>)>, String> {
-        let mut acc: Vec<u8> = Vec::new();
-        let mut first_op: Option<u8> = None;
-
+    async fn read_msg(&mut self, limit: usize) -> Result<Option<(u8, Vec<u8>)>, String> {
         loop {
-            // 至少要有 2 字节头
-            while self.buf.len() < 2 {
-                if !self.fill().await? {
-                    return Ok(None);
-                }
+            if !self.fill(2).await? {
+                return Ok(None);
             }
-            let b0 = self.buf[0];
-            let b1 = self.buf[1];
-            let fin = b0 & 0x80 != 0;
-            let op = b0 & 0x0F;
-            let masked = b1 & 0x80 != 0;
-            let len7 = (b1 & 0x7F) as usize;
+            let first = self.buf[0];
+            let fin = first & 0x80 != 0;
+            let opcode = first & 0x0f;
+            let length_code = self.buf[1] & 0x7f;
+            let control = matches!(opcode, OP_CLOSE | OP_PING | OP_PONG);
+            if first & 0x70 != 0
+                || self.buf[1] & 0x80 == 0
+                || (control && (!fin || length_code > 125))
+            {
+                return Err("非法 WebSocket 帧头".into());
+            }
 
-            // 计算需要多少字节头
-            let (len, head_len) = match len7 {
-                126 => {
-                    while self.buf.len() < 4 {
-                        if !self.fill().await? {
-                            return Ok(None);
-                        }
-                    }
-                    (u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize, 4)
-                }
-                127 => {
-                    while self.buf.len() < 10 {
-                        if !self.fill().await? {
-                            return Ok(None);
-                        }
-                    }
-                    let mut a = [0u8; 8];
-                    a.copy_from_slice(&self.buf[2..10]);
-                    (u64::from_be_bytes(a) as usize, 10)
-                }
-                n => (n, 2),
+            let head_len = match length_code {
+                126 => 4,
+                127 => 10,
+                _ => 2,
             };
-
-            // 控制帧（ping/pong/close）不能分片，且长度必须 ≤125
-            if op >= 0x8 && (len > 125 || !fin) {
-                return Err("控制帧格式非法".into());
+            if !self.fill(head_len).await? {
+                return Ok(None);
             }
-            if len > MAX_WS_MSG {
-                return Err(format!("WebSocket 消息过大：{len}"));
-            }
-
-            let mask_len = if masked { 4 } else { 0 };
-            let total = head_len + mask_len + len;
-            while self.buf.len() < total {
-                if !self.fill().await? {
-                    return Ok(None);
-                }
-            }
-
-            let mask: Option<[u8; 4]> = if masked {
-                let mut m = [0u8; 4];
-                m.copy_from_slice(&self.buf[head_len..head_len + 4]);
-                Some(m)
-            } else {
-                None
+            let len = match length_code {
+                126 => u64::from(u16::from_be_bytes(self.buf[2..4].try_into().unwrap())),
+                127 => u64::from_be_bytes(self.buf[2..10].try_into().unwrap()),
+                n => u64::from(n),
             };
-            let start = head_len + mask_len;
-            let mut payload = self.buf[start..start + len].to_vec();
-            if let Some(m) = mask {
-                for (i, b) in payload.iter_mut().enumerate() {
-                    *b ^= m[i & 3];
-                }
+            let accumulated = self.fragmented.as_ref().map_or(0, |(_, data)| data.len());
+            if !control && len > limit.saturating_sub(accumulated) as u64 {
+                return Err("WebSocket 消息过大".into());
             }
-            self.buf.drain(..total);
+            if (length_code == 126 && len < 126) || (length_code == 127 && len <= 65535) {
+                return Err("非法 WebSocket 帧长度".into());
+            }
+            let start = head_len + 4;
+            let end = start + len as usize;
+            if !self.fill(end).await? {
+                return Ok(None);
+            }
+            let mask: [u8; 4] = self.buf[head_len..start].try_into().unwrap();
+            let payload: Vec<u8> = self.buf[start..end]
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ mask[i % 4])
+                .collect();
+            self.buf.drain(..end);
 
-            match op {
-                OP_PING | OP_PONG => {
-                    // 控制帧直接交给调用方，不进累加缓冲
-                    return Ok(Some((op, payload)));
-                }
-                OP_CLOSE => return Ok(Some((OP_CLOSE, payload))),
+            match opcode {
+                OP_CLOSE if payload.len() == 1 => return Err("非法 WebSocket 关闭帧".into()),
+                OP_CLOSE | OP_PING | OP_PONG => return Ok(Some((opcode, payload))),
                 OP_CONT => {
-                    if first_op.is_none() {
+                    let Some((_, data)) = self.fragmented.as_mut() else {
                         return Err("收到孤立的续帧".into());
-                    }
-                    acc.extend_from_slice(&payload);
+                    };
+                    data.extend_from_slice(&payload);
                     if fin {
-                        return Ok(Some((first_op.unwrap(), acc)));
+                        return Ok(self.fragmented.take());
                     }
                 }
-                OP_TEXT | OP_BINARY => {
-                    if first_op.is_some() {
-                        return Err("上一条消息还没结束又来了新的".into());
-                    }
+                OP_TEXT | OP_BINARY if self.fragmented.is_none() => {
                     if fin {
-                        return Ok(Some((op, payload)));
+                        return Ok(Some((opcode, payload)));
                     }
-                    first_op = Some(op);
-                    acc.extend_from_slice(&payload);
+                    self.fragmented = Some((opcode, payload));
                 }
-                _ => return Err(format!("未知操作码 {op}")),
+                _ => return Err("非法 WebSocket 操作码".into()),
             }
         }
     }
@@ -278,85 +346,232 @@ where
     stream.write_all(payload).await.map_err(|e| e.to_string())
 }
 
-/// 把一条已完成 WebSocket 握手的连接接到本机信令上，双向搬运直到任意一侧关闭。
-///
-/// `leftover` 是握手读完时多读进来的字节（可能已经带着第一帧数据），
-/// 丢掉的话浏览器发的第一条 Hello 就没了，表现是"连上了但一直不上线"。
-///
-/// 为什么用 `split()` 而不是 `into_split()`：`WsReader` 和写帧都需要裸 `TcpStream`，
-/// 而 `OwnedReadHalf` 没有 `write_all`。`split()` 给的借用半连接正好够用，
-/// 两个任务的生命周期也不会跑出本函数。
-pub async fn bridge(ws: TcpStream, leftover: Vec<u8>, signal_addr: String) -> Result<(), String> {
-    let id = BRIDGE_ID.fetch_add(1, Ordering::Relaxed);
-    let tcp = TcpStream::connect(&signal_addr)
-        .await
-        .map_err(|e| format!("桥接连接信令 {signal_addr} 失败：{e}"))?;
-    tcp.set_nodelay(true).ok();
+pub(crate) async fn signal_bridge(
+    ws: TcpStream,
+    leftover: Vec<u8>,
+    port: u16,
+) -> Result<(), String> {
     ws.set_nodelay(true).ok();
-    log::debug(&format!("Web 桥接 #{id} 已接通（{signal_addr}）"));
+    let (stream, mut writer) = ws.into_split();
+    let mut reader = WsReader { stream, buf: leftover, fragmented: None };
+    let hello = timeout(RELAY_AUTH_TIMEOUT, read_web_hello(&mut reader, &mut writer))
+        .await.map_err(|_| "网页信令注册超时".to_string())??;
+    let Some(hello) = hello else { return Ok(()) };
+    let mut tcp = loopback(port).await?;
+    tcp.write_all(&qzoj_proto::encode_msg(Kind::Hello, &hello)).await.map_err(|e| e.to_string())?;
+    transport(reader, writer, tcp, true).await
 
-    let (mut tcp_r, mut tcp_w) = tcp.into_split();
+}
 
-    // WebSocket 的写端要两个方向共享（下行数据 + 读端回 pong），
-    // 用 OwnedWriteHalf 包一层 Mutex：跨任务、'static、不用管借用生命周期。
-    let (mut ws_owned_r, ws_owned_w) = ws.into_split();
-    let ws_w = std::sync::Arc::new(tokio::sync::Mutex::new(ws_owned_w));
-
-    // 上行：浏览器 -> 信令
-    let up_w = ws_w.clone();
-    let up = tokio::spawn(async move {
-        let mut rd = WsReader { stream: &mut ws_owned_r, buf: leftover };
-        loop {
-            match rd.read_msg().await {
-                Ok(Some((op, data))) => match op {
-                    OP_BINARY | OP_TEXT => {
-                        if tcp_w.write_all(&data).await.is_err() {
-                            break;
-                        }
-                    }
-                    OP_PING => {
-                        // RFC 6455 要求回 pong，否则浏览器会以为连接死了
-                        let mut w = up_w.lock().await;
-                        if write_frame(&mut *w, OP_PONG, &data).await.is_err() {
-                            break;
-                        }
-                    }
-                    OP_PONG => continue,
-                    OP_CLOSE => break,
-                    _ => continue,
-                },
-                Ok(None) => break,
-                Err(e) => {
-                    log::debug(&format!("Web 桥接 #{id} 读端结束：{e}"));
-                    break;
+async fn read_web_hello<W: AsyncWriteExt + Unpin>(reader: &mut WsReader, writer: &mut W)
+    -> Result<Option<qzoj_proto::Hello>, String>
+{
+    const LIMIT: usize = 4096;
+    let mut bytes = Vec::new();
+    while let Some((op, data)) = reader.read_msg(LIMIT).await? {
+        match op {
+            OP_BINARY => {
+                if bytes.len() + data.len() > LIMIT { return Err("网页注册帧过大".into()); }
+                bytes.extend_from_slice(&data);
+                if let Some((kind, payload, used)) = qzoj_proto::take_frame(&bytes)? {
+                    if kind != Kind::Hello || used != bytes.len() { return Err("首条必须是单独的网页注册帧".into()); }
+                    let mut hello: qzoj_proto::Hello = bincode::DefaultOptions::new()
+                        .with_fixint_encoding().with_limit(LIMIT as u64)
+                        .deserialize(payload).map_err(|e| e.to_string())?;
+                    hello.platform = qzoj_proto::Platform::Web;
+                    return Ok(Some(hello));
                 }
             }
+            OP_PING => write_frame(writer, OP_PONG, &data).await?,
+            OP_PONG => {},
+            OP_CLOSE => { write_frame(writer, OP_CLOSE, &data).await?; return Ok(None); },
+            _ => return Err("网页注册需要二进制帧".into()),
         }
-        let _ = tcp_w.shutdown().await;
-    });
+    }
+    Ok(None)
+}
 
-    // 下行：信令 -> 浏览器
-    let down_w = ws_w.clone();
-    let down = tokio::spawn(async move {
-        let mut buf = vec![0u8; 32 * 1024];
-        loop {
-            let n = match tcp_r.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            let mut w = down_w.lock().await;
-            if write_frame(&mut *w, OP_BINARY, &buf[..n]).await.is_err() {
-                break;
+pub(crate) async fn relay_bridge(
+    ws: TcpStream,
+    leftover: Vec<u8>,
+    port: u16,
+    secret: &str,
+    db: &Db,
+) -> Result<(), String> {
+    ws.set_nodelay(true).ok();
+    let (stream, mut writer) = ws.into_split();
+    let mut reader = WsReader {
+        stream,
+        buf: leftover,
+        fragmented: None,
+    };
+    let auth = timeout(
+        RELAY_AUTH_TIMEOUT,
+        read_relay_auth(&mut reader, &mut writer),
+    )
+    .await;
+    let (req, packet) = match auth {
+        Ok(Ok(Some(auth))) => auth,
+        Ok(Ok(None)) => return Ok(()),
+        _ => return write_frame(&mut writer, OP_CLOSE, &1008u16.to_be_bytes()).await,
+    };
+    if !valid_relay_token(secret, &req) || !accepted_session(db, req.session).await? {
+        let denied = RelayAuthAck {
+            ok: false,
+            reason: "中继授权无效或已过期".into(),
+            waiting: false,
+        };
+        write_frame(
+            &mut writer,
+            OP_BINARY,
+            &qzoj_proto::encode_msg(Kind::RelayAuth, &denied),
+        )
+        .await?;
+        return write_frame(&mut writer, OP_CLOSE, &1008u16.to_be_bytes()).await;
+    }
+
+    // Connect only after checking the role, session and token. The native relay still
+    // validates the same frame and handles rendezvous, metering and the pairing timeout.
+    let mut tcp = loopback(port).await?;
+    tcp.write_all(&packet).await.map_err(|e| e.to_string())?;
+    transport(reader, writer, tcp, true).await
+}
+
+async fn read_relay_auth<W: AsyncWriteExt + Unpin>(
+    reader: &mut WsReader,
+    writer: &mut W,
+) -> Result<Option<(RelayAuthReq, Vec<u8>)>, String> {
+    let mut packet = Vec::with_capacity(MAX_RELAY_AUTH);
+    loop {
+        let Some((op, data)) = reader.read_msg(MAX_RELAY_AUTH).await? else {
+            return Ok(None);
+        };
+        match op {
+            OP_BINARY => {
+                if packet.len() + data.len() > MAX_RELAY_AUTH {
+                    return Err("中继授权帧过大".into());
+                }
+                packet.extend_from_slice(&data);
+                if let Some(req) = parse_relay_auth(&packet)? {
+                    return Ok(Some((req, packet)));
+                }
+            }
+            OP_PING => write_frame(writer, OP_PONG, &data).await?,
+            OP_PONG => {}
+            OP_CLOSE => {
+                write_frame(writer, OP_CLOSE, &data).await?;
+                return Ok(None);
+            }
+            _ => return Err("中继授权需要二进制帧".into()),
+        }
+    }
+}
+
+fn parse_relay_auth(packet: &[u8]) -> Result<Option<RelayAuthReq>, String> {
+    if packet.len() >= 4
+        && u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize > MAX_RELAY_AUTH - 4
+    {
+        return Err("中继授权帧过大".into());
+    }
+    let Some((kind, payload, used)) = qzoj_proto::take_frame(packet)? else {
+        return Ok(None);
+    };
+    if kind != Kind::RelayAuth || used != packet.len() {
+        return Err("首个消息必须是单条 RelayAuth".into());
+    }
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(MAX_RELAY_AUTH as u64)
+        .deserialize(payload)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+fn valid_relay_token(secret: &str, req: &RelayAuthReq) -> bool {
+    let token = crate::make_relay_token(secret, req.session);
+    req.token.len() == token.len()
+        && req
+            .token
+            .bytes()
+            .zip(token.bytes())
+            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
+            == 0
+}
+
+async fn accepted_session(db: &Db, session: SessionId) -> Result<bool, String> {
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || {
+        let now = db::now();
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        let recent: Option<bool> = conn
+            .query_row(
+                "SELECT ended_at IS NULL AND started_at BETWEEN ?2 AND ?3
+             FROM sessions WHERE sid=?1 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![
+                    session as i64,
+                    now - RELAY_ACCEPT_WINDOW.as_secs() as i64,
+                    now
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(recent.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn loopback(port: u16) -> Result<TcpStream, String> {
+    let stream = timeout(
+        RELAY_AUTH_TIMEOUT,
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
+    )
+    .await
+    .map_err(|_| "本机协议服务连接超时".to_string())?
+    .map_err(|e| format!("本机协议服务端口 {port} 连接失败：{e}"))?;
+    stream.set_nodelay(true).ok();
+    Ok(stream)
+}
+
+async fn transport(
+    mut reader: WsReader,
+    writer: tokio::net::tcp::OwnedWriteHalf,
+    tcp: TcpStream,
+    binary_only: bool,
+) -> Result<(), String> {
+    let writer = Mutex::new(writer);
+    let (mut tcp_r, mut tcp_w) = tcp.into_split();
+    let up = async {
+        while let Some((op, data)) = reader.read_msg(MAX_WS_MSG).await? {
+            match op {
+                OP_BINARY | OP_TEXT if op == OP_BINARY || !binary_only => {
+                    tcp_w.write_all(&data).await.map_err(|e| e.to_string())?;
+                }
+                OP_PING => write_frame(&mut *writer.lock().await, OP_PONG, &data).await?,
+                OP_CLOSE => return write_frame(&mut *writer.lock().await, OP_CLOSE, &data).await,
+                OP_PONG => {}
+                _ => return Err("中继仅支持二进制消息".into()),
             }
         }
-        let mut w = down_w.lock().await;
-        let _ = write_frame(&mut *w, OP_CLOSE, &[]).await;
-    });
-
+        Ok(())
+    };
+    let down = async {
+        let mut buf = vec![0; 32 * 1024];
+        loop {
+            let n = tcp_r.read(&mut buf).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                return write_frame(&mut *writer.lock().await, OP_CLOSE, &[]).await;
+            }
+            write_frame(&mut *writer.lock().await, OP_BINARY, &buf[..n]).await?;
+        }
+    };
     tokio::select! {
-        _ = up => {}
-        _ = down => {}
+        result = up => result,
+        result = down => result,
     }
-    log::debug(&format!("Web 桥接 #{id} 结束"));
-    Ok(())
 }
+
+#[cfg(test)]
+#[path = "ws_tests.rs"]
+mod tests;

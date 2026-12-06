@@ -1,0 +1,45 @@
+:root {
+  color-scheme: dark;
+  font: 16px/1.6 system-ui, "Microsoft YaHei", sans-serif;
+  background: #10151d;
+  color: #eef3fa;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+main { max-width: 45rem; margin-inline: auto; padding: 2.5rem 1rem; }
+h1 { margin: 0 0 .25rem; font-size: clamp(1.5rem, 5vw, 2rem); }
+p { margin: .5rem 0 1rem; }
+.intro { color: #b9c7db; }
+.panel {
+  border: 1px solid #34445b;
+  border-radius: .75rem;
+  background: #192331;
+  margin-block: 1rem;
+  padding: 1.25rem;
+}
+.status { margin: 0; font-weight: 650; }
+.status[data-state="streaming"] { color: #83e4b5; }
+dl { margin: 0 0 .75rem; }
+dl div { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem 1rem; margin-top: .35rem; }
+dt { color: #c0cbdb; min-width: 5rem; }
+dd { margin: 0; overflow-wrap: anywhere; }
+code { font: 600 1.05rem/1.6 ui-monospace, Consolas, monospace; }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+button {
+  min-height: 2.75rem;
+  color: #102032;
+  background: #a8d0ff;
+  border: 1px solid transparent;
+  border-radius: .45rem;
+  padding: .5rem 1rem;
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+button:disabled { opacity: .55; cursor: default; }
+button:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+.stop { color: #230509; background: #ffb3b7; }
+.secondary { color: #eef3fa; background: transparent; border-color: #607595; }
+video { display: block; width: 100%; max-height: 50vh; background: #0c1119; margin-top: 1rem; border-radius: .35rem; }

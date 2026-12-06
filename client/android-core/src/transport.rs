@@ -77,6 +77,8 @@ impl AtomicCounter {
 /// 只负责写的半条连接。可以随便克隆给多个线程。
 #[derive(Clone)]
 pub struct Outbox {
+    // Keep nonce allocation and enqueue in one order across producers.
+    send_order: Arc<Mutex<()>>,
     tx: mpsc::SyncSender<Vec<u8>>,
     /// 端到端加密器（None = 不加密，信令通道就是 None）
     cipher: Arc<Mutex<Option<Cipher>>>,
@@ -89,6 +91,7 @@ const OUTBOX_CAP: usize = 8192;
 
 impl Outbox {
     pub fn send(&self, msg: &Msg) -> Result<(), String> {
+        let _order = self.send_order.lock().unwrap();
         let kind = msg.kind();
         let bytes = {
             let mut guard = self.cipher.lock().unwrap();
@@ -107,6 +110,7 @@ impl Outbox {
     }
 
     pub fn send_raw(&self, kind: Kind, payload: &[u8]) -> Result<(), String> {
+        let _order = self.send_order.lock().unwrap();
         let bytes = {
             let mut guard = self.cipher.lock().unwrap();
             if needs_e2ee(kind) {
@@ -267,7 +271,7 @@ impl Conn {
         }
 
         Self {
-            out: Outbox { tx: out_tx, cipher: cipher.clone() },
+            out: Outbox { send_order: Arc::new(Mutex::new(())), tx: out_tx, cipher: cipher.clone() },
             cipher,
             rx: in_rx,
             closer,

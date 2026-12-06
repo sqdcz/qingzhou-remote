@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -65,6 +66,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -183,6 +187,7 @@ private fun Root() {
                     notify("已连接 · ${e.path}")
                 }
                 is Event.Ended -> {
+                    showKeyboard = false
                     secondaryOn = false
                     connecting = null
                     notify(e.reason)
@@ -300,12 +305,11 @@ private fun Root() {
         }
     }
 
-    if (showKeyboard) {
+    if (showKeyboard && inSession) {
         KeyboardDialog(
             onClose = { showKeyboard = false },
             onSend = { t ->
                 engine.text(t)
-                showKeyboard = false
             },
         )
     }
@@ -502,30 +506,39 @@ private fun StatusChip(online: Boolean) {
 
 @Composable
 private fun KeyboardDialog(onClose: () -> Unit, onSend: (String) -> Unit) {
-    var text by remember { mutableStateOf("") }
+    var draft by rememberSaveable { mutableStateOf("") }
+    var sent by remember { mutableStateOf(false) }
+    val focus = remember { FocusRequester() }
+    fun submit() {
+        if (draft.isEmpty()) return
+        onSend(draft)
+        draft = ""
+        sent = true
+    }
     AlertDialog(
         onDismissRequest = onClose,
-        title = { Text("发送文字") },
+        title = { Text("输入到远端电脑") },
         text = {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 TextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    placeholder = { Text("输入要发送到电脑的文字") },
-                    modifier = Modifier.fillMaxWidth(),
+                    value = draft,
+                    onValueChange = { draft = it; sent = false },
+                    placeholder = { Text("输入文字，支持中文输入法") },
+                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                    minLines = 2,
+                    maxLines = 5,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { submit() }),
                 )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "支持中文：用输入法打完再点发送",
-                    fontSize = 11.sp,
-                    color = Color(0xFF8A90A0),
-                )
+                LaunchedEffect(Unit) { focus.requestFocus() }
+                Text(if (sent) "文字已提交，可以继续输入。" else "点键盘上的发送，也可以连续输入多段文字。",
+                    style = MaterialTheme.typography.bodySmall)
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSend(text) }, enabled = text.isNotEmpty()) { Text("发送") }
+            TextButton(onClick = { submit() }, enabled = draft.isNotEmpty()) { Text("发送") }
         },
-        dismissButton = { TextButton(onClick = onClose) { Text("取消") } },
+        dismissButton = { TextButton(onClick = onClose) { Text("关闭") } },
     )
 }
 

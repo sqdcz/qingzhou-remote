@@ -571,7 +571,7 @@ impl NetTask {
                         continue;
                     }
                     // 可信设备 + 密码正确：跳过弹窗直接接受
-                    if crate::store::is_trusted(&inc.from) {
+                    if inc.from_platform != Platform::Web && crate::store::is_trusted(&inc.from) {
                         crate::app::log_line(&format!("{} 是可信设备，自动接受", inc.from_name));
                         crate::store::audit("自动接受可信设备", &format!("{} ({})", inc.from_name, inc.from));
                         st.answer_now = Some((inc.session, true));
@@ -587,6 +587,7 @@ impl NetTask {
                         from: inc.from,
                         from_name: inc.from_name,
                         platform: inc.from_platform.label().to_string(),
+                        can_trust: inc.from_platform != Platform::Web,
                         at: Instant::now(),
                         pwd_ok: ok,
                     });
@@ -1610,6 +1611,7 @@ pub struct IncomingReq {
     pub from: String,
     pub from_name: String,
     pub platform: String,
+    pub can_trust: bool,
     pub at: Instant,
     /// 对方填的密码对不对（被控端在弹框前就核对）
     pub pwd_ok: bool,

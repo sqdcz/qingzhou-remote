@@ -12,13 +12,22 @@ use crate::model::*;
 
 pub type Db = Arc<Mutex<Connection>>;
 
-pub fn open(path: &Path) -> Result<Db, String> {
+pub fn open(path: &Path, signal_wal_normal: bool) -> Result<Db, String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let mut conn = Connection::open(path).map_err(|e| e.to_string())?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| e.to_string())?;
+    if signal_wal_normal {
+        let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err("QZOJ_SIGNAL_WAL_NORMAL requires WAL mode".into());
+        }
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(|e| e.to_string())?;
+    }
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|e| e.to_string())?;
     // 创建表、索引和初始套餐共用一次提交；失败时整批回滚。
@@ -175,6 +184,16 @@ pub fn upsert_device(db: &Db, hello: &DeviceHello) -> Result<(), String> {
 pub fn set_offline(db: &Db, id: &str) {
     let conn = db.lock().unwrap();
     let _ = conn.execute("UPDATE devices SET online=0, last_seen=?2 WHERE id=?1", params![id, now()]);
+}
+
+// Separate WAL snapshot: a blocked presence writer must not delay this policy lookup.
+pub fn check_banned_read_only(path: &Path, id: &str) -> Result<bool, String> {
+    use rusqlite::{OpenFlags, OptionalExtension};
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_millis(500)).map_err(|e| e.to_string())?;
+    conn.query_row("SELECT banned FROM devices WHERE id=?1", [id], |r| r.get::<_, i64>(0))
+        .optional().map(|value| value.unwrap_or(0) != 0).map_err(|e| e.to_string())
 }
 
 pub fn is_banned(db: &Db, id: &str) -> bool {
@@ -754,7 +773,7 @@ mod registration_tests {
 
     #[test]
     fn failed_first_registration_rolls_back_and_retry_grants_once() {
-        let db = open(Path::new(":memory:")).unwrap();
+        let db = open(Path::new(":memory:"), false).unwrap();
         let hello = DeviceHello {
             id: "fixture".into(), name: "test device".into(),
             platform: "test".into(), version: "1".into(),
