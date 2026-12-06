@@ -319,7 +319,7 @@ internal fun SessionScreen(
             Triple("键盘", Icons.Default.Keyboard, { onKeyboard() }),
             Triple("鼠标", Icons.Default.Mouse, { showPad = !showPad }),
             Triple("副屏", Icons.Default.Star, { onToggleSecondary(view) }),
-            Triple("操作", Icons.Default.MoreHoriz, { showSheet = true }),
+            Triple("会话设置", Icons.Default.MoreHoriz, { showSheet = true }),
         )
 
         if (dockOnSide) {
@@ -339,10 +339,11 @@ internal fun SessionScreen(
             Row(
                 Modifier
                     .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .background(Color(0xE6101216))
                     .navigationBarsPadding()
-                    .padding(top = 6.dp, bottom = 10.dp),
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                    .fillMaxWidth()
+                    .background(Color(0xE61B2329), RoundedCornerShape(16.dp))
+                    .padding(top = 7.dp, bottom = 9.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -355,7 +356,7 @@ internal fun SessionScreen(
         // 右侧抽屉，占屏幕约 1/3。之前是底部弹层 + 侧边一条大按钮，
         // 横屏时挡画面、竖屏时又占掉一截，现在统一成这一块可读可调的面板。
         BoxWithConstraints(Modifier.fillMaxSize()) {
-            val panelW = maxWidth * 0.40f
+            val panelW = if (maxWidth > maxHeight) (maxWidth * 0.50f).coerceIn(280.dp, 420.dp).coerceAtMost(maxWidth) else (maxWidth - 16.dp).coerceAtMost(420.dp)
             Box(
                 Modifier
                     .fillMaxSize()

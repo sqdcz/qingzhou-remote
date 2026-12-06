@@ -355,11 +355,13 @@ fn phase_card(ui: &mut Ui, st: &mut State) {
                 }
 
                 ui.add_space(8.0);
-                let (bar, _) = ui.allocate_exact_size(vec2(w, 6.0), Sense::hover());
-                // 进度条按 18 秒超时折算，最多到 92%，剩下的留给"最后一跳"
                 let secs = started.elapsed().as_secs_f32();
-                let ratio = (secs / 18.0).min(0.92);
-                widgets::progress(ui.painter(), bar, ratio, &pal);
+                let (bar, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+                let t = ui.ctx().input(|i| i.time);
+                widgets::spinner(ui.painter(), pos2(bar.left() + 9.0, bar.center().y), 7.0, pal.brand, t);
+                text(ui.painter(), pos2(bar.left() + 24.0, bar.center().y), Align2::LEFT_CENTER,
+                     "等待远端会话就绪", theme::FONT_SMALL, pal.text_secondary);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
 
                 ui.add_space(8.0);
                 let (line, _) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());

@@ -18,8 +18,8 @@ use crate::theme::{self, Palette};
 use crate::widgets::{self, draw_icon, text, Icon};
 
 /// 工具栏高度与状态条高度
-const BAR_H: f32 = 44.0;
-const FOOT_H: f32 = 28.0;
+const BAR_H: f32 = 52.0;
+const FOOT_H: f32 = 32.0;
 
 pub fn show(ctx: &egui::Context, st: &mut State, net: &mut crate::net_task::NetTask) {
     let Some(sess) = st.session.clone() else { return };
@@ -87,17 +87,18 @@ pub fn show(ctx: &egui::Context, st: &mut State, net: &mut crate::net_task::NetT
             widgets::pill(&p, pos2(x + nw + 8.0, bar.center().y), sess.path, tag_col, tag_bg, theme::FONT_TINY);
 
             // 右侧工具：断开 / 关键帧 / 画质
+            let quality_label = match st.quality as u8 { 0 => "流畅", 1 => "均衡", _ => "清晰" };
             let tools: [(&str, Icon, f32, bool); 5] = [
                 ("断开", Icon::Close, 62.0, true),
                 ("副屏", Icon::Tv, 46.0, true),
                 ("终端", Icon::Term, 46.0, true),
-                ("刷新", Icon::Refresh, 40.0, false),
-                ("画质", Icon::Monitor, 34.0, false),
+                ("刷新画面", Icon::Refresh, 76.0, true),
+                (quality_label, Icon::Monitor, 68.0, true),
             ];
             let mut tx = bar.right() - 14.0;
             for (label, icon, w, as_text) in tools.iter() {
                 let is_disconnect = *label == "断开";
-                let is_refresh = *label == "刷新";
+                let is_refresh = *label == "刷新画面";
                 let is_secondary = *label == "副屏";
                 let is_term = *label == "终端";
                 let sec_on = st.secondary.is_some();
@@ -111,7 +112,7 @@ pub fn show(ctx: &egui::Context, st: &mut State, net: &mut crate::net_task::NetT
                 if *as_text {
                     let col = if is_disconnect {
                         if resp.hovered() { Color32::WHITE } else { pal.danger }
-                    } else if picking || (is_secondary && sec_on) || (is_term && st.term_open) {
+                    } else if (is_secondary && (picking || sec_on)) || (is_term && st.term_open) {
                         pal.brand
                     } else {
                         pod_text(&pal, resp.hovered())

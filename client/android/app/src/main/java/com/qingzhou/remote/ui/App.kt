@@ -387,10 +387,12 @@ private fun HomeScreen(
                 )
 
                 if (connecting != null) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Brand)
-                        Spacer(Modifier.width(10.dp))
-                        Text(connecting, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("连接状态", style = MaterialTheme.typography.labelMedium)
+                            Text(connecting, style = MaterialTheme.typography.bodyMedium)
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                        }
                     }
                 }
 
