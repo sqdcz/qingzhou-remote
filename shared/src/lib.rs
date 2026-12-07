@@ -33,6 +33,7 @@ pub mod lan;
 
 /// 用户输入的信令地址和手动直连地址。
 pub mod endpoint;
+pub mod nodes;
 
 /// 帧头长度：4 字节长度 + 1 字节类型
 pub const HEADER_LEN: usize = 5;
@@ -523,6 +524,42 @@ pub enum Control {
     VideoCustom { max_edge: u16, bitrate_kbps: u32, fps: u8 },
     /// Host composites the system cursor into each captured frame.
     CursorEmbedded,
+    /// Viewer supports an uncomposited desktop and an independent cursor stream.
+    CursorSubscribe,
+    /// Sent only after every tile of the first cursor-free refresh was queued.
+    CursorFeedback(CursorFeedback),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorShape {
+    pub width: u16,
+    pub height: u16,
+    pub hot_x: u16,
+    pub hot_y: u16,
+    pub rgba: Vec<u8>,
+}
+
+impl CursorShape {
+    pub fn valid(&self) -> bool {
+        (1..=128).contains(&self.width) && (1..=128).contains(&self.height)
+            && self.hot_x < self.width && self.hot_y < self.height
+            && self.rgba.len() == usize::from(self.width) * usize::from(self.height) * 4
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorFeedback {
+    pub seq: u64,
+    /// Hotspot in the cropped source image, before encoding resizes it.
+    pub x: u32,
+    pub y: u32,
+    pub source_w: u32,
+    pub source_h: u32,
+    pub visible: bool,
+    /// Left, middle and right physical button state in bits 0, 1 and 2.
+    pub buttons: u8,
+    /// Straight-alpha RGBA. None retains the most recently received shape.
+    pub shape: Option<CursorShape>,
 }
 
 /// 副屏投送区域（屏幕坐标，像素）
@@ -709,6 +746,13 @@ mod tests {
         assert_eq!(serialize(&Control::VideoCustom { max_edge: 7680, bitrate_kbps: 50000, fps: 60 }),
             [9, 0, 0, 0, 0, 30, 80, 195, 0, 0, 60]);
         assert_eq!(serialize(&Control::CursorEmbedded), [10, 0, 0, 0]);
+        assert_eq!(serialize(&Control::CursorSubscribe), [11, 0, 0, 0]);
+        let fb = Control::CursorFeedback(CursorFeedback { seq: 1, x: 3, y: 4, source_w: 100,
+            source_h: 80, visible: true, buttons: 5, shape: Some(CursorShape {
+                width: 1, height: 1, hot_x: 0, hot_y: 0, rgba: vec![33, 22, 11, 255],
+            }) });
+        assert_eq!(serialize(&fb), [12,0,0,0, 1,0,0,0,0,0,0,0, 3,0,0,0, 4,0,0,0, 100,0,0,0, 80,0,0,0,
+            1,5,1, 1,0,1,0,0,0,0,0, 4,0,0,0,0,0,0,0, 33,22,11,255]);
     }
 
     #[test]

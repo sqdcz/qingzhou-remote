@@ -54,6 +54,10 @@ test('real server: local consent, browser-to-browser encrypted image and stop', 
     const password = (await host.locator('#password').textContent()).trim();
     await viewer.goto(url + '/viewer');
     await viewer.locator('#device').fill(device);
+    await viewer.locator('#password').fill('wrong-fixture-password');
+    await viewer.locator('#connect').click();
+    await viewer.getByText('连接资料或临时密码不正确。').waitFor();
+    assert.equal(await host.locator('#choose').isVisible(), false);
     await viewer.locator('#password').fill(password);
     await viewer.locator('#connect').click();
     await host.locator('#choose').waitFor();

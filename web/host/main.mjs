@@ -57,8 +57,9 @@ if (!supportedOrigin || !self.isSecureContext || self !== top) {
     relay: scheme + '//' + location.host + '/relay-ws',
   };
   const host = new HostSession({ address, selectDisplay, capture: new DisplayCapture(preview), changed: render,
+    qualityChanged: settings => showQuality(settings),
     sent: (bytes, width, height) => stats.record(bytes, 1, width, height) });
-  qualityForm(get('quality'), settings => {
+  const showQuality = qualityForm(get('quality'), settings => {
     host.setQuality(settings);
     return '已应用共享画质。';
   });

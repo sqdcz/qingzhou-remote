@@ -102,7 +102,7 @@ test('Chromium host requires local gestures and sends only approved, encrypted J
     });
     await page.goto('http://127.0.0.1:' + server.address().port + '/web');
     await page.locator('#quality summary').click();
-    await page.getByLabel('画质', {exact: true}).selectOption('custom');
+    await page.getByLabel('分辨率上限', {exact: true}).selectOption('custom');
     await page.getByLabel('最长边（像素）').fill('640');
     await page.getByRole('button', {name: '应用画质'}).click();
     await page.locator('#start').click();
@@ -156,6 +156,7 @@ test('Chromium host requires local gestures and sends only approved, encrypted J
       }
     }
     const first = await waitFor(nextCustomFrame, 'custom 800 × 450 JPEG');
+    assert.match(await page.locator('#quality summary').textContent(), /800 px · 1 Mbps · 60 fps/);
     const started = performance.now();
     await waitFor(nextCustomFrame, 'next frame within the bitrate budget');
     const interval = performance.now() - started;

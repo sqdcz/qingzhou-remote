@@ -15,6 +15,10 @@ const disconnect = document.querySelector('#disconnect');
 const refresh = document.querySelector('#refresh');
 const screen = document.querySelector('#screen');
 const monitor = document.querySelector('#monitor');
+const layer = document.querySelector('#screen-layer');
+const remotePointer = document.querySelector('#remote-pointer');
+const remoteButtons = document.querySelector('#remote-buttons');
+const touchPointer = document.querySelector('#touch-pointer');
 const placeholder = document.querySelector('#placeholder');
 const dimensions = document.querySelector('#dimensions');
 const hint = document.querySelector('#control-hint');
@@ -22,8 +26,11 @@ const status = document.querySelector('#status');
 let current;
 let address;
 const quality = document.querySelector('#quality');
-qualityForm(quality, settings => current?.setQuality(settings)
-  ? (settings.custom ? '已发送自定义请求。旧版设备将使用清晰档。' : '已发送画质请求。') : '连接已结束。');
+let requestedQuality;
+qualityForm(quality, settings => {
+  requestedQuality = settings;
+  return current?.setQuality(settings) ? '已发送画质请求。' : '连接后将发送画质请求。';
+});
 
 function showStatus(text, error = false) {
   status.textContent = text;
@@ -61,11 +68,10 @@ form.addEventListener('submit', event => {
     connect.hidden = false;
     disconnect.hidden = refresh.hidden = screen.hidden = hint.hidden = true;
     quality.open = false;
-    quality.hidden = true;
     quality.querySelector('output').textContent = '';
     placeholder.hidden = false;
     monitor.classList.remove('live');
-    screen.classList.remove('embedded-cursor');
+    layer.hidden = remotePointer.hidden = remoteButtons.hidden = touchPointer.hidden = true;
     workspace.classList.remove('connected');
     waiting.textContent = '等待设备连接';
     dimensions.textContent = '';
@@ -73,20 +79,26 @@ form.addEventListener('submit', event => {
     if (document.activeElement === document.body) password.focus({ preventScroll: true });
   };
   let renderer;
+  let cursor;
+  let cleanFrame;
+  let waitingForCleanFrame = false;
+  let hotspot;
   try {
     renderer = new JpegScreen(screen, (width, height) => {
       session.frameReady();
+      if (waitingForCleanFrame) drawCursor();
       stats.record(0, 1);
       const size = width + ' × ' + height;
       if (drawnSize === size) return;
       if (!drawnSize) {
         placeholder.hidden = true;
-        quality.hidden = screen.hidden = refresh.hidden = hint.hidden = false;
+        if (requestedQuality) session.setQuality(requestedQuality);
+        layer.hidden = screen.hidden = refresh.hidden = hint.hidden = false;
         monitor.classList.add('live');
         const canControl = session.inputScreen?.platform !== WEB;
         screen.tabIndex = canControl ? 0 : -1;
         hint.textContent = canControl ? '点击画面控制键鼠，按 Esc 退出控制。' : '仅观看 · 对方正在共享浏览器画面。';
-        if (canControl) removeInput = installInput(screen, session, () => ({ width: screen.width, height: screen.height, platform: session.inputScreen.platform }), () => disconnect.focus());
+        if (canControl) removeInput = installInput(screen, session, () => ({ width: screen.width, height: screen.height, platform: session.inputScreen.platform }), () => disconnect.focus(), touchPointer);
         disconnect.textContent = '断开连接';
         showStatus('已连接设备 ' + target);
       }
@@ -96,9 +108,39 @@ form.addEventListener('submit', event => {
     showStatus(error.message, true);
     return;
   }
+  function drawCursor() {
+    if (!cursor) return;
+    const { x, y, sourceWidth, sourceHeight, visible, buttons } = cursor;
+    waitingForCleanFrame = renderer.drawn < cleanFrame;
+    remotePointer.hidden = !visible || !hotspot || waitingForCleanFrame;
+    remoteButtons.hidden = remotePointer.hidden || !buttons;
+    if (remotePointer.hidden) return;
+    remotePointer.style.left = 100 * (x - hotspot.x) / sourceWidth + '%';
+    remotePointer.style.top = 100 * (y - hotspot.y) / sourceHeight + '%';
+    remotePointer.style.width = 100 * remotePointer.width / sourceWidth + '%';
+    remotePointer.style.height = 100 * remotePointer.height / sourceHeight + '%';
+    if (buttons) {
+      remoteButtons.textContent = ['左', '中', '右'].filter((_, i) => buttons & (1 << i)).join('+');
+      remoteButtons.style.left = 100 * x / sourceWidth + '%';
+      remoteButtons.style.top = 100 * y / sourceHeight + '%';
+    }
+  }
   const session = new ViewerSession({
     device: target, password: password.value, address, status: showStatus,
-    cursorEmbedded: () => screen.classList.add('embedded-cursor'),
+    cursorFeedback: update => {
+      if (update.seq <= (cursor?.seq ?? 0n)) return;
+      cleanFrame ??= Math.max(1, renderer.received);
+      cursor = update;
+      if (update.shape) {
+        const { width, height, hotX, hotY, pixels } = update.shape;
+        hotspot = { x: hotX, y: hotY };
+        remotePointer.width = width;
+        remotePointer.height = height;
+        const image = new ImageData(new Uint8ClampedArray(pixels), width, height);
+        remotePointer.getContext('2d').putImageData(image, 0, 0);
+      }
+      drawCursor();
+    },
     video: (reader, bytes) => { stats.record(bytes, 0); renderer.receive(reader); }, ended: end,
   });
   password.value = '';

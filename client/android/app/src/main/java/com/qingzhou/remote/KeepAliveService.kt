@@ -27,7 +27,7 @@ class KeepAliveService : Service() {
         startForeground(NOTI_ID, buildNotification())
 
         val prefs = Prefs(this)
-        val server = prefs.server
+        val server = prefs.nodePlan.registration()
         if (server.isNotBlank()) {
             Engine.instance.start(server, prefs.deviceId, prefs.deviceName)
         }

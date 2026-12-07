@@ -15,6 +15,27 @@ const STATES = {
   streaming: '已通过认证，正在等待远端画面…',
 };
 
+function readCursor(reader) {
+  const seq = reader.u64();
+  const x = reader.u32(), y = reader.u32();
+  const sourceWidth = reader.u32(), sourceHeight = reader.u32();
+  const visible = reader.bool(), buttons = reader.u8();
+  if (!sourceWidth || !sourceHeight || (visible && (x >= sourceWidth || y >= sourceHeight)) || buttons > 7) {
+    throw new Error('远端指针状态无效');
+  }
+  let shape;
+  if (reader.bool()) {
+    const width = reader.u16(), height = reader.u16(), hotX = reader.u16(), hotY = reader.u16();
+    const pixels = reader.vector();
+    if (width > 128 || height > 128 || hotX >= width || hotY >= height || pixels.length !== width * height * 4) {
+      throw new Error('远端指针图像无效');
+    }
+    shape = { width, height, hotX, hotY, pixels };
+  }
+  reader.end();
+  return { seq, x, y, sourceWidth, sourceHeight, visible, buttons, shape };
+}
+
 export function endpoints(location) {
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
   if (location.protocol !== 'https:' && !(location.protocol === 'http:' && local)) {
@@ -48,13 +69,13 @@ export class ViewerSession {
   inputScreen;
   #platform;
 
-  constructor({ device, password, address, status, video, ended, cursorEmbedded }) {
+  constructor({ device, password, address, status, video, ended, cursorFeedback }) {
     this.#device = device;
     this.#password = trimPassword(password);
     this.#address = address;
     this.#status = status;
     this.video = video;
-    this.cursorEmbedded = cursorEmbedded;
+    this.cursorFeedback = cursorFeedback;
     this.ended = ended;
   }
 
@@ -193,16 +214,14 @@ export class ViewerSession {
       if (!width || !height || codec !== JPEG) throw new Error('远端返回了无效的画面参数。');
       this.inputScreen = { width, height, platform: this.#platform };
       this.#advance('streaming');
+      if (this.#platform !== WEB) this.#send(this.#relay, Kind.Control, this.#cipher.encrypt(new Writer().u32(11).finish()));
     } else if (this.#stage === 'streaming' && kind === Kind.Video) {
       this.video(new Reader(this.#cipher.decrypt(payload)), payload.length + 5);
     } else if (this.#stage === 'streaming' && kind === Kind.Control) {
       const control = new Reader(this.#cipher.decrypt(payload));
       const command = control.u32();
       if (command === 2) this.#finish('远端设备结束了本次连接。');
-      else if (command === 10) {
-        control.end();
-        this.cursorEmbedded?.();
-      }
+      else if (command === 12) this.cursorFeedback?.(readCursor(control));
     }
   }
 

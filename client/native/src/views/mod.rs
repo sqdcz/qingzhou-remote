@@ -7,6 +7,7 @@ pub mod incoming;
 pub mod lock;
 pub mod recent;
 pub mod session;
+pub mod services;
 pub mod settings;
 pub mod transfer;
 pub mod usage;

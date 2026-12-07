@@ -91,6 +91,7 @@ enum Phase {
     Idle,
     /// 已发出 Connect，等 AnswerBack
     WaitAnswer,
+    Routing,
     /// 后台线程在试直连
     Direct,
     /// 等中继分配
@@ -124,8 +125,19 @@ impl CurrentViewer {
     }
 }
 
+struct RegistrationAttempt {
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    rx: Receiver<Result<SignalClient, String>>,
+    session: Option<SessionId>,
+}
+
+impl Drop for RegistrationAttempt {
+    fn drop(&mut self) { self.cancel.store(true, std::sync::atomic::Ordering::Release); }
+}
+
 pub struct Core {
     server: String,
+    registration_attempt: Option<RegistrationAttempt>,
     device_id: String,
     device_name: String,
 
@@ -162,7 +174,7 @@ pub struct Core {
     pending_cands: Vec<String>,
     deadline: Option<Instant>,
 
-    events: VecDeque<String>,
+    events: VecDeque<(bool, String)>,
     /// 与 Viewer / 文件模块共享的事件队列（它们也要往里写）
     sink: files::Sink,
     /// 文件传输状态
@@ -185,6 +197,7 @@ impl Core {
         let files = Files::new(std::path::PathBuf::from("."), sink.clone());
         Self {
             server: String::new(),
+            registration_attempt: None,
             device_id: String::new(),
             device_name: String::new(),
             signal: None,
@@ -219,12 +232,12 @@ impl Core {
         }
     }
 
-    fn emit(&mut self, json: String) {
+    fn emit(&mut self, session_event: bool, json: String) {
         // 事件队列有上限：界面偶尔来不及取，也不能无限攒
         if self.events.len() > 200 {
             self.events.pop_front();
         }
-        self.events.push_back(json);
+        self.events.push_back((session_event, json));
     }
 
     fn ev(&mut self, t: &str, extra: &str) {
@@ -233,30 +246,54 @@ impl Core {
         } else {
             format!("{{\"t\":\"{t}\",{extra}}}")
         };
-        self.emit(j);
+        self.emit(matches!(t, "connecting" | "connected" | "failed" | "ended" | "stats" | "clipboard"), j);
     }
 
     /* ---- 信令 ---- */
 
+    fn node_config(&self) -> Result<nodes::NodeConfig, String> {
+        if self.server.trim_start().starts_with('{') {
+            serde_json::from_str::<nodes::NodeConfig>(&self.server).map_err(|e| e.to_string())?.validated()
+        } else { nodes::NodeConfig::single(self.server.clone()).validated() }
+    }
+
     fn connect_signal(&mut self) {
-        if self.signal.is_some() {
-            return;
-        }
-        let hello = Hello {
-            id: self.device_id.clone(),
-            name: self.device_name.clone(),
-            platform: Platform::Android,
-            version: env!("CARGO_PKG_VERSION").to_string(),
+        if self.signal.is_some() || self.registration_attempt.is_some() { return; }
+        let hello = Hello { id: self.device_id.clone(), name: self.device_name.clone(), platform: Platform::Android,
+            version: env!("CARGO_PKG_VERSION").to_string() };
+        let config = self.node_config();
+        let session = (self.phase == Phase::Routing).then_some(self.session);
+        let peer = session.map(|_| self.peer_id.clone());
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let token = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = config.and_then(|cfg| SignalClient::connect(&cfg, hello, &token, peer.as_deref()));
+            let _ = tx.send(result);
+        });
+        self.registration_attempt = Some(RegistrationAttempt { cancel, rx, session });
+    }
+
+    fn pump_registration(&mut self) {
+        let Some(attempt) = self.registration_attempt.as_ref() else { return };
+        let result = match attempt.rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("信令线程已退出".into()),
         };
-        match SignalClient::connect(&self.server, hello) {
+        let routing = attempt.session.is_some();
+        self.registration_attempt = None;
+        match result {
             Ok(c) => {
+                let addr = c.addr.clone();
                 self.signal = Some(c);
                 self.fail_count = 0;
                 self.retry_at = None;
-                let addr = self.server.clone();
+                if routing { self.request_peer(); }
                 self.ev("online", &format!("\"server\":{}", jstr(&addr)));
             }
             Err(e) => {
+                if routing { self.fail(&e); }
                 self.fail_count = self.fail_count.saturating_add(1);
                 let secs = (6u64 << (self.fail_count.min(4) - 1)).min(60);
                 self.retry_at = Some(Instant::now() + Duration::from_secs(secs));
@@ -269,6 +306,7 @@ impl Core {
     }
 
     fn drop_signal(&mut self) {
+        self.registration_attempt = None;
         if let Some(s) = self.signal.take() {
             s.close();
         }
@@ -278,31 +316,47 @@ impl Core {
     /* ---- 连接流程 ---- */
 
     fn begin_connect(&mut self, peer: &str, pwd: &str) {
+        self.reset_attempt();
+        self.events.retain(|(session_event, _)| !session_event);
+        if peer.is_empty() {
+            self.fail("请填写对方 ID");
+            return;
+        }
         if qzoj_proto::endpoint::parse(peer, None).is_some() {
             self.begin_lan_connect(peer, pwd);
             return;
         }
-        if self.signal.is_none() {
-            self.ev("failed", &format!("\"reason\":{}", jstr("还没连上服务器")));
-            return;
-        }
+        let config = match self.node_config() {
+            Ok(cfg) => cfg,
+            Err(reason) => { self.fail(&reason); return; }
+        };
+        let route = config.nodes.len() > 1 || self.signal.is_none();
         self.session = new_session_id();
         self.peer_id = peer.to_string();
         self.peer_name = peer.to_string();
         self.pwd = pwd.to_string();
-        self.phase = Phase::WaitAnswer;
         self.lan_mode = false;
+        if route {
+            self.drop_signal();
+            self.phase = Phase::Routing;
+            self.ev("connecting", &format!("\"stage\":{}", jstr("正在查找对方所在节点")));
+            self.connect_signal();
+        } else { self.request_peer(); }
+    }
+
+    fn request_peer(&mut self) {
+        self.phase = Phase::WaitAnswer;
         self.deadline = Some(Instant::now() + Duration::from_secs(20));
         self.ev("connecting", &format!("\"stage\":{}", jstr("正在联系对方")));
 
         if let Some(sig) = self.signal.as_ref() {
             sig.send(Msg::Connect(ConnectReq {
                 session: self.session,
-                target: peer.to_string(),
+                target: self.peer_id.clone(),
                 from_name: self.device_name.clone(),
                 from_platform: Platform::Android,
                 ask_confirm: true,
-                pwd: pwd.to_string(),
+                pwd: self.pwd.clone(),
             }));
         }
     }
@@ -446,30 +500,36 @@ impl Core {
         );
     }
 
-    fn fail(&mut self, reason: &str) {
-        self.last_error = reason.to_string();
+    fn reset_attempt(&mut self) {
+        if self.registration_attempt.as_ref().is_some_and(|a| a.session.is_some()) { self.registration_attempt = None; }
+        self.session = 0;
+        self.peer_data_addr = None;
+        self.pwd.clear();
         self.phase = Phase::Idle;
         self.deadline = None;
         self.direct_rx = None;
         self.direct_wait_until = None;
         self.pending_cands.clear();
-        self.viewer.take();
+        if let Some(v) = self.viewer.take() { v.stop(); }
         self.announced_connected = false;
         self.first_frame_deadline = None;
+    }
+
+    fn fail(&mut self, reason: &str) {
+        self.reset_attempt();
+        self.last_error = reason.to_string();
         self.ev("failed", &format!("\"reason\":{}", jstr(reason)));
     }
 
     fn end_session(&mut self, reason: &str) {
-        self.viewer.take();
-        self.phase = Phase::Idle;
-        self.announced_connected = false;
-        self.first_frame_deadline = None;
+        self.reset_attempt();
         self.ev("ended", &format!("\"reason\":{}", jstr(reason)));
     }
 
     /* ---- 每帧推进 ---- */
 
     fn tick(&mut self) {
+        self.pump_registration();
         // 1) 该连服务器就（重）连
         if self.want_online && self.signal.is_none() {
             if self.retry_at.map(|t| Instant::now() >= t).unwrap_or(true) {
@@ -539,7 +599,7 @@ impl Core {
                 }
                 SignalEvent::DataPortAck(a) => {
                     // 空串 = 对方不在监听（比如手机版被控端），不能当候选
-                    if !a.addr.trim().is_empty() {
+                    if self.phase == Phase::Direct && self.direct_wait_until.is_some() && !a.addr.trim().is_empty() {
                         self.peer_data_addr = Some(a.addr);
                     }
                 }
@@ -570,7 +630,7 @@ impl Core {
                         "offline",
                         &format!("\"reason\":{},\"retry\":{secs}", jstr(&reason)),
                     );
-                    if self.phase != Phase::Idle && self.phase != Phase::Viewing {
+                    if !self.lan_mode && self.phase != Phase::Idle && self.phase != Phase::Viewing {
                         self.fail(&reason);
                     }
                 }
@@ -609,7 +669,7 @@ impl Core {
                     if let Some(v) = self.viewer.take() { v.stop(); }
                     self.announced_connected = false;
                     self.first_frame_deadline = None;
-                    if was_direct {
+                    if was_direct && !self.lan_mode && self.signal.is_some() {
                         self.phase = Phase::WaitRelay;
                         self.deadline = Some(Instant::now() + Duration::from_secs(15));
                         self.ev("connecting", &format!("\"stage\":{}", jstr("直连没有画面，正在通过中继重连")));
@@ -620,7 +680,7 @@ impl Core {
                             }));
                         }
                     } else {
-                        self.fail("中继已连接，但收不到对方画面");
+                        self.fail("已连接，但收不到对方画面");
                     }
                 }
             }
@@ -743,10 +803,18 @@ impl Core {
                     self.last_stats = Instant::now();
                     let s = &v.shared;
                     use std::sync::atomic::Ordering as O;
-                    let fps = s.fps10.load(O::Relaxed) as f32 / 10.0;
-                    let kbps = s.kbps.load(O::Relaxed);
-                    let rtt = s.rtt.load(O::Relaxed);
-                    stats_json = Some(format!("\"fps\":{fps:.1},\"kbps\":{kbps},\"rtt\":{rtt}"));
+                    let (w, h) = *s.screen.lock().unwrap();
+                    let mut fields = format!("\"w\":{w},\"h\":{h}");
+                    if s.rate_sampled.load(O::Acquire) {
+                        let fps = s.fps10.load(O::Relaxed) as f32 / 10.0;
+                        let kbps = s.kbps.load(O::Relaxed);
+                        fields.push_str(&format!(",\"fps\":{fps:.1},\"kbps\":{kbps}"));
+                    }
+                    if s.pong_received.load(O::Acquire) {
+                        let rtt = s.rtt.load(O::Relaxed);
+                        fields.push_str(&format!(",\"rtt\":{rtt}"));
+                    }
+                    stats_json = Some(fields);
                 }
             }
         }
@@ -770,7 +838,7 @@ impl Core {
                 if self.events.len() > 200 {
                     self.events.pop_front();
                 }
-                self.events.push_back(e);
+                self.events.push_back((true, e));
             }
         }
         // 进行中的传输每秒报一次进度
@@ -780,7 +848,7 @@ impl Core {
                 if self.events.len() > 200 {
                     self.events.pop_front();
                 }
-                self.events.push_back(e);
+                self.events.push_back((true, e));
             }
         }
 
@@ -789,7 +857,7 @@ impl Core {
         }
         let mut out = String::from("[");
         let mut first = true;
-        while let Some(e) = self.events.pop_front() {
+        while let Some((_, e)) = self.events.pop_front() {
             if !first {
                 out.push(',');
             }
@@ -925,7 +993,8 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStop<'l>
 ) {
     let Some(mut c) = core(h) else { return };
     c.want_online = false;
-    c.viewer.take();
+    c.reset_attempt();
+    c.events.clear();
     c.lan = None;
     c.lan_started = false;
     c.drop_signal();
@@ -944,10 +1013,6 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeConnect<
     let Some(mut c) = core(h) else { return 0 };
     let peer: String = env.get_string(&peer).map(|s| s.into()).unwrap_or_default();
     let pwd: String = env.get_string(&pwd).map(|s| s.into()).unwrap_or_default();
-    if peer.is_empty() {
-        c.ev("failed", &format!("\"reason\":{}", jstr("请填写对方 ID")));
-        return 0;
-    }
     c.begin_connect(&peer, &pwd);
     c.session as jlong
 }
@@ -959,11 +1024,8 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeDisconne
     h: jlong,
 ) {
     let Some(mut c) = core(h) else { return };
-    c.viewer.take();
-    c.phase = Phase::Idle;
-    c.direct_rx = None;
-    c.deadline = None;
-    c.ev("ended", &format!("\"reason\":{}", jstr("已断开")));
+    c.events.retain(|(session_event, _)| !session_event);
+    c.end_session("已断开");
 }
 
 /// 取事件（JSON 数组字符串，空字符串表示没有新事件）
@@ -1015,6 +1077,15 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeTakeFram
     }
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeCursorAfter(
+    env: JNIEnv, _cls: JClass, h: jlong, seen: jlong,
+) -> jbyteArray {
+    viewer(h).and_then(|v| v.cursor_packet(seen as u64))
+        .and_then(|b| env.byte_array_from_slice(&b).ok())
+        .map_or(std::ptr::null_mut(), |a| a.into_raw())
+}
+
 fn pack(f: &Frame) -> Vec<u8> {
     let mut v = Vec::with_capacity(34 + f.data.len());
     v.extend_from_slice(&0x515A_4652u32.to_be_bytes());
@@ -1045,6 +1116,10 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativePointer<
     arg: jint,
 ) {
     let Some(v) = viewer(h) else { return };
+    send_pointer(&v, x, y, action, button, arg);
+}
+
+fn send_pointer(v: &Viewer, x: jint, y: jint, action: jint, button: jint, arg: jint) {
     let btn = match button {
         1 => MouseButton::Right,
         2 => MouseButton::Middle,
@@ -1262,6 +1337,133 @@ mod tests {
         drop(guard);
         reader.join().unwrap();
         assert_eq!(result, Ok(true));
+    }
+
+    #[test]
+    fn node_routing_queries_presence_and_requests_approval_once() {
+        use std::{net::TcpListener, thread};
+        let timeout = Duration::from_secs(5);
+        for parallel in [false, true] {
+            let mut nodes = Vec::new();
+            let mut servers = Vec::new();
+            for online in [parallel, true] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                nodes.push(listener.local_addr().unwrap().to_string());
+                servers.push(thread::spawn(move || {
+                    let (socket, _) = listener.accept().unwrap();
+                    let conn = Conn::adopt(socket, transport::Path::Unknown);
+                    let mut messages = Vec::new();
+                    while let Ok((kind, bytes)) = conn.recv_timeout(timeout) {
+                        messages.push(kind);
+                        match kind {
+                            Kind::Hello => conn.send(&Msg::HelloAck(HelloAck { ok: true, reason: String::new(),
+                                server_time: 0, observed: None })).unwrap(),
+                            Kind::Query => {
+                                let query = decode::<Query>(&bytes).unwrap();
+                                assert_eq!(query.id, "123456789");
+                                conn.send(&Msg::QueryAck(QueryAck { id: query.id, online,
+                                    name: String::new(), platform: Platform::Android })).unwrap();
+                            }
+                            Kind::Connect => {
+                                assert!(online);
+                                let req = decode::<ConnectReq>(&bytes).unwrap();
+                                assert_eq!(req.target, "123456789");
+                                assert_eq!(req.pwd, "only-after-selection");
+                                break;
+                            }
+                            _ => panic!("unexpected packet {kind:?}"),
+                        }
+                    }
+                    messages
+                }));
+            }
+            let mut core = Core::new();
+            core.lan_started = true;
+            core.server = serde_json::to_string(&nodes::NodeConfig { nodes, parallel }).unwrap();
+            core.begin_connect("123456789", "only-after-selection");
+            let deadline = Instant::now() + timeout;
+            while core.phase == Phase::Routing {
+                assert!(Instant::now() < deadline);
+                core.tick();
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(core.phase == Phase::WaitAnswer);
+            let packets: Vec<_> = servers.into_iter().map(|s| s.join().unwrap()).collect();
+            let winner = vec![Kind::Hello, Kind::Query, Kind::Connect];
+            if parallel {
+                assert!(packets.iter().any(|p| p == &winner));
+                assert!(packets.iter().any(Vec::is_empty));
+            } else {
+                assert_eq!(packets, vec![vec![Kind::Hello, Kind::Query], winner]);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_handshake_then_reconnect_delivers_click_and_drag() {
+        use std::{net::TcpListener, thread};
+        let timeout = Duration::from_secs(4);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let mut core = Core::new();
+        core.lan_started = true;
+        let accept = |password: &str, ok: bool| {
+            let (socket, _) = listener.accept().unwrap();
+            let conn = Conn::adopt(socket, transport::Path::Lan);
+            let (kind, payload) = conn.recv_timeout(timeout).unwrap();
+            assert_eq!(kind, Kind::Auth);
+            let auth: Auth = decode(&payload).unwrap();
+            assert_eq!(auth.digest, crypto::auth_digest(password, auth.session));
+            conn.enable_e2ee(&crypto::derive_key(password, auth.session), false);
+            conn.send(&Msg::AuthAck(AuthAck {
+                ok, reason: if ok { String::new() } else { "密码错误".into() },
+                screen: (8, 8), codec: CODEC_JPEG,
+            })).unwrap();
+            (conn, auth.session)
+        };
+        core.begin_connect(&endpoint, "incorrect");
+        let (_rejected, first) = accept("incorrect", false);
+        let deadline = Instant::now() + timeout;
+        while core.phase != Phase::Idle {
+            assert!(Instant::now() < deadline, "first handshake did not fail");
+            core.tick();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(core.events.iter().any(|(_, e)| e.contains("\"failed\"")));
+        assert!(core.viewer.get().is_none());
+
+        // Retry before the UI has drained the failed attempt's event batch.
+        core.begin_connect(&endpoint, "correct");
+        let (host, second) = accept("correct", true);
+        assert_ne!(first, second);
+        core.on_answer_back(AnswerBack { session: first, accept: false, reason: "late".into(),
+            peer_name: String::new(), peer_platform: Platform::Android, candidates: vec![] });
+        host.send(&Msg::Video(VideoFrame { seq: 1, x: 0, y: 0, w: 8, h: 8,
+            screen_w: 8, screen_h: 8, key: true, data: vec![0xff, 0xd8, 0xff] })).unwrap();
+        let deadline = Instant::now() + timeout;
+        while !core.announced_connected {
+            assert!(Instant::now() < deadline, "retry did not receive the first frame");
+            core.tick();
+            thread::sleep(Duration::from_millis(2));
+        }
+        let events = core.poll();
+        assert!(events.contains("\"connected\""));
+        assert!(!events.contains("\"failed\""));
+        let viewer = core.viewer.get().unwrap();
+        let gesture = [(1, 2, 1), (1, 2, 2), (3, 4, 1), (6, 7, 0), (6, 7, 2)];
+        for (x, y, action) in gesture { send_pointer(&viewer, x, y, action, 0, 0); }
+        let deadline = Instant::now() + timeout;
+        for expected in gesture {
+            loop {
+                let (kind, payload) = host.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+                if kind != Kind::Input { continue; }
+                let InputKind::Mouse { x, y, action } = decode::<InputEvent>(&payload).unwrap().kind else { panic!("expected mouse input") };
+                let action = match action { MouseKind::Down(MouseButton::Left) => 1, MouseKind::Up(MouseButton::Left) => 2,
+                    MouseKind::Move => 0, _ => panic!("unexpected mouse action") };
+                assert_eq!((x, y, action), expected);
+                break;
+            }
+        }
     }
 
     #[test]

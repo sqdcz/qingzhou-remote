@@ -20,9 +20,13 @@ use super::jpegdec;
 use super::transport::Conn;
 use crate::platform::{self, Capturer};
 
+mod cursor;
+pub use cursor::RemoteCursor;
+
 /// 主控端要画的画布：整屏 RGBA + 尺寸
 pub struct Canvas {
     pub cursor_embedded: bool,
+    pub cursor: RemoteCursor,
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
@@ -150,6 +154,9 @@ impl Host {
                     if cap.cursor_embedded() {
                         let _ = out.send_raw(Kind::Control, &qzoj_proto::serialize(&Control::CursorEmbedded));
                     }
+                    let subscribe = serialize(&Control::CursorSubscribe);
+                    let mut cursor_pending = false;
+                    let cursor_geometry = Arc::new(Mutex::new(*geometry.lock().unwrap()));
                     let mut enc = Encoder::with_codec(codec, quality);
                     // 副屏区域（None = 整屏）
                     let mut sec: Option<qzoj_proto::SecondaryArea> = None;
@@ -170,6 +177,14 @@ impl Host {
                         }
                         let was_key_requested = force_key;
                         for (kind, payload) in batch {
+                            if kind == Kind::Control && payload == subscribe {
+                                if cap.cursor_embedded() && cap.separate_cursor() {
+                                    enc.reset();
+                                    force_key = true;
+                                    cursor_pending = true;
+                                }
+                                continue;
+                            }
                             dispatch_to_host(
                                 kind,
                                 payload,
@@ -220,10 +235,13 @@ impl Host {
                             let bytes: usize = parts.iter().map(|p| p.data.len()).sum();
                             next = next.max(now + Duration::from_secs_f64(bytes as f64 * 0.008 / f64::from(kbps)));
                         }
-                        if let Some(part) = parts.first() {
-                            *geometry.lock().unwrap() = FrameGeometry { origin, source, encoded: (part.screen_w, part.screen_h) };
-                            force_key = false;
-                        }
+                        let Some(first) = parts.first() else { continue };
+                        let sent_refresh = first.key;
+                        let new_geometry = FrameGeometry { origin, source, encoded: (first.screen_w, first.screen_h) };
+                        force_key = false;
+                        // Publish a new crop to the pointer observer only after its pixels are queued.
+                        let current = cursor_geometry.lock().unwrap();
+                        let geometry_change = (current.origin != origin || current.source != source).then_some(current);
                         let mut send_failed = false;
                         for vf in parts {
                             if out.send(&Msg::Video(vf)).is_err() {
@@ -231,8 +249,15 @@ impl Host {
                                 break;
                             }
                         }
-                        if send_failed {
-                            break;
+                        if send_failed { break; }
+                        *geometry.lock().unwrap() = new_geometry;
+                        if let Some(mut current) = geometry_change { *current = new_geometry; }
+                        if cursor_pending && sent_refresh {
+                            cursor_pending = false;
+                            if let Err(e) = cursor::start_feedback(cursor_geometry.clone(), out.clone(), stop.clone()) {
+                                *status.lock().unwrap() = format!("光标反馈启动失败：{e}");
+                                break;
+                            }
                         }
                     }
                     stop.store(true, Ordering::Relaxed);
@@ -404,7 +429,7 @@ fn dispatch_to_host(
                             }
                         ));
                     }
-                    Control::Disconnect | Control::Pong(_) | Control::CursorEmbedded => {}
+                    Control::Disconnect | Control::Pong(_) | Control::CursorEmbedded | Control::CursorSubscribe | Control::CursorFeedback(_) => {}
                 }
             }
         }
@@ -649,6 +674,7 @@ impl Viewer {
     pub fn start(conn: Conn, screen: (u32, u32), codec: u8, stop: Arc<AtomicBool>) -> Viewer {
         let canvas = Arc::new(Mutex::new(Canvas {
             cursor_embedded: false,
+            cursor: RemoteCursor::default(),
             width: screen.0.max(1),
             height: screen.1.max(1),
             pixels: Vec::new(),
@@ -665,6 +691,7 @@ impl Viewer {
         let sent = conn.sent.clone();
         let recv = conn.recv.clone();
         let out = conn.outbox();
+        let _ = out.send_raw(Kind::Control, &serialize(&Control::CursorSubscribe));
         let rtt = Arc::new(AtomicU32::new(u32::MAX));
         let ping_sent = Arc::new(AtomicU64::new(0));
         crate::app::log_line("远程画面接收启动");
@@ -805,7 +832,13 @@ impl Viewer {
                             Some((Kind::Control, payload)) => {
                                 let control = decode::<Control>(&payload);
                                 if matches!(control, Ok(Control::CursorEmbedded)) {
-                                    canvas.lock().unwrap().cursor_embedded = true;
+                                    let mut c = canvas.lock().unwrap();
+                                    c.cursor_embedded = true;
+                                    c.cursor = RemoteCursor::default();
+                                } else if let Ok(Control::CursorFeedback(update)) = control {
+                                    let mut c = canvas.lock().unwrap();
+                                    let version = c.version;
+                                    if c.cursor.apply(update, version) { c.cursor_embedded = false; }
                                 } else if let Ok(Control::Pong(t)) = control {
                                     let sent_at = ping_sent_rcv.load(Ordering::Relaxed);
                                     if t <= sent_at && sent_at - t < 30_000 {
@@ -856,6 +889,7 @@ impl Viewer {
                             last_stat = Instant::now();
                         }
                     }
+                    canvas.lock().unwrap().cursor = RemoteCursor::default();
                     stop.store(true, Ordering::Relaxed);
                 })
                 .ok();
@@ -1413,6 +1447,54 @@ mod session_e2e_tests {
     }
 
     #[test]
+    fn cursor_feedback_moves_hides_and_changes_shape_without_video() {
+        let (conn, host) = pair();
+        let stop = Arc::new(AtomicBool::new(false));
+        let viewer = Viewer::start(conn, (64, 48), CODEC_JPEG, stop.clone());
+        let (kind, payload) = host.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(kind == Kind::Control && matches!(decode::<Control>(&payload), Ok(Control::CursorSubscribe)));
+        let out = host.outbox();
+        let control = |c| out.send_raw(Kind::Control, &serialize(&c)).unwrap();
+        control(Control::CursorEmbedded);
+        let mut enc = Encoder::with_codec(CODEC_JPEG, 2);
+        for part in enc.encode(platform::RawFrame { width: 64, height: 48, pixels: vec![128; 64*48*4] }, true) {
+            out.send(&Msg::Video(part)).unwrap();
+        }
+        let shape = |value| CursorShape { width: 2, height: 1, hot_x: 1, hot_y: 0, rgba: vec![value; 8] };
+        let mut update = CursorFeedback { seq: 1, x: 64, y: 14, source_w: 128, source_h: 96,
+            visible: true, buttons: 0, shape: Some(shape(255)) };
+        for (seq, x, visible, buttons, change) in [(1,64,true,0,Some(255)), (2,65,true,1,None),
+            (3,65,false,0,None), (4,90,true,4,Some(100))] {
+            update.seq = seq;
+            update.x = x;
+            update.visible = visible;
+            update.buttons = buttons;
+            update.shape = change.map(shape);
+            control(Control::CursorFeedback(update.clone()));
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                if viewer.with_canvas(|c| c.cursor.x == x && c.cursor.visible == visible && c.cursor.buttons == buttons
+                    && !c.cursor_embedded && c.cursor.clean_version == 1 && c.version == 1
+                    && c.cursor.shape.as_ref().is_some_and(|s| s.hot_x == 1 && s.rgba[0] == if seq == 4 {100} else {255})).unwrap() { break; }
+                assert!(Instant::now() < until, "state {seq} missing");
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        update.seq = 2;
+        update.x = 10;
+        control(Control::CursorFeedback(update));
+        control(Control::Pong(0));
+        let until = Instant::now() + Duration::from_secs(2);
+        while viewer.rtt_ms().is_none() { assert!(Instant::now() < until); thread::sleep(Duration::from_millis(2)); }
+        assert_eq!(viewer.with_canvas(|c| c.cursor.x), Some(90));
+        out.send_raw(Kind::Bye, &[]).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while viewer.with_canvas(|c| c.cursor.shape.is_some()).unwrap() {
+            assert!(Instant::now() < until); thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
     fn cursor_only_motion_refreshes_old_and_new_positions() {
         let frame = |x: usize, y: usize| {
             let mut pixels = vec![0; 128 * 96 * 4];
@@ -1474,18 +1556,19 @@ mod session_e2e_tests {
         let mut frames = 0;
         while started.elapsed() < Duration::from_secs(10) {
             frames = viewer.stats().frames;
-            if frames > 0 {
+            let cursor_ready = !cfg!(windows) || viewer.with_canvas(|c| c.cursor.clean_version > 0).unwrap_or(false);
+            if frames > 0 && cursor_ready {
                 break;
             }
             thread::sleep(Duration::from_millis(50));
         }
+        #[cfg(windows)]
+        assert!(viewer.with_canvas(|c| !c.cursor_embedded && c.cursor.clean_version > 0).unwrap());
         viewer.stop();
 
         assert!(frames > 0, "10 秒内一帧画面都没收到");
         let (w, h) = viewer.with_canvas(|c| (c.width, c.height)).unwrap();
         assert_eq!((w, h), screen);
-        #[cfg(windows)]
-        assert_eq!(viewer.with_canvas(|c| c.cursor_embedded), Some(true));
         let has_pixels = viewer.with_canvas(|c| c.pixels.len()).unwrap_or(0);
         assert_eq!(has_pixels, (w * h * 4) as usize, "画布尺寸与像素缓冲区不一致");
     }

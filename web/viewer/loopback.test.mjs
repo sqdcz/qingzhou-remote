@@ -22,6 +22,9 @@ let input = [];
 const settings = [];
 let endPeer;
 let tamper;
+let feedback;
+let sendClean;
+let subscriptions = 0;
 let fixtureError;
 let images;
 
@@ -177,6 +180,15 @@ relay.on('connection', socket => {
       socket.send(Buffer.concat([ack, full.subarray(0, 69)]));
       socket.send(Buffer.concat([full.subarray(69), patch]));
       if (approvals === 2) socket.send(frame(Kind.Control, hostEncrypt(key, 4n, new Writer().u32(10).finish())));
+      let wireSequence = 10n;
+      sendClean = () => socket.send(frame(Kind.Video, hostEncrypt(key, wireSequence++,
+        jpegRect(3, 0, 0, 32, 24, images.full, true))));
+      feedback = (seq, x, y, visible, buttons, shape) => {
+        const msg = new Writer().u32(12).u64(seq).u32(x).u32(y).u32(64).u32(48)
+          .bool(visible).u8(buttons).bool(shape);
+        if (shape) msg.u16(4).u16(4).u16(1).u16(2).u64(64).bytes(new Uint8Array(64).fill(255));
+        socket.send(frame(Kind.Control, hostEncrypt(key, wireSequence++, msg.finish())));
+      };
       tamper = () => {
         const corrupted = hostEncrypt(key, 5n, jpegRect(3, 8, 9, 8, 8, images.patch, false));
         corrupted[corrupted.length - 1] ^= 1;
@@ -197,6 +209,7 @@ relay.on('connection', socket => {
       const command = control.u32();
       if (command === 8) settings.push([command, control.u8(), control.u8()]);
       else if (command === 9) settings.push([command, control.u16(), control.u32(), control.u8()]);
+      else if (command === 11) subscriptions++;
       else assert.equal(command, 0);
       control.end();
     } else if (kind === Kind.Bye) {
@@ -262,6 +275,12 @@ try {
   });
   images = Object.fromEntries(Object.entries(jpegData).map(([name, data]) => [name, Buffer.from(data, 'base64')]));
   await page.goto('http://127.0.0.1:' + server.address().port + '/viewer.html');
+
+  const osmium = page.getByRole('link', {name: '打开 Osmium 官方网页主控 ↗', includeHidden: true});
+  await page.getByText('使用 Osmium 设备', {exact: true}).click();
+  assert.equal(await osmium.getAttribute('href'), 'https://web.osmiumremote.org/');
+  assert.equal(await osmium.getAttribute('rel'), 'noopener noreferrer');
+  await page.getByText('使用 Osmium 设备', {exact: true}).click();
 
   const mosaic = await page.evaluate(async () => {
     const { Writer, Reader } = await import('/viewer/protocol.mjs');
@@ -331,21 +350,50 @@ try {
     return red < 10 && green > 245 && base > 245;
   });
   await page.locator('#quality summary').click();
-  await page.getByLabel('画质', {exact: true}).selectOption('custom');
   await page.getByLabel('分辨率上限', {exact: true}).selectOption('3840');
   assert.equal(await page.getByLabel('最长边（像素）').inputValue(), '3840');
   await page.getByLabel('分辨率上限', {exact: true}).selectOption('7680');
   assert.equal(await page.getByLabel('最长边（像素）').inputValue(), '7680');
+  assert.equal(await page.getByLabel('目标码率', {exact: true}).inputValue(), '6');
+  await page.getByLabel('目标码率', {exact: true}).selectOption('custom');
   await page.getByRole('slider').press('Home');
-  assert.equal(await page.getByLabel('目标码率（kbps）').inputValue(), '500');
-  await page.getByLabel('目标码率（kbps）').fill('18000');
-  assert.equal(await page.getByRole('slider').inputValue(), '18000');
+  assert.equal(await page.getByLabel('自定义码率（Mbps）').inputValue(), '0.5');
+  await page.getByLabel('自定义码率（Mbps）').fill('18');
+  assert.equal(await page.getByRole('slider').inputValue(), '18');
   await page.getByLabel('目标帧率（fps）').fill('45');
   await page.getByRole('button', {name: '应用画质'}).click();
   await waitUntil(() => settings.length === 2, 'custom quality controls');
   assert.deepEqual(settings, [[8, 2, 45], [9, 7680, 18000, 45]]);
+  assert.match(await page.locator('#quality summary').textContent(), /7680 px · 18 Mbps · 45 fps/);
   await page.locator('#quality summary').click();
   await page.waitForFunction(() => /fps · 接收 .* Mbps/.test(document.querySelector('#video-stats').textContent));
+  await waitUntil(() => subscriptions === 1, 'encrypted cursor subscription');
+  const pointer = page.locator('#remote-pointer');
+  await page.evaluate(() => {
+    const decode = window.createImageBitmap;
+    window.createImageBitmap = async (...args) => {
+      window.createImageBitmap = decode;
+      await new Promise(resolve => { window.releaseCleanFrame = resolve; });
+      return decode(...args);
+    };
+  });
+  sendClean();
+  feedback(1, 16, 24, true, 5, true);
+  await page.waitForFunction(() => window.releaseCleanFrame && document.querySelector('#remote-pointer').width === 4);
+  assert.equal(await pointer.isVisible(), false);
+  await page.evaluate(() => window.releaseCleanFrame());
+  await pointer.waitFor();
+  assert.deepEqual(await pointer.evaluate(el => [el.style.left, el.style.top, el.style.width, el.width, el.height, el.getContext('2d').getImageData(0, 0, 1, 1).data[3]]), ['23.4375%', '45.8333%', '6.25%', 4, 4, 255]);
+  await page.getByText('左+右', {exact: true}).waitFor();
+  feedback(2, 32, 12, true, 2, false);
+  feedback(1, 0, 0, false, 0, false);
+  await page.getByText('中', {exact: true}).waitFor();
+  assert.equal(await pointer.evaluate(el => el.style.left), '48.4375%');
+  feedback(3, 32, 12, true, 0, false);
+  await page.locator('#remote-buttons').waitFor({state: 'hidden'});
+  assert.equal(await pointer.isVisible(), true);
+  feedback(4, 0, 0, false, 0, false);
+  await pointer.waitFor({state: 'hidden'});
   const canvas = await page.locator('#screen').boundingBox();
   const mouseX = Math.ceil(canvas.x + canvas.width / 2);
   const mouseY = Math.ceil(canvas.y + canvas.height / 2);
@@ -371,6 +419,13 @@ try {
   assert(input.some(event => event.join(',') === '1,65,true'));
   assert(input.some(event => event.join(',') === '1,65,false'));
   assert.equal(await page.locator('#disconnect').evaluate(element => document.activeElement === element), true);
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Emulation.setTouchEmulationEnabled', {enabled: true});
+  await cdp.send('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: [{x: mouseX, y: mouseY}]});
+  await page.locator('#touch-pointer').waitFor();
+  await cdp.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: []});
+  await page.locator('#touch-pointer').waitFor({state: 'hidden'});
+  await cdp.detach();
   await page.locator('#disconnect').click();
   await waitUntil(() => endPeer, 'remote disconnect');
   assert.equal(await page.locator('#screen').isVisible(), false);
@@ -379,7 +434,8 @@ try {
   approveAgain(true);
   await page.locator('#screen').waitFor();
   await page.locator('#screen').focus();
-  await page.waitForFunction(() => getComputedStyle(document.querySelector('#screen')).cursor === 'none');
+  assert.notEqual(await page.locator('#screen').evaluate(el => getComputedStyle(el).cursor), 'none');
+  assert.equal(await page.locator('#remote-pointer').isVisible(), false);
   tamper();
   await page.getByText('画面数据未通过加密验证').waitFor();
   assert.equal(await page.locator('#screen').isVisible(), false);

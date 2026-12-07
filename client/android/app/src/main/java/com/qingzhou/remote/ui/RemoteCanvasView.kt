@@ -13,8 +13,6 @@ import android.view.ViewConfiguration
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
-import com.qingzhou.remote.core.Engine
-import com.qingzhou.remote.core.NativeBridge
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -38,17 +36,16 @@ import kotlin.math.min
  * 这是远程桌面在手机上的通行动作，用户不用学。
  */
 @SuppressLint("ViewConstructor")
-class RemoteCanvasView(context: Context) : View(context) {
+class RemoteCanvasView @JvmOverloads constructor(context: Context, private val binding: SessionBinding = SessionBinding()) : View(context) {
 
     companion object {
         /** 已发出的指针事件数。用于区分"没发出去"和"发了没生效" */
         val sentEvents = java.util.concurrent.atomic.AtomicLong()
     }
 
-    /** 第一个 H.264 帧到达时通知外层切换 Surface 渲染；payload 不含 34 字节帧头。 */
+    /** 保留首帧包头，Surface 渲染器用帧号同步光标与实际呈现时刻。 */
     var onH264Detected: ((ByteArray, Int, Int) -> Unit)? = null
 
-    private val engine = Engine.instance
 
     /** 整屏画布。尺寸变化（切分辨率、开副屏）时重建 */
     private var screen: Bitmap? = null
@@ -56,6 +53,8 @@ class RemoteCanvasView(context: Context) : View(context) {
     private var sw = 0
     private var sh = 0
 
+    private val cursors = SessionCursors(resources.displayMetrics.density, binding)
+    private var presentedFrame = 0L
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
 
     /** 显示模式：FILL=按宽度铺满（默认，消除大黑边），FIT=整屏装下（可能留黑边） */
@@ -78,7 +77,7 @@ class RemoteCanvasView(context: Context) : View(context) {
     private val pointer = RemotePointerPosition { x, y, kind, button, arg ->
         sentEvents.incrementAndGet()
         try {
-            NativeBridge.nativePointer(engine.handle(), x, y, kind, button, arg)
+            binding.pointer(x, y, kind, button, arg)
         } catch (_: Throwable) {
         }
     }
@@ -114,7 +113,7 @@ class RemoteCanvasView(context: Context) : View(context) {
                 painted++
                 if (System.nanoTime() >= deadline) break
             }
-            if (painted > 0) invalidate()
+            if (cursors.poll() || painted > 0) invalidate()
             if (looping) Choreographer.getInstance().postFrameCallback(this)
         }
     }
@@ -144,7 +143,7 @@ class RemoteCanvasView(context: Context) : View(context) {
     /** 取一帧并贴到画布上。返回是否真的更新了。 */
     private fun pullFrame(): Boolean {
         val b = try {
-            engine.takeFrame()
+            binding.frame()
         } catch (_: Throwable) {
             null
         } ?: return false
@@ -153,7 +152,6 @@ class RemoteCanvasView(context: Context) : View(context) {
 
     internal fun paintFrame(b: ByteArray): Boolean {
         if (b.size < 40) return false
-        localCursor = b[32].toInt() and 2 == 0
 
         // 头 33 字节，大端
         val magic = ((b[0].toInt() and 0xFF) shl 24) or ((b[1].toInt() and 0xFF) shl 16) or
@@ -177,8 +175,7 @@ class RemoteCanvasView(context: Context) : View(context) {
         // H.264 不走 Bitmap：交给外层 TextureView + MediaCodec Surface。
         if (codec == 2) {
             screen = null
-            val payload = b.copyOfRange(payload, b.size)
-            onH264Detected?.invoke(payload, nsw, nsh)
+            onH264Detected?.invoke(b, nsw, nsh)
             return false
         }
 
@@ -212,6 +209,7 @@ class RemoteCanvasView(context: Context) : View(context) {
         } else {
             c.drawBitmap(jpeg, null, Rect(x.toInt(), y.toInt(), (x + w).toInt(), (y + h).toInt()), paint)
         }
+        presentedFrame = frameNumber(b)
         jpeg.recycle()
         return true
     }
@@ -232,18 +230,13 @@ class RemoteCanvasView(context: Context) : View(context) {
 
         canvas.drawColor(Color.BLACK)
         canvas.drawBitmap(bmp, null, RectF(left, top, left + dw, top + dh), paint)
-        if (touchpadMode && localCursor) drawPadCursor(canvas, bmp)
+        cursors.draw(canvas, t, pointer, presentedFrame)
     }
 
     /* ---------------- 触摸 ---------------- */
 
     private val drag = RemoteDrag(pointer, ViewConfiguration.get(context).scaledTouchSlop.toFloat())
-    var localCursor = false
-        set(value) {
-            if (field == value) return
-            field = value
-            invalidate()
-        }
+
 
     var touchpadMode = false
         private set
@@ -281,34 +274,7 @@ class RemoteCanvasView(context: Context) : View(context) {
         return true
     }
 
-    /**
-     * 触控板模式的本地光标指示。
-     *
-     * 之前画了个大白圆，用户直接问"你操控个光圈干什么"——确实蠢。
-     * 改成指针形状的小箭头：它只是"告诉你现在指在哪"，不该抢画面。
-     */
-    private fun drawPadCursor(canvas: Canvas, bmp: Bitmap) {
-        val t = transform(bmp)
-        val x = t[1] + pointer.x * t[0]
-        val y = t[2] + pointer.y * t[0]
-        val path = android.graphics.Path().apply {
-            moveTo(x, y)
-            lineTo(x, y + 16f)
-            lineTo(x + 4.5f, y + 12f)
-            lineTo(x + 7.5f, y + 18f)
-            lineTo(x + 10f, y + 16.8f)
-            lineTo(x + 7f, y + 11f)
-            lineTo(x + 12f, y + 10.5f)
-            close()
-        }
-        canvas.drawPath(path, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xEEFFFFFF.toInt() })
-        canvas.drawPath(
-            path,
-            Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0xCC000000.toInt(); style = Paint.Style.STROKE; strokeWidth = 1.4f
-            },
-        )
-    }
+
 
     /**
      * 当前可见的远端矩形（像素）。给「设为副屏」用：

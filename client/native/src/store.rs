@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use crate::app::Recent;
 
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Ok(base) = std::env::var("LOCALAPPDATA") {
@@ -143,6 +143,23 @@ pub fn save_server_addr(addr: &str) -> std::io::Result<()> {
     } else {
         std::fs::write(path, addr)
     }
+}
+
+pub fn load_node_config() -> qzoj_proto::nodes::NodeConfig {
+    use qzoj_proto::nodes::NodeConfig;
+    if let Ok(text) = std::fs::read_to_string(data_dir().join("signal_nodes.txt")) {
+        let mut lines = text.lines();
+        let parallel = lines.next() == Some("parallel");
+        return NodeConfig { nodes: lines.map(str::to_owned).collect(), parallel };
+    }
+    NodeConfig::single(load_server_addr().unwrap_or_else(|| crate::net::DEFAULT_SIGNAL.into()))
+}
+
+pub fn save_node_config(config: &qzoj_proto::nodes::NodeConfig) -> std::io::Result<()> {
+    let valid = config.validated().map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    std::fs::create_dir_all(data_dir())?;
+    let mode = if valid.parallel { "parallel" } else { "ordered" };
+    std::fs::write(data_dir().join("signal_nodes.txt"), format!("{mode}\n{}", valid.nodes.join("\n")))
 }
 
 /// 启动时读最近连接：最多 50 条，按时间倒序（写的时候就是倒序）

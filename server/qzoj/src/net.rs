@@ -63,6 +63,25 @@ mod endpoint_tests {
     }
 
     #[tokio::test]
+    async fn socket_handoff_keeps_the_frame_after_a_coalesced_handshake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use qzoj_proto::{encode, Kind};
+        for (hello, follow) in [(Kind::Hello, Kind::Connect), (Kind::RelayAuth, Kind::Auth)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut sender = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let next = encode(follow, b"next");
+            sender.write_all(&[encode(hello, b"hello"), next.clone()].concat()).await.unwrap();
+            sender.shutdown().await.unwrap();
+            let mut framed = super::Framed::new(socket);
+            assert_eq!(framed.read().await.unwrap(), Some((hello, b"hello".to_vec())));
+            let mut rest = Vec::new();
+            framed.into_stream().read_to_end(&mut rest).await.unwrap();
+            assert_eq!(rest, next);
+        }
+    }
+
+    #[tokio::test]
     async fn loopback_bind_and_connect_with_ephemeral_ports() {
         for host in ["127.0.0.1", "::1", "[::1]", "localhost"] {
             let listener = TcpListener::bind(endpoint(host, 0)).await.unwrap();
@@ -101,9 +120,19 @@ impl Framed {
             }
 
             let mut chunk = [0u8; 16 * 1024];
-            let n = self.stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
+            // After the handshake the socket moves to another reader (or the raw relay).
+            // Leave the following frame on the socket even when both arrived in one write.
+            let remaining = if self.buf.len() < 4 {
+                4 - self.buf.len()
+            } else {
+                let length = u32::from_be_bytes(self.buf[..4].try_into().unwrap()) as usize;
+                if !(1..=MAX_FRAME_LEN).contains(&length) { return Err("帧长度无效".into()); }
+                4 + length - self.buf.len()
+            };
+            let limit = chunk.len().min(remaining);
+            let n = self.stream.read(&mut chunk[..limit]).await.map_err(|e| e.to_string())?;
             if n == 0 {
-                return Ok(None);
+                return if self.buf.is_empty() { Ok(None) } else { Err("握手帧提前结束".into()) };
             }
             self.buf.extend_from_slice(&chunk[..n]);
         }

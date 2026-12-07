@@ -1,4 +1,5 @@
 import com.qingzhou.remote.ui.EndpointKt;
+import com.qingzhou.remote.ui.VideoValuesKt;
 import java.util.Objects;
 
 /** Compile :app:compileDebugKotlin, then run with the app's debug Kotlin classes
@@ -21,6 +22,17 @@ class AndroidEndpointCheck {
         check("120.220.76.234", false, "120.220.76.234:29964");
         check("node:0", true, null);
         check("user@node:21118", true, null);
-        System.out.println("9 Android home/settings endpoint cases passed");
+        for (String accepted : new String[]{"0.5", "1", "2", "4", "8", "12", "20", "50", "100", "8.125"}) {
+            int wire = VideoValuesKt.parseVideoValue(accepted, true);
+            if (!accepted.equals(VideoValuesKt.mbps(wire))) throw new AssertionError(accepted);
+        }
+        for (String rejected : new String[]{"0.499", "100.001", "0.5001", "1e1", "", "NaN", "-1"}) {
+            if (VideoValuesKt.parseVideoValue(rejected, true) != null) throw new AssertionError(rejected);
+        }
+        for (int px : new int[]{639, 640, 1280, 1920, 2560, 3840, 7680, 7681}) {
+            Integer want = px >= 640 && px <= 7680 ? px : null;
+            if (!Objects.equals(VideoValuesKt.parseVideoValue(Integer.toString(px), false), want)) throw new AssertionError(px);
+        }
+        System.out.println("9 Android endpoint and 25 video option cases passed");
     }
 }

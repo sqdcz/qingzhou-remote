@@ -23,8 +23,6 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
     let pal = st.pal();
     let hosting = matches!(net.active, Some(Active::Hosting { .. }));
     let mut close = false;
-    let mut want_quality = None;
-    let mut custom_request = None;
     let mut want_keyframe = false;
     let mut open_term = None;
     ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -44,6 +42,18 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
                 ui.add(egui::Label::new(&sess.name).truncate()).on_hover_text(&sess.name);
             });
         });
+        if let Some(Active::Viewing { viewer, source_size, .. }) = net.active.as_ref() {
+            ui.horizontal_wrapped(|ui| {
+                ui.small(st.video_settings.summary());
+                ui.separator();
+                if sess.has_image {
+                    ui.small(format!("实际 {} × {} · {:.2} Mbps", source_size.0, source_size.1,
+                        viewer.video_bitrate_kbps() as f64 / 1000.0));
+                } else {
+                    ui.small("实际：等待首帧");
+                }
+            });
+        }
     });
     let (stage, drawer_rect) = session_layout(ui.available_rect_before_wrap(), tools_open);
     let p = ui.painter().clone();
@@ -85,35 +95,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
                     Some(ms) => format!("往返延迟  {ms} ms"),
                 });
                 ui.separator();
-                ui.strong("画质");
-                let quality_id = drawer_id.with("video-request");
-                let mut settings = ctx.data(|d| d.get_temp::<VideoSettings>(quality_id)).unwrap_or_default();
-                ui.horizontal_wrapped(|ui| {
-                    for (i, label) in ["流畅", "均衡", "清晰"].iter().enumerate() {
-                        if ui.selectable_label(settings.preset == Some(i as u8), *label).clicked() {
-                            settings.preset = Some(i as u8);
-                            want_quality = settings.preset;
-                        }
-                    }
-                });
-                ui.collapsing("自定义画质", |ui| {
-                    let (edge, name) = VIDEO_SIZES[settings.size];
-                    ui.label(format!("最长边  {edge} px · {name}"));
-                    ui.add(egui::Slider::new(&mut settings.size, 0..=VIDEO_SIZES.len() - 1).show_value(false));
-                    ui.label("目标码率");
-                    ui.add(egui::Slider::new(&mut settings.mbps, 0.5..=100.0).logarithmic(true).step_by(0.5).suffix(" Mbps"));
-                    ui.label("目标帧率");
-                    ui.add(egui::Slider::new(&mut settings.fps, 10..=60).suffix(" fps"));
-                    if ui.button("应用自定义画质").clicked() {
-                        settings.preset = None;
-                        custom_request = Some(settings);
-                    }
-                    ui.small("按原屏比例缩小。beta.7 对端使用兼容画质档位。");
-                    if VIDEO_SIZES[settings.size].0 == 7680 {
-                        ui.small("Windows 被控端以 JPEG 传输超过 4K 的画面。");
-                    }
-                });
-                ctx.data_mut(|d| d.insert_temp(quality_id, settings));
+                st.video_settings.show(ui);
                 ui.separator();
                 want_keyframe = ui.button("刷新画面").clicked();
                 let label = if st.sec_picking { "取消框选" } else if st.secondary.is_some() { "恢复整屏" } else { "框选副屏" };
@@ -139,6 +121,11 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
             let size = vec2(w as f32, h as f32);
             let img = fit_inside(size, stage);
             p.image(t.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            if let Some(Active::Viewing { viewer, uploaded, .. }) = net.active.as_ref() {
+                if let Some(cursor) = viewer.with_canvas(|c| c.cursor.clone()) {
+                    draw_feedback(&ctx, &p, img, *uploaded, cursor, drawer_id.with("remote-pointer"));
+                }
+            }
             let local_dialog = st.term_open || st.dialog.is_some() || st.incoming.is_some() || st.lock_guide;
             let interactive = !local_dialog && !ctx.memory(|m| m.any_popup_open());
             capture_input(ui, img, size, drawer_id.with("pointer"), interactive && !st.sec_picking, net);
@@ -173,19 +160,6 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
         net.send_control(Control::Keyframe);
         st.toast("已请求重新发送完整画面");
     }
-    if let Some(q) = want_quality {
-        st.quality = q as usize;
-        // 真正把画质切到对端编码器，不只是改个提示
-        net.send_control(Control::Quality(q));
-        st.toast("已发送预设画质请求");
-    }
-    if let Some(settings) = custom_request {
-        for control in settings.controls() {
-            net.send_control(control);
-        }
-        st.toast("已发送自定义画质请求");
-    }
-
     if let Some(on) = open_term {
         if on {
             net.open_terminal(st);
@@ -201,33 +175,6 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
     if close {
         net.disconnect(st);
         st.toast("已断开连接");
-    }
-}
-
-const VIDEO_SIZES: [(u16, &str); 5] = [(1280, "HD"), (1920, "FHD"), (2560, "QHD"), (3840, "4K"), (7680, "8K")];
-
-#[derive(Clone, Copy)]
-struct VideoSettings {
-    preset: Option<u8>,
-    size: usize,
-    mbps: f64,
-    fps: u8,
-}
-
-impl Default for VideoSettings {
-    fn default() -> Self {
-        Self { preset: Some(1), size: 1, mbps: 6.0, fps: 30 }
-    }
-}
-
-impl VideoSettings {
-    fn controls(self) -> [Control; 2] {
-        let max_edge = VIDEO_SIZES[self.size].0;
-        let quality = match max_edge { 1280 => 0, 1920 => 1, _ => 2 };
-        [
-            Control::VideoPref { quality, fps: self.fps },
-            Control::VideoCustom { max_edge, bitrate_kbps: (self.mbps * 1000.0).round() as u32, fps: self.fps },
-        ]
     }
 }
 
@@ -254,6 +201,28 @@ fn fit_inside(content: Vec2, stage: Rect) -> Rect {
     let scale = (stage.width() / content.x).min(stage.height() / content.y);
     let size = content * scale;
     Rect::from_center_size(stage.center(), size)
+}
+
+fn draw_feedback(ctx: &egui::Context, painter: &egui::Painter, img: Rect, uploaded: u64,
+    cursor: crate::net::session::RemoteCursor, id: egui::Id) {
+    if !cursor.visible || uploaded < cursor.clean_version { return; }
+    let Some(shape) = cursor.shape else { return };
+    type Cached = (std::sync::Arc<qzoj_proto::CursorShape>, egui::TextureHandle);
+    let texture = ctx.data(|d| d.get_temp::<Cached>(id))
+        .filter(|(s, _)| std::sync::Arc::ptr_eq(s, &shape)).map(|(_, tex)| tex)
+        .unwrap_or_else(|| {
+            let image = egui::ColorImage::from_rgba_unmultiplied([shape.width as usize, shape.height as usize], &shape.rgba);
+            let tex = ctx.load_texture("remote-cursor", image, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, (shape.clone(), tex.clone())));
+            tex
+        });
+    let scale = img.size() / vec2(cursor.source.0 as f32, cursor.source.1 as f32);
+    let hotspot = img.min + vec2(cursor.x as f32 + 0.5, cursor.y as f32 + 0.5) * scale;
+    let top_left = hotspot - vec2(shape.hot_x as f32 + 0.5, shape.hot_y as f32 + 0.5) * scale;
+    let rect = Rect::from_min_size(top_left, vec2(shape.width as f32, shape.height as f32) * scale);
+    let p = painter.with_clip_rect(img.intersect(painter.clip_rect()));
+    p.image(texture.id(), rect, Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
+    if cursor.buttons != 0 { p.circle_stroke(hotspot, 6.0, egui::Stroke::new(1.5, Color32::LIGHT_BLUE)); }
 }
 
 #[derive(Clone, Default)]
@@ -313,9 +282,7 @@ fn capture_input(ui: &egui::Ui, img: Rect, size: Vec2, id: egui::Id, enabled: bo
     if enabled && img.is_positive() && size.x >= 1.0 && size.y >= 1.0 && ctx.input(|i| i.focused) {
         let response = ui.interact(img, id.with("stage"), Sense::click_and_drag());
         let over_stage = response.contains_pointer();
-        if over_stage && viewer.with_canvas(|c| c.cursor_embedded).unwrap_or(false) {
-            ctx.set_cursor_icon(egui::CursorIcon::None);
-        }
+        if over_stage { ctx.set_cursor_icon(egui::CursorIcon::Default); }
         ctx.input(|i| {
             for event in &i.events {
                 state.event(event, img, size, &mut emit);
@@ -512,20 +479,6 @@ fn term_panel(ctx: &egui::Context, st: &mut State) {
 #[cfg(test)]
 mod workspace_ui_tests {
     use super::*;
-
-    #[test]
-    fn custom_quality_preserves_legacy_preset_and_requests_exact_limits() {
-        for (size, max_edge, preset, mbps, fps) in [
-            (0, 1280, 0, 0.5, 10), (1, 1920, 1, 3.0, 30), (2, 2560, 2, 8.0, 60),
-            (3, 3840, 2, 24.5, 30), (4, 7680, 2, 100.0, 60),
-        ] {
-            let settings = VideoSettings { size, mbps, fps, ..Default::default() };
-            let [legacy, custom] = settings.controls();
-            assert!(matches!(legacy, Control::VideoPref { quality, fps: f } if quality == preset && f == fps));
-            assert!(matches!(custom, Control::VideoCustom { max_edge: e, bitrate_kbps, fps: f }
-                if e == max_edge && bitrate_kbps == (mbps * 1000.0) as u32 && f == fps));
-        }
-    }
 
     #[test]
     fn stage_drag_preserves_down_position_order_and_release_outside() {

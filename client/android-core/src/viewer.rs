@@ -108,15 +108,89 @@ mod frame_queue_tests {
     }
 }
 
+#[derive(Default)]
+struct CursorState {
+    latest: Option<CursorFeedback>,
+    shape_seq: u64,
+    // Receipt order of the final clean refresh packet before the first feedback.
+    clean_frame: u32,
+}
+
+impl CursorState {
+    fn update(&mut self, mut next: CursorFeedback, frame: u32) {
+        if next.seq == 0 || self.latest.as_ref().is_some_and(|old| old.seq >= next.seq)
+            || next.source_w == 0 || next.source_h == 0
+            || (next.visible && (next.x >= next.source_w || next.y >= next.source_h))
+            || next.shape.as_ref().is_some_and(|s| !s.valid()) { return; }
+        if self.latest.is_none() { self.clean_frame = frame; }
+        if next.shape.is_some() { self.shape_seq = next.seq; }
+        else if let Some(old) = self.latest.as_mut() { next.shape = old.shape.take(); }
+        self.latest = Some(next);
+    }
+
+    fn packet(&self, seen: u64) -> Option<Vec<u8>> {
+        let c = self.latest.as_ref().filter(|c| c.seq > seen)?;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&c.seq.to_be_bytes());
+        for n in [self.clean_frame, c.x, c.y, c.source_w, c.source_h] {
+            bytes.extend_from_slice(&n.to_be_bytes());
+        }
+        bytes.extend_from_slice(&[u8::from(c.visible), c.buttons & 7]);
+        if let Some(shape) = c.shape.as_ref().filter(|_| seen < self.shape_seq) {
+            for n in [shape.width, shape.height, shape.hot_x, shape.hot_y] {
+                bytes.extend_from_slice(&n.to_be_bytes());
+            }
+            bytes.extend_from_slice(&shape.rgba);
+        }
+        Some(bytes)
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    #[test]
+    fn feedback_keeps_shape_across_moves_and_resets_on_reconnect() {
+        let mut state = CursorState::default();
+        let mut feedback = CursorFeedback { seq: 1, x: 2, y: 3, source_w: 20, source_h: 30,
+            visible: true, buttons: 5, shape: Some(CursorShape { width: 2, height: 1,
+                hot_x: 1, hot_y: 0, rgba: vec![255; 8] }) };
+        state.update(feedback.clone(), 7);
+        let first = state.packet(0).unwrap();
+        assert_eq!(&first[8..12], &7u32.to_be_bytes());
+        assert_eq!(&first[28..30], &[1, 5]);
+        assert_eq!(&first[30..38], &[0, 2, 0, 1, 0, 1, 0, 0]);
+        feedback.seq = 3;
+        feedback.visible = false;
+        feedback.buttons = 0;
+        feedback.shape = None;
+        state.update(feedback.clone(), 8);
+        feedback.seq = 2;
+        feedback.visible = true;
+        state.update(feedback, 9);
+        let movement = state.packet(1).unwrap();
+        assert_eq!(movement.len(), 30);
+        assert_eq!(&movement[28..], &[0, 0]);
+        assert_eq!(&movement[8..12], &7u32.to_be_bytes());
+        assert_eq!(state.packet(0).unwrap().len(), first.len());
+        assert!(state.packet(3).is_none());
+        assert!(CursorState::default().packet(0).is_none());
+    }
+}
+
 /// 会话共享状态。UI 线程（JNI 调用）与收包线程都碰它。
 pub struct Shared {
     frame: Mutex<FrameQueue>,
+    cursor: Mutex<CursorState>,
     /// 累计收到的帧数 / 关键帧数
     pub frames: AtomicU64,
     pub keys: AtomicU64,
     /// fps × 10（原子变量存不了 f32，用定点）
     pub fps10: AtomicU32,
     pub kbps: AtomicU32,
+    pub rate_sampled: AtomicBool,
+    pub pong_received: AtomicBool,
     pub rtt: AtomicU32,
     /// 收包线程还在跑
     pub alive: AtomicBool,
@@ -134,10 +208,13 @@ impl Shared {
     fn new() -> Self {
         Self {
             frame: Mutex::new(FrameQueue::default()),
+            cursor: Mutex::new(CursorState::default()),
             frames: AtomicU64::new(0),
             keys: AtomicU64::new(0),
             fps10: AtomicU32::new(0),
             kbps: AtomicU32::new(0),
+            rate_sampled: AtomicBool::new(false),
+            pong_received: AtomicBool::new(false),
             rtt: AtomicU32::new(0),
             alive: AtomicBool::new(true),
             screen: Mutex::new((0, 0)),
@@ -163,6 +240,10 @@ pub struct Viewer {
 }
 
 impl Viewer {
+    pub fn cursor_packet(&self, seen: u64) -> Option<Vec<u8>> {
+        self.shared.cursor.lock().ok()?.packet(seen)
+    }
+
     /// `conn` 已经建好（直连或中继都行）。
     /// `e2ee` 给出「密码, 会话号」就启用端到端加密，必须与被控端一致。
     pub fn start(conn: Conn, e2ee: Option<(String, SessionId)>, codec: u8, files: Arc<Files>) -> Viewer {
@@ -185,6 +266,7 @@ impl Viewer {
             crate::info("数据通道已启用端到端加密");
         }
 
+        let _ = ctrl_tx.send(Control::CursorSubscribe);
         let rtt = Arc::new(AtomicU32::new(0));
         let ping_at = Arc::new(AtomicU64::new(0));
 
@@ -293,10 +375,10 @@ impl Viewer {
                                 if vf.key {
                                     shared.keys.fetch_add(1, Ordering::Relaxed);
                                 }
-                                shared.frames.fetch_add(1, Ordering::Relaxed);
+                                let frame_number = shared.frames.fetch_add(1, Ordering::Relaxed) + 1;
                                 got += 1;
                                 let f = Frame {
-                                    seq: vf.seq,
+                                    seq: frame_number as u32,
                                     x: vf.x,
                                     y: vf.y,
                                     w: vf.w,
@@ -321,12 +403,17 @@ impl Viewer {
                             Some((Kind::Control, payload)) => {
                                 let control = decode::<Control>(&payload);
                                 if matches!(control, Ok(Control::CursorEmbedded)) { embedded_cursor = true; }
-                                if let Ok(Control::Pong(t)) = control {
+                                if let Ok(Control::CursorFeedback(c)) = control {
+                                    let frame = shared.frames.load(Ordering::Relaxed) as u32;
+                                    shared.cursor.lock().unwrap().update(c, frame);
+                                    embedded_cursor = false;
+                                } else if let Ok(Control::Pong(t)) = control {
                                     if ping_at.load(Ordering::Relaxed) == t {
                                         let d = now_ms().saturating_sub(t);
                                         let d = d.min(u32::MAX as u64) as u32;
                                         rtt.store(d, Ordering::Relaxed);
                                         shared.rtt.store(d, Ordering::Relaxed);
+                                        shared.pong_received.store(true, Ordering::Release);
                                     }
                                 }
                             }
@@ -362,6 +449,7 @@ impl Viewer {
                             let bytes = recv_bytes.take();
                             let kbps = (bytes as f64 * 8.0) / el.as_secs_f64() / 1000.0;
                             shared.kbps.store(kbps as u32, Ordering::Relaxed);
+                            shared.rate_sampled.store(true, Ordering::Release);
                             got = 0;
                             last_stat = Instant::now();
                         }

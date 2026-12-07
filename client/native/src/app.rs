@@ -202,7 +202,7 @@ pub struct State {
     pub remote_input: String,
     pub toast: Option<(String, Instant)>,
     pub guide_open: bool,
-    pub quality: usize,
+    pub video_settings: crate::video_settings::VideoSettings,
     pub theme_choice: usize,
     /// 界面缩放倍率（egui zoom_factor），用户可在设置里调
     pub ui_scale: f32,
@@ -222,18 +222,10 @@ pub struct State {
     pub sec_send: Option<Option<qzoj_proto::SecondaryArea>>,
     /// 副屏：框选完成后的归一化矩形 (x, y, w, h)，等待折算成像素
     pub sec_pending: Option<(f32, f32, f32, f32)>,
-    /// 设置页正在编辑的服务器地址（未保存时只改这里）
-    pub server_addr_edit: String,
+    pub services: crate::views::services::Services,
+    pub tailscale: crate::tailscale::Tailscale,
     pub rustdesk_peer_edit: String,
     pub rustdesk_launch: Option<std::sync::mpsc::Receiver<std::io::Result<()>>>,
-    /// 用户点了「保存并重连」，App 每帧消费一次
-    pub server_addr_apply: Option<String>,
-    /// 服务器地址正在重连：按钮位置显示转圈，避免"点了没反应"
-    pub server_busy: bool,
-    /// 转圈最多显示到这一刻（连不上也要给个结果，不能一直转）
-    pub server_busy_until: Option<Instant>,
-    /// 本次重连的目标地址，用来判断"连上的确实是它"
-    pub server_busy_target: String,
     /// 会话窗口是否打开（原型：点设备进入）
     pub session: Option<Session>,
     pub transfers: Vec<Transfer>,
@@ -456,7 +448,7 @@ impl Default for State {
             remote_input: String::new(),
             toast: None,
             guide_open: true,
-            quality: 1,
+            video_settings: Default::default(),
             theme_choice: 0,
             ui_scale: crate::store::load_ui_scale(),
             minimize_to_tray: crate::store::load_minimize_to_tray(),
@@ -467,14 +459,10 @@ impl Default for State {
             sec_picking: false,
             sec_send: None,
             sec_pending: None,
+            services: Default::default(),
+            tailscale: Default::default(),
             rustdesk_peer_edit: String::new(),
             rustdesk_launch: None,
-            server_addr_edit: crate::store::load_custom_server_addr()
-                .unwrap_or_else(|| crate::net::DEFAULT_SIGNAL.to_string()),
-            server_addr_apply: None,
-            server_busy: false,
-            server_busy_until: None,
-            server_busy_target: String::new(),
             session: None,
             dialog: None,
             device_name: host,
@@ -687,6 +675,7 @@ impl eframe::App for App {
             }
         }
 
+        self.st.tailscale.poll(ctx);
         if let Some(rx) = &self.st.rustdesk_launch {
             match rx.try_recv() {
                 Ok(result) => {
@@ -788,53 +777,12 @@ impl eframe::App for App {
             crate::app::request_lock(&mut self.st, "设置页");
         }
 
-        // 设置页改了服务器地址：落盘 + 断开旧连接 + 立刻重连
-        if let Some(requested) = self.st.server_addr_apply.take() {
-            let addr = crate::store::signal_endpoint(&requested).unwrap_or_default();
-            if addr.is_empty() {
-                self.st.server_busy = false;
-                self.st.toast("请输入有效的服务器名称或 IP，IPv6 带端口时请用 [地址]:端口");
-            } else if let Err(error) = crate::store::save_server_addr(&addr) {
-                self.st.toast(format!("无法保存服务器地址：{error}"));
-            } else {
-                if addr != crate::net::DEFAULT_SIGNAL {
-                    self.st.server_addr_edit = addr.clone();
-                }
-                self.st.status.err.clear();
-                // 先把在线态清掉，否则下面的"完成判定"会被旧连接的成功状态骗过去，
-                // 转圈刚出现就消失，用户还是觉得没反应
-                self.st.status.online = false;
-                self.st.server_busy = true;
-                self.st.server_busy_target = addr.clone();
-                self.st.server_busy_until =
-                    Some(Instant::now() + std::time::Duration::from_secs(8));
-                self.net.signal_addr = addr.clone();
-                self.net.reconnect_signal(&mut self.st, ctx);
-                log_line(&format!("信令服务器改为 {addr}，正在重连"));
-            }
+        if std::mem::take(&mut self.st.services.reconnect) {
+            self.st.status.err.clear();
+            self.st.status.online = false;
+            self.net.reconnect_signal(&mut self.st, ctx);
         }
 
-        // 重连转圈：连上目标地址就停，超时也停（不能永远转）
-        if self.st.server_busy {
-            let hit = self.st.status.online
-                && self.st.status.addr == self.st.server_busy_target;
-            let late = self
-                .st
-                .server_busy_until
-                .map(|t| Instant::now() >= t)
-                .unwrap_or(true);
-            if hit || late {
-                self.st.server_busy = false;
-                self.st.server_busy_until = None;
-                if hit {
-                    self.st.toast(format!("已连接到 {}", self.st.server_busy_target));
-                } else {
-                    self.st.toast("连不上这个地址，请检查 IP 和端口");
-                }
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(80));
-            }
-        }
 
         // 锁定总开关开着但没密码：只在启动时主动引导一次。
         // 不能每帧都强制弹——用户点「暂不设置」之后会被立刻重新弹出来，永远出不去。
@@ -947,7 +895,7 @@ impl eframe::App for App {
         if let Some((id, name, pwd)) = self.st.pending_request.take() {
             self.st.session_retry = None;
             self.st.last_target = Some((id.clone(), name.clone()));
-            self.net.begin_connect(&mut self.st, &id, &name, pwd);
+            self.net.begin_connect(&mut self.st, &id, &name, pwd, ctx);
         }
 
         // 用量：60 秒拉一次，后台线程不卡界面

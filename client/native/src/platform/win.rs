@@ -142,9 +142,13 @@ unsafe fn draw_cursor_icon(dc: *mut c_void, cursor: *mut c_void, x: i32, y: i32)
     if !icon.color.is_null() { DeleteObject(icon.color); }
 }
 
+mod cursor;
+pub use cursor::sample_cursor;
+
 pub struct WinCapturer {
     w: i32,
     h: i32,
+    embed_cursor: bool,
 }
 
 impl WinCapturer {
@@ -155,13 +159,14 @@ impl WinCapturer {
             if w <= 0 || h <= 0 {
                 return Err("拿不到屏幕尺寸".into());
             }
-            Ok(Self { w, h })
+            Ok(Self { w, h, embed_cursor: true })
         }
     }
 }
 
 impl Capturer for WinCapturer {
-    fn cursor_embedded(&self) -> bool { true }
+    fn cursor_embedded(&self) -> bool { self.embed_cursor }
+    fn separate_cursor(&mut self) -> bool { self.embed_cursor = false; true }
     fn grab(&mut self) -> Result<RawFrame, String> {
         unsafe {
             let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -190,7 +195,7 @@ impl Capturer for WinCapturer {
                 return Err("BitBlt 失败".into());
             }
 
-            draw_cursor(mem, ox, oy);
+            if self.embed_cursor { draw_cursor(mem, ox, oy); }
             // GetDIBits requires a bitmap deselected from its DC.
             SelectObject(mem, old);
             let mut bi = BitmapInfo {
@@ -260,6 +265,19 @@ impl WinInjector {
         Ok(())
     }
 
+    fn mouse_at(&mut self, x: i32, y: i32, action: &MouseKind,
+        position: impl FnOnce(i32, i32) -> Result<(), String>, deliver: impl FnOnce(Input) -> Result<(), String>) -> Result<(), String> {
+        position(x, y)?;
+        match action {
+            MouseKind::Move => Ok(()),
+            MouseKind::Down(b) | MouseKind::Up(b) => self.button(*b, matches!(action, MouseKind::Down(_)), deliver),
+            MouseKind::Wheel(dy) => deliver(Input {
+                kind: INPUT_MOUSE,
+                u: InputUnion { mouse: MouseInput { mouse_data: dy.saturating_mul(120) as u32, flags: MOUSEEVENTF_WHEEL, ..Default::default() } },
+            }),
+        }
+    }
+
     fn release_buttons(&mut self, mut deliver: impl FnMut(Input) -> Result<(), String>) {
         for button in self.held.drain(..) { let _ = deliver(button_input(button, false)); }
     }
@@ -302,23 +320,11 @@ impl Injector for WinInjector {
                 InputKind::Mouse { x, y, action } => {
                     let dx = desktop_coordinate(*x, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN));
                     let dy = desktop_coordinate(*y, GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
-                    if SetCursorPos(dx, dy) == 0 {
-                        return Err(format!("SetCursorPos 失败：{}", std::io::Error::last_os_error()));
-                    }
-                    match action {
-                        MouseKind::Move => {}
-                        MouseKind::Down(b) | MouseKind::Up(b) => {
-                            let down = matches!(action, MouseKind::Down(_));
-                            self.button(*b, down, send)?;
+                    self.mouse_at(dx, dy, action, |x, y| {
+                        if SetCursorPos(x, y) != 0 { Ok(()) } else {
+                            Err(format!("SetCursorPos 失败：{}", std::io::Error::last_os_error()))
                         }
-                        MouseKind::Wheel(dy) => {
-                            // 一格 120
-                            send(Input {
-                                kind: INPUT_MOUSE,
-                                u: InputUnion { mouse: MouseInput { dx: 0, dy: 0, mouse_data: dy.saturating_mul(120) as u32, flags: MOUSEEVENTF_WHEEL, time: 0, extra: 0 } },
-                            })?;
-                        }
-                    }
+                    }, send)?;
                 }
                 InputKind::Key { code, down } => {
                     send(Input {
@@ -361,6 +367,21 @@ mod pointer_tests {
     }
 
     #[test]
+    fn move_and_click_apply_to_isolated_pointer_backend() {
+        let mut injector = WinInjector::new().unwrap();
+        let mut point = (0, 0);
+        let mut flags = Vec::new();
+        for action in [MouseKind::Move, MouseKind::Down(MouseButton::Left), MouseKind::Up(MouseButton::Left)] {
+            injector.mouse_at(-56, 132, &action,
+                |x, y| { point = (x, y); Ok(()) },
+                |input| { flags.push(unsafe { input.u.mouse.flags }); Ok(()) }).unwrap();
+        }
+        assert_eq!(point, (-56, 132));
+        assert_eq!(flags, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
+        assert!(injector.held.is_empty());
+    }
+
+    #[test]
     fn disconnect_releases_only_successful_unmatched_downs() {
         for _ in 0..1024 {
             let mut injector = WinInjector::new().unwrap();
@@ -396,6 +417,11 @@ mod pointer_tests {
             xor_mask[7 * 4] = 0x04;
             let cursor = CreateCursor(std::ptr::null_mut(), 5, 7, 32, 32, and_mask.as_ptr(), xor_mask.as_ptr());
             assert!(!cursor.is_null());
+            let extracted = cursor::read_shape(cursor).expect("extract private GDI cursor");
+            assert_eq!((extracted.width, extracted.height, extracted.hot_x, extracted.hot_y), (32, 32, 5, 7));
+            let pixel = (7 * 32 + 5) * 4;
+            assert_eq!(&extracted.rgba[pixel..pixel+4], &[255, 255, 255, 255]);
+            assert_eq!(extracted.rgba[pixel-1], 0);
             let screen = GetDC(std::ptr::null_mut());
             let dc = CreateCompatibleDC(screen);
             let bitmap = CreateCompatibleBitmap(screen, 64, 64);

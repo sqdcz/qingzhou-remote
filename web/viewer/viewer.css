@@ -47,6 +47,9 @@ button:disabled { opacity: .55; cursor: default; }
 .stop:hover:enabled { background: #fff0ee; }
 :focus-visible { outline: 3px solid #209c90; outline-offset: 2px; }
 .alternate { display: block; margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid var(--line); color: var(--accent); font-size: .85rem; text-underline-offset: .2em; }
+.external-client { margin-top: .55rem; color: var(--accent); font-size: .85rem; }
+.external-client summary { cursor: pointer; }
+.external-client a { display: inline-block; padding: .45rem 0; color: inherit; }
 .stage { overflow: hidden; }
 #quality { padding: .7rem 1rem; border-top: 1px solid var(--line); }
 #quality summary { cursor: pointer; font-weight: 650; }
@@ -60,7 +63,11 @@ button:disabled { opacity: .55; cursor: default; }
 .quality-form input[type=range] { accent-color: var(--accent); padding: 0; }
 #video-stats { color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums; }
 .quality-form output { width: 100%; color: var(--muted); font-size: .85rem; }
-#screen.embedded-cursor:focus { cursor: none; }
+#screen-layer { position: relative; max-width: 100%; min-width: 0; overflow: hidden; }
+#remote-pointer, #remote-buttons, #touch-pointer { position: absolute; pointer-events: none; }
+#remote-pointer { max-width: none; max-height: none; }
+#remote-buttons { transform: translate(5px, 6px); background: #173534; color: white; padding: 0 3px; font-size: .7rem; border-radius: 3px; }
+#touch-pointer { width: 14px; height: 14px; border-radius: 50%; border: 2px solid white; background: #087a71; box-shadow: 0 0 0 1px #16433f; transform: translate(-50%, -50%); }
 #screen { touch-action: none; user-select: none; }
 .bar, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
 .bar { min-height: 3.6rem; padding: .6rem 1.1rem; justify-content: space-between; }

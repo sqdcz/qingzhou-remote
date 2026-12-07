@@ -19,34 +19,7 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     ui.add_space(14.0);
 
     section_title(ui, &pal, "连接");
-    server_group(ui, st);
-    ui.add_space(14.0);
-
-    section_title(ui, &pal, "RustDesk 协议");
-    card_ret(ui, &pal, Margin::same(16), |ui| {
-        ui.label("在独立的 RustDesk 客户端中使用已获授权的服务器和设备 ID。");
-        ui.add(egui::TextEdit::singleline(&mut st.rustdesk_peer_edit)
-            .hint_text("RustDesk 数字设备 ID（可选）").char_limit(24));
-        let id = st.rustdesk_peer_edit.split_whitespace().collect::<String>();
-        let valid = id.is_empty() || id.bytes().all(|b| b.is_ascii_digit());
-        if !valid { ui.label("请输入数字设备 ID，或留空打开客户端。"); }
-        ui.horizontal_wrapped(|ui| {
-            let label = if id.is_empty() { "打开本机 RustDesk" } else { "通过 RustDesk 连接" };
-            if ui.add_enabled(valid && st.rustdesk_launch.is_none(), egui::Button::new(label)).clicked() {
-                let (sender, receiver) = std::sync::mpsc::channel();
-                let ctx = ui.ctx().clone();
-                match std::thread::Builder::new().name("rustdesk-launch".into()).spawn(move || {
-                    let result = launch_rustdesk(&id);
-                    let _ = sender.send(result);
-                    ctx.request_repaint();
-                }) {
-                    Ok(_) => st.rustdesk_launch = Some(receiver),
-                    Err(error) => st.toast(format!("无法启动 RustDesk：{error}")),
-                }
-            }
-            ui.hyperlink_to("RustDesk 官网", "https://rustdesk.com/");
-        });
-    });
+    super::services::show(ui, st);
     ui.add_space(14.0);
 
     section_title(ui, &pal, "端口转发");
@@ -303,71 +276,31 @@ fn verified_portable_rustdesk() -> Option<std::path::PathBuf> {
     (hex::encode(digest.finalize()) == "523ba0efbf62a21739961b62c7daaffb44d3da86139c546b364fd4e1333ed249").then_some(path)
 }
 
-fn server_group(ui: &mut Ui, st: &mut State) {
+pub(super) fn rustdesk(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
-    card_ret(ui, &pal, Margin { left: 16, right: 12, top: 10, bottom: 10 }, |ui| {
-        let w = ui.available_width();
-        // 标题行 + 当前状态
-        let (head, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
-        {
-            let p = ui.painter();
-            text(p, pos2(head.left(), head.center().y), Align2::LEFT_CENTER,
-                 "轻舟协议 · 信令服务器", theme::FONT_CARD_TITLE, pal.text);
-            let (txt, col) = if st.status.online {
-                ("已连接", pal.success)
-            } else {
-                ("未连接", pal.danger)
-            };
-            text(p, pos2(head.right(), head.center().y), Align2::RIGHT_CENTER,
-                 txt, theme::FONT_SMALL, col);
-        }
-        let (desc, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
-        text(ui.painter(), pos2(desc.left(), desc.center().y), Align2::LEFT_CENTER,
-             "输入自托管轻舟服务器的地址，默认端口为 21116",
-             theme::FONT_SMALL, pal.text_tertiary);
-        ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            let btn_w = 104.0;
-            let input_w = (ui.available_width() - btn_w - 8.0).max(120.0);
-            let address_field = ui.add(
-                egui::TextEdit::singleline(&mut st.server_addr_edit)
-                    .id(egui::Id::new("server-addr-input"))
-                    .hint_text(crate::net::DEFAULT_SIGNAL)
-                    .desired_width(input_w)
-                    .margin(Margin::symmetric(10, 8)),
-            );
-            let enter = address_field.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter));
-            if st.server_busy {
-                // 正在重连：按钮位置换成转圈 + 文字，别让人以为点了没反应
-                let (r, _) = ui.allocate_exact_size(vec2(btn_w, 32.0), Sense::hover());
-                let t = ui.ctx().input(|i| i.time);
-                widgets::spinner(ui.painter(), pos2(r.left() + 16.0, r.center().y), 7.0, pal.brand, t);
-                text(ui.painter(), pos2(r.left() + 30.0, r.center().y), Align2::LEFT_CENTER,
-                     "重连中…", theme::FONT_SMALL, pal.text_secondary);
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
-            } else if button(ui, &pal, "保存并重连", BtnKind::Primary, vec2(btn_w, 32.0)).clicked() || enter {
-                st.server_addr_apply = Some(st.server_addr_edit.clone());
-                st.server_busy = true;
-                st.server_busy_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
+    card_ret(ui, &pal, Margin::same(16), |ui| {
+        ui.label("在独立的 RustDesk 客户端中使用已获授权的服务器和设备 ID。");
+        ui.add(egui::TextEdit::singleline(&mut st.rustdesk_peer_edit)
+            .hint_text("RustDesk 数字设备 ID（可选）").char_limit(24));
+        let id = st.rustdesk_peer_edit.split_whitespace().collect::<String>();
+        let valid = id.is_empty() || id.bytes().all(|b| b.is_ascii_digit());
+        if !valid { ui.label("请输入数字设备 ID，或留空打开客户端。"); }
+        ui.horizontal_wrapped(|ui| {
+            let label = if id.is_empty() { "打开本机 RustDesk" } else { "通过 RustDesk 连接" };
+            if ui.add_enabled(valid && st.rustdesk_launch.is_none(), egui::Button::new(label)).clicked() {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let ctx = ui.ctx().clone();
+                match std::thread::Builder::new().name("rustdesk-launch".into()).spawn(move || {
+                    let result = launch_rustdesk(&id);
+                    let _ = sender.send(result);
+                    ctx.request_repaint();
+                }) {
+                    Ok(_) => st.rustdesk_launch = Some(receiver),
+                    Err(error) => st.toast(format!("无法启动 RustDesk：{error}")),
+                }
             }
+            ui.hyperlink_to("RustDesk 官网", "https://rustdesk.com/");
         });
-
-        if ui.add_enabled(!st.server_busy, egui::Button::new(format!("使用轻舟官方节点 · {}", crate::net::DEFAULT_SIGNAL))).clicked() {
-            st.server_addr_apply = Some(crate::net::DEFAULT_SIGNAL.to_owned());
-        }
-
-        // 实际连的地址（含端口）。不论成功与否都显示目标地址，
-        // 用户改完地址一眼能确认"确实换成新地址了"。
-        ui.add_space(4.0);
-        let (foot, _) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
-        let label = if st.status.online {
-            format!("当前信令：{}", st.status.addr)
-        } else {
-            format!("连接目标：{}（未连上，正在自动重试）", st.status.addr)
-        };
-        text(ui.painter(), pos2(foot.left(), foot.center().y), Align2::LEFT_CENTER,
-             &label, theme::FONT_SMALL, pal.text_tertiary);
     });
 }
 
@@ -610,14 +543,7 @@ fn appearance(ui: &mut Ui, st: &mut State) {
 fn picture(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     card_ret(ui, &pal, Margin { left: 16, right: 12, top: 8, bottom: 8 }, |ui| {
-        // 画质下拉（用分段模拟三档，原生下拉后续再补）
-        row(ui, &pal, "画质", "清晰档更耗带宽，流畅档更省流量", |ui| {
-            let labels = ["流畅", "均衡", "清晰"];
-            let mut sel = st.quality;
-            if segmented(ui, &pal, &labels, &mut sel) {
-                st.quality = sel;
-            }
-        });
+        st.video_settings.show(ui);
         hr(ui, &pal);
         row(ui, &pal, "自适应码率", "网络变差时自动降码率，避免卡顿和流量超支", |ui| {
             let mut v = st.toggles.adaptive;

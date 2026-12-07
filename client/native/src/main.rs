@@ -16,12 +16,15 @@ mod graphics;
 mod identity;
 mod net;
 mod net_task;
+mod osmium;
 mod platform;
 mod single_instance;
 mod store;
+mod tailscale;
 mod term;
 mod theme;
 mod tray;
+mod video_settings;
 mod views;
 mod widgets;
 

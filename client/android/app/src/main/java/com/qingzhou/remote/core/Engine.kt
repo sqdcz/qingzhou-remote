@@ -20,7 +20,7 @@ sealed class Event {
     data class Connected(val peer: String, val path: String, val w: Int, val h: Int) : Event()
     data class Failed(val reason: String) : Event()
     data class Ended(val reason: String) : Event()
-    data class Stats(val fps: Float, val kbps: Int, val rtt: Int) : Event()
+    data class Stats(val fps: Float?, val kbps: Int?, val rtt: Int?, val w: Int, val h: Int) : Event()
     data class LanDevice(val id: String, val name: String, val platform: String, val addr: String) : Event()
     data class Clipboard(val text: String) : Event()
     data class IncomingRejected(val from: String) : Event()
@@ -47,6 +47,8 @@ class Engine private constructor() {
 
     private val _online = MutableStateFlow(false)
     val online: StateFlow<Boolean> = _online
+    private val _onlineServer = MutableStateFlow("")
+    val onlineServer: StateFlow<String> = _onlineServer
 
     private val _inSession = MutableStateFlow(false)
     val inSession: StateFlow<Boolean> = _inSession
@@ -57,14 +59,19 @@ class Engine private constructor() {
     private val _lanDevices = MutableStateFlow<List<Event.LanDevice>>(emptyList())
     val lanDevices: StateFlow<List<Event.LanDevice>> = _lanDevices
 
-    private val _stats = MutableStateFlow(Triple(0f, 0, 0))
-    val stats: StateFlow<Triple<Float, Int, Int>> = _stats
+    private val _stats = MutableStateFlow<Event.Stats?>(null)
+    val stats: StateFlow<Event.Stats?> = _stats
+
+    private val _sessionId = MutableStateFlow(0L)
+    val sessionId: StateFlow<Long> = _sessionId
 
     private data class Registration(val server: String, val id: String, val name: String)
     private val worker = Handler(HandlerThread("qz-engine").apply { start() }.looper)
     // Only the worker changes the native registration or polls it.
     // Posted events are delivered only for the same registration generation.
     @Volatile private var generation = 0L
+    @Volatile private var requestedAttempt = 0L
+    private var workerAttempt = 0L
     private var registration: Registration? = null
     @Volatile private var desired: Registration? = null
     private val _startedServer = MutableStateFlow<String?>(null)
@@ -103,16 +110,26 @@ class Engine private constructor() {
         worker.removeCallbacks(poll)
         NativeBridge.nativeStop(handle())
         registration = null
+        _stats.value = null
         _online.value = false
         _inSession.value = false
     }
 
     fun connect(peerId: String, pwd: String) {
-        worker.post { NativeBridge.nativeConnect(handle(), peerId, pwd) }
+        val attempt = ++requestedAttempt
+        worker.post {
+            if (attempt != requestedAttempt) return@post
+            workerAttempt = attempt
+            NativeBridge.nativeConnect(handle(), peerId, pwd)
+        }
     }
 
     fun disconnect() {
-        worker.post { NativeBridge.nativeDisconnect(handle()) }
+        val attempt = ++requestedAttempt
+        worker.post {
+            workerAttempt = attempt
+            NativeBridge.nativeDisconnect(handle())
+        }
     }
 
     fun control(what: Int) = NativeBridge.nativeControl(handle(), what)
@@ -152,11 +169,16 @@ class Engine private constructor() {
         override fun run() {
             val token = generation
             val source = registration
+            val attempt = workerAttempt
             val json = runCatching { NativeBridge.nativePoll(handle()) }.getOrNull()
             if (!json.isNullOrEmpty()) {
                 val list = Json.parseEvents(json)
                 if (list.isNotEmpty()) main.post {
-                    if (token == generation && source == desired) list.forEach(::apply)
+                    if (token == generation && source == desired) list.forEach { event ->
+                        val registrationEvent = event is Event.Online || event is Event.Offline ||
+                            event is Event.Ready || event is Event.LanDevice || event is Event.IncomingRejected
+                        if (registrationEvent || attempt == requestedAttempt) apply(event)
+                    }
                 }
             }
             worker.postDelayed(this, 16)
@@ -165,19 +187,23 @@ class Engine private constructor() {
 
     private fun apply(e: Event) {
         when (e) {
-            is Event.Online -> _online.value = true
-            is Event.Offline -> {
-                _online.value = false
-                _inSession.value = false
+            is Event.Online -> {
+                _onlineServer.value = e.server
+                _online.value = true
             }
+            is Event.Offline -> _online.value = false
             is Event.Connected -> {
+                _sessionId.value++
+                _stats.value = null
                 _inSession.value = true
                 _peer.value = e.peer
             }
             is Event.Ended, is Event.Failed -> {
+                _peer.value = ""
+                _stats.value = null
                 _inSession.value = false
             }
-            is Event.Stats -> _stats.value = Triple(e.fps, e.kbps, e.rtt)
+            is Event.Stats -> if (_inSession.value) _stats.value = e
             is Event.LanDevice -> {
                 val list = _lanDevices.value.filterNot { it.id == e.id || it.addr == e.addr }.toMutableList()
                 list.add(e)

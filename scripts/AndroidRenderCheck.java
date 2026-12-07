@@ -43,12 +43,12 @@ class AndroidRenderCheck {
         DecoderOutputKt.drainDecoderOutput(5000, timeout -> {
             waits.add(timeout);
             return replies.next();
-        }, index -> {
-            rendered.add(index);
+        }, (index, show) -> {
+            rendered.add(show ? index : -index);
             return Unit.INSTANCE;
         });
         require(waits.equals(List.of(5000L, 0L, 0L, 0L, 0L)));
-        require(rendered.equals(List.of(9, 3)));
+        require(rendered.equals(List.of(-9, 3)));
 
         // Deterministic comparison. One ready output per input, then every empty
         // dequeue consumes its full requested timeout. No hardware or network time.
@@ -68,7 +68,7 @@ class AndroidRenderCheck {
                 if (calls[0]++ == 0) return 0;
                 newWaitUs[0] += timeout;
                 return TRY_AGAIN;
-            }, index -> { count[0]++; return Unit.INSTANCE; });
+            }, (index, show) -> { if (show) count[0]++; return Unit.INSTANCE; });
         }
         require(count[0] == frames && oldWaitUs == 7_200_000 && newWaitUs[0] == 0);
 
@@ -196,7 +196,7 @@ class AndroidRenderCheck {
         for (int frame = 0; frame < 30; frame++) {
             FakeOutput codec = new FakeOutput();
             if (revised) {
-                DecoderOutputKt.drainDecoderOutput(0, codec::dequeue, index -> Unit.INSTANCE);
+                DecoderOutputKt.drainDecoderOutput(0, codec::dequeue, (index, show) -> Unit.INSTANCE);
             } else {
                 int idle = 0;
                 while (idle < 12) {

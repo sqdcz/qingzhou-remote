@@ -15,17 +15,24 @@ internal inline fun pullAvailableFrames(nowNs: () -> Long, pull: () -> Boolean):
 internal inline fun drainDecoderOutput(
     initialWaitUs: Long,
     dequeue: (Long) -> Int,
-    render: (Int) -> Unit,
+    release: (Int, Boolean) -> Unit,
 ) {
+    var newest = -1
     var waitUs = initialWaitUs
     while (true) {
         val index = dequeue(waitUs)
         waitUs = 0
         when {
-            index >= 0 -> render(index)
+            index >= 0 -> {
+                if (newest >= 0) release(newest, false)
+                newest = index
+            }
             index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> continue
             index == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> continue
-            else -> return
+            else -> {
+                if (newest >= 0) release(newest, true)
+                return
+            }
         }
     }
 }

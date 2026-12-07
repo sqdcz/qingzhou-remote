@@ -34,6 +34,8 @@ export class JpegScreen {
   #tiles;
   #revision = 0;
   #requested = 0;
+  received = 0;
+  drawn = 0;
   #onFrame;
   #onKeyframe;
 
@@ -80,6 +82,7 @@ export class JpegScreen {
       if (tile.y === next.screenHeight) this.#tiles = undefined;
     }
     next.complete = !this.#tiles;
+    next.ordinal = ++this.received;
     this.#previous = { seq: next.seq, screenWidth: next.screenWidth, screenHeight: next.screenHeight };
     this.#queue.push(next);
     this.#queuedBytes += next.data.length;
@@ -119,7 +122,10 @@ export class JpegScreen {
             this.#canvas.height = next.screenHeight;
           }
           this.#context.drawImage(image, next.x, next.y);
-          if (next.complete) this.#onFrame(next.screenWidth, next.screenHeight);
+          if (next.complete) {
+            this.drawn = next.ordinal;
+            this.#onFrame(next.screenWidth, next.screenHeight);
+          }
         } catch {
           if (!this.#closed && revision === this.#revision) {
             this.#resetQueue();

@@ -30,6 +30,10 @@
           <button id="connect" class="primary" type="submit" disabled>请求连接</button>
         </form>
         <a class="alternate" href="https://rustdesk.com/web/" target="_blank" rel="noopener noreferrer">使用 RustDesk 设备 ID ↗</a>
+        <details class="external-client"><summary>使用 Osmium 设备</summary>
+          <a href="https://web.osmiumremote.org/" target="_blank" rel="noopener noreferrer">打开 Osmium 官方网页主控 ↗</a>
+          <a href="https://www.osmiumremote.org/" target="_blank" rel="noopener noreferrer">下载安装 Osmium ↗</a>
+        </details>
       </section>
       <section class="stage card" aria-labelledby="stage-title">
         <div class="bar"><h2 id="stage-title">远端画面</h2><div class="actions">
@@ -37,9 +41,14 @@
           <button id="refresh" type="button" hidden>刷新画面</button>
           <button id="disconnect" class="stop" type="button" hidden>取消连接</button>
         </div></div>
-        <details id="quality" hidden><summary>画质设置</summary></details>
+        <details id="quality"><summary>目标画质</summary></details>
         <div class="monitor" id="monitor">
-          <canvas id="screen" width="1" height="1" role="img" aria-label="远端桌面画面" aria-describedby="control-hint" tabindex="0" hidden></canvas>
+          <div id="screen-layer" hidden>
+            <canvas id="screen" width="1" height="1" role="img" aria-label="远端桌面画面" aria-describedby="control-hint" tabindex="0" hidden></canvas>
+            <canvas id="remote-pointer" aria-hidden="true" hidden></canvas>
+            <span id="remote-buttons" aria-hidden="true" hidden></span>
+            <span id="touch-pointer" aria-hidden="true" hidden></span>
+          </div>
           <div class="empty" id="placeholder"><span class="display-icon" aria-hidden="true"></span><span id="waiting">等待设备连接</span></div>
         </div>
         <div class="footer"><p id="status" role="status">正在检查浏览器兼容性…</p><p id="control-hint" hidden></p></div>

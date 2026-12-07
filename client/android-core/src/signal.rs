@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use qzoj_proto::*;
 
-use super::transport::{dial, Conn, Outbox, Path};
+use super::transport::{Conn, Outbox, Path};
 
 /// 服务器推给客户端的事件（已解码，UI 线程直接 match）
 pub enum SignalEvent {
@@ -44,35 +44,14 @@ pub struct SignalClient {
     pub id: String,
 }
 
-// connect_timeout does not cover system DNS. Bound the lifecycle worker's wait
-// for a hostname, and allow at most one unresolved OS lookup across retries.
-fn dial_signal(addr: &str, timeout: Duration) -> Result<std::net::TcpStream, String> {
-    if let Ok(endpoint) = addr.parse::<std::net::SocketAddr>() {
-        return std::net::TcpStream::connect_timeout(&endpoint, timeout)
-            .map_err(|err| format!("连接 {addr} 失败：{err}"));
-    }
-    static RESOLVING: AtomicBool = AtomicBool::new(false);
-    if RESOLVING.swap(true, Ordering::AcqRel) {
-        return Err("仍在解析信令服务器地址".into());
-    }
-    let (tx, rx) = mpsc::channel();
-    let addr = addr.to_owned();
-    if let Err(err) = thread::Builder::new().name("qz-sig-dial".into()).spawn(move || {
-        let result = dial(&addr, timeout);
-        RESOLVING.store(false, Ordering::Release);
-        let _ = tx.send(result);
-    }) {
-        RESOLVING.store(false, Ordering::Release);
-        return Err(format!("信令线程启动失败：{err}"));
-    }
-    rx.recv_timeout(timeout).map_err(|_| "连接信令服务器超时".to_string())?
-}
-
 impl SignalClient {
-    /// 后台完成拨号和注册，两个阶段分别最多等待 4 秒。
-    pub fn connect(addr: &str, hello: Hello) -> Result<Self, String> {
+    pub fn connect(config: &nodes::NodeConfig, hello: Hello, cancelled: &AtomicBool, peer: Option<&str>) -> Result<Self, String> {
+        config.select(cancelled, |addr, stream| Self::register(addr, stream, hello.clone(), cancelled, peer))
+    }
+
+    fn register(addr: &str, stream: std::net::TcpStream, hello: Hello, cancelled: &AtomicBool, peer: Option<&str>) -> Result<Self, String> {
+        if cancelled.load(Ordering::Acquire) { return Err("已取消".into()); }
         let t0 = Instant::now();
-        let stream = dial_signal(addr, Duration::from_secs(4))?;
         let mut conn = Conn::adopt(stream, Path::Unknown);
         let id = hello.id.clone();
         conn.send(&Msg::Hello(hello))?;
@@ -80,7 +59,7 @@ impl SignalClient {
         // 等 HelloAck。第一个包就是往返测量的样本
         let deadline = Instant::now() + Duration::from_secs(4);
         let ack: HelloAck = loop {
-            if Instant::now() > deadline {
+            if cancelled.load(Ordering::Acquire) || Instant::now() > deadline {
                 return Err("服务器没有回应注册请求".into());
             }
             match conn.try_recv() {
@@ -99,6 +78,21 @@ impl SignalClient {
         if !ack.ok {
             let reason = if ack.reason.is_empty() { "服务器拒绝注册".to_string() } else { ack.reason };
             return Err(reason);
+        }
+        if let Some(target) = peer {
+            conn.send(&Msg::Query(Query { id: target.to_owned() }))?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline { return Err("查询对方在线状态超时".into()); }
+                if let Some((Kind::QueryAck, bytes)) = conn.try_recv() {
+                    let result: QueryAck = decode(&bytes)?;
+                    if result.id != target { continue; }
+                    if !result.online { return Err("对方未在此节点上线".into()); }
+                    break;
+                }
+                if !conn.alive() { return Err("信令节点断开".into()); }
+                thread::sleep(Duration::from_millis(8));
+            }
         }
         let rtt_ms = t0.elapsed().as_millis().max(1) as u32;
 

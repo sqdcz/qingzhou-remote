@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use qzoj_proto::*;
 
-use super::transport::{dial, Conn, Outbox, Path};
+use super::transport::{Conn, Outbox, Path};
 
 /// 服务器推给客户端的事件（已解码，UI 线程直接 match）
 pub enum SignalEvent {
@@ -47,20 +47,19 @@ pub struct SignalClient {
 impl SignalClient {
     /// 后台注册；拨号和等待回应共享本次尝试的截止时间。
     /// `ctx` 用于在异步事件到达时主动唤醒界面，避免靠高频轮询。
-    pub fn connect(
-        addr: &str, hello: Hello, ctx: egui::Context, cancelled: &AtomicBool, deadline: Instant,
-    ) -> Result<Self, String> {
+    pub fn connect(config: &nodes::NodeConfig, hello: Hello, ctx: egui::Context, cancelled: &AtomicBool, peer: Option<&str>) -> Result<Self, String> {
+        config.select(cancelled, |addr, stream| Self::register(addr, stream, hello.clone(), ctx.clone(), cancelled, peer))
+    }
+
+    fn register(addr: &str, stream: std::net::TcpStream, hello: Hello, ctx: egui::Context, cancelled: &AtomicBool, peer: Option<&str>) -> Result<Self, String> {
+        if cancelled.load(Ordering::Acquire) { return Err("已取消".into()); }
         let t0 = Instant::now();
-        let stream = dial(addr, Duration::from_secs(4))?;
-        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
-            return Err("信令注册已取消或超时".into());
-        }
         let mut conn = Conn::adopt(stream, Path::Unknown);
         let id = hello.id.clone();
         conn.send(&Msg::Hello(hello))?;
 
         // 等 HelloAck。第一个包就是往返测量的样本
-        let deadline = deadline.min(Instant::now() + Duration::from_secs(4));
+        let deadline = Instant::now() + Duration::from_secs(4);
         let ack: HelloAck = loop {
             if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
                 return Err("服务器没有回应注册请求".into());
@@ -81,6 +80,21 @@ impl SignalClient {
         if !ack.ok {
             let reason = if ack.reason.is_empty() { "服务器拒绝注册".to_string() } else { ack.reason };
             return Err(reason);
+        }
+        if let Some(target) = peer {
+            conn.send(&Msg::Query(Query { id: target.to_owned() }))?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline { return Err("查询对方在线状态超时".into()); }
+                if let Some((Kind::QueryAck, bytes)) = conn.try_recv() {
+                    let result: QueryAck = decode(&bytes)?;
+                    if result.id != target { continue; }
+                    if !result.online { return Err("对方未在此节点上线".into()); }
+                    break;
+                }
+                if !conn.alive() { return Err("信令节点断开".into()); }
+                thread::sleep(Duration::from_millis(8));
+            }
         }
         let rtt_ms = t0.elapsed().as_millis().max(1) as u32;
 

@@ -29,7 +29,7 @@ export function keyPayload(code, down) {
   return new Writer().u32(1).u32(code).bool(down).finish();
 }
 
-export function installInput(canvas, session, getScreen, leaveControl) {
+export function installInput(canvas, session, getScreen, leaveControl, touchPointer) {
   const scope = new AbortController();
   const keys = new Map();
   const buttons = new Set();
@@ -51,6 +51,13 @@ export function installInput(canvas, session, getScreen, leaveControl) {
     ];
   }
 
+  function markTouch(event, next) {
+    if (!touchPointer || event.pointerType === 'mouse') return;
+    touchPointer.style.left = (next[0] + 0.5) * 100 / canvas.width + '%';
+    touchPointer.style.top = (next[1] + 0.5) * 100 / canvas.height + '%';
+    touchPointer.hidden = false;
+  }
+
   function sendMove() {
     cancelAnimationFrame(moveAnimation);
     moveAnimation = 0;
@@ -69,6 +76,7 @@ export function installInput(canvas, session, getScreen, leaveControl) {
     buttons.clear();
     if (captured !== undefined && canvas.hasPointerCapture(captured)) canvas.releasePointerCapture(captured);
     captured = undefined;
+    if (touchPointer) touchPointer.hidden = true;
     for (const button of held) session.input(mousePayload(...lastPoint, 2, button));
   }
 
@@ -96,6 +104,7 @@ export function installInput(canvas, session, getScreen, leaveControl) {
     const next = point(event);
     if (!event.isPrimary || !next || !(event.buttons & 7) || captured !== undefined) return;
     event.preventDefault();
+    markTouch(event, next);
     canvas.focus({ preventScroll: true });
     canvas.setPointerCapture(event.pointerId);
     captured = event.pointerId;
@@ -106,6 +115,7 @@ export function installInput(canvas, session, getScreen, leaveControl) {
         (captured !== undefined && event.pointerId !== captured)) return;
     const next = point(event);
     if (!next) return;
+    if (captured === event.pointerId) markTouch(event, next);
     if (captured === event.pointerId) updateButtons(event.buttons, next);
     pendingMove = next;
     if (!moveAnimation) moveAnimation = requestAnimationFrame(sendMove);

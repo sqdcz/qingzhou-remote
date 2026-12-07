@@ -34,6 +34,8 @@ object NativeBridge {
     /** 取最新一帧（33 字节头 + JPEG），null 表示没有新帧 */
     external fun nativeTakeFrame(h: Long): ByteArray?
 
+    external fun nativeCursorAfter(h: Long, sequence: Long): ByteArray?
+
     /** action: 0=移动 1=按下 2=抬起 3=滚动；button: 0=左 1=右 2=中 */
     external fun nativePointer(h: Long, x: Int, y: Int, action: Int, button: Int, arg: Int)
 

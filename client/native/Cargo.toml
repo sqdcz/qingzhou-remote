@@ -1,6 +1,6 @@
 [package]
 name = "qingzhou-native"
-version = "1.0.1-beta.8"
+version = "1.0.1-beta.9"
 edition = "2021"
 rust-version = "1.80"
 # 把图标 + 版本信息嵌进 Windows exe（见 build.rs），否则资源管理器里是白纸图标
@@ -13,6 +13,7 @@ eframe = { version = "0.31", default-features = false, features = ["glow", "defa
 egui = "0.31"
 qzoj-proto = { path = "../../shared" }
 sha2 = "0.10"
+serde_json = "1"
 # H.264 软编软解。BSD 许可，编解码一体，不用拉 ffmpeg。
 # 只在 native 端用：安卓端走系统 MediaCodec 硬解，不背这份 C++ 依赖。
 openh264 = { version = "0.6", features = ["source"] }
@@ -27,7 +28,7 @@ hex = "0.4"
 [target.'cfg(windows)'.dependencies]
 log = "0.4"
 raw-window-handle = "0.6"
-windows-sys = { version = "0.59", features = ["Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.59", features = ["Win32_System_Registry", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [profile.release]
 opt-level = "s"

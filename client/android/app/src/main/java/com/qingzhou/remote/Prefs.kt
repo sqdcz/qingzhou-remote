@@ -3,6 +3,8 @@ package com.qingzhou.remote
 import android.content.Context
 import android.os.Build
 import java.security.SecureRandom
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * 本地偏好：设备 ID、服务器地址、开机自启开关。
@@ -10,6 +12,14 @@ import java.security.SecureRandom
  * 设备 ID 是 9 位数字，和桌面端同一规则（保留前导零，所以存字符串）。
  * 一旦生成就不再变——换了 ID 对方就找不到你了。
  */
+data class ServerNode(val address: String, val selected: Boolean)
+
+data class NodePlan(val nodes: List<ServerNode>, val parallel: Boolean) {
+    val selected get() = nodes.filter { it.selected }.map { it.address }
+    fun registration(): String = if (selected.size == 1) selected.first() else JSONObject()
+        .put("nodes", JSONArray(selected)).put("parallel", parallel).toString()
+}
+
 class Prefs(ctx: Context) {
     private val sp = ctx.getSharedPreferences("qingzhou", Context.MODE_PRIVATE)
 
@@ -41,6 +51,40 @@ class Prefs(ctx: Context) {
         sp.edit().putString("server", address).putString("custom_server", custom).apply()
     }
 
+    var nodePlan: NodePlan
+        get() {
+            val stored = sp.getString("node_plan", null)
+            if (stored != null) runCatching {
+                val json = JSONObject(stored)
+                val rows = json.getJSONArray("nodes")
+                val nodes = (0 until rows.length()).map {
+                    val row = rows.getJSONObject(it)
+                    ServerNode(row.getString("address"), row.getBoolean("selected"))
+                }.distinctBy { it.address }
+                if (nodes.any { it.selected }) return NodePlan(nodes, json.optBoolean("parallel"))
+            }
+            return NodePlan(listOf(server, customServer, OFFICIAL_SERVER).filter(String::isNotBlank)
+                .distinct().map { ServerNode(it, it == server) }, false)
+        }
+        set(value) {
+            require(value.selected.isNotEmpty())
+            val nodes = JSONArray()
+            value.nodes.forEach { nodes.put(JSONObject().put("address", it.address).put("selected", it.selected)) }
+            sp.edit().putString("node_plan", JSONObject().put("nodes", nodes).put("parallel", value.parallel).toString())
+                .putString("server", value.selected.first()).apply()
+        }
+
+    var methodOrder: List<String>
+        get() = (sp.getString("method_order", "").orEmpty().split(',') + listOf("qingzhou", "tailscale", "osmium", "rustdesk"))
+            .filter { it in setOf("qingzhou", "tailscale", "osmium", "rustdesk") }.distinct()
+        set(value) = sp.edit().putString("method_order", value.joinToString(",")).apply()
+    var expandedMethods: Set<String>
+        get() = sp.getStringSet("expanded_methods", setOf("qingzhou"))!!.toSet()
+        set(value) = sp.edit().putStringSet("expanded_methods", value.toSet()).apply()
+    var pendingTailnet: String?
+        get() = sp.getString("pending_tailnet", null)
+        set(value) = sp.edit().putString("pending_tailnet", value).apply()
+
     /** 上次连过的对方，进首页自动填上，省得每次输 */
     var lastPeer: String
         get() = sp.getString("last_peer", "") ?: ""
@@ -50,20 +94,17 @@ class Prefs(ctx: Context) {
         get() = sp.getString("last_pwd", "") ?: ""
         set(v) = sp.edit().putString("last_pwd", v).apply()
 
-    /** 画质档位：0=流畅 1=均衡 2=清晰。下次连上会自动推给被控端 */
-    var quality: Int
-        get() = sp.getInt("quality", 1).coerceIn(0, 2)
-        set(v) = sp.edit().putInt("quality", v.coerceIn(0, 2)).apply()
+    private val legacyQuality get() = sp.getInt("quality", 1).coerceIn(0, 2)
+    private val legacyCustom get() = sp.getBoolean("custom_video", false)
 
-    var customVideo: Boolean
-        get() = sp.getBoolean("custom_video", false)
-        set(v) = sp.edit().putBoolean("custom_video", v).apply()
     var maxEdge: Int
-        get() = sp.getInt("max_edge", 1920)
-        set(v) = sp.edit().putInt("max_edge", v).apply()
+        get() = sp.getInt("video_edge", if (legacyCustom) sp.getInt("max_edge", 1920)
+            else listOf(1280, 1920, 7680)[legacyQuality]).coerceIn(640, 7680)
+        set(v) = sp.edit().putInt("video_edge", v).apply()
     var bitrate: Int
-        get() = sp.getInt("bitrate_kbps", 8000)
-        set(v) = sp.edit().putInt("bitrate_kbps", v).apply()
+        get() = sp.getInt("video_kbps", if (legacyCustom) sp.getInt("bitrate_kbps", 8000)
+            else listOf(1000, 4000, 8000)[legacyQuality]).coerceIn(500, 100000)
+        set(v) = sp.edit().putInt("video_kbps", v).apply()
 
     /** 目标帧率：30 或 60。局域网下 60 明显更跟手，跨网建议留 30 */
     var fps: Int

@@ -32,6 +32,7 @@ pub struct Peer {
     pub name: String,
     pub platform: Platform,
     pub last_seen: Mutex<Instant>,
+    superseded: tokio::sync::Notify,
 }
 
 pub struct Signal {
@@ -190,6 +191,7 @@ impl Signal {
             name: hello.name.clone(),
             platform: hello.platform,
             last_seen: Mutex::new(Instant::now()),
+            superseded: tokio::sync::Notify::new(),
         });
 
         // 同一 ID 重复登录：踢掉旧的
@@ -203,6 +205,7 @@ impl Signal {
             }
             if let Some(old) = map.insert(id.clone(), peer.clone()) {
                 let _ = old.tx.send(qzoj_proto::encode(Kind::Bye, &[]));
+                old.superseded.notify_one();
             }
         }
 
@@ -238,19 +241,25 @@ impl Signal {
         // 读循环
         let this = self.clone();
         let id2 = id.clone();
-        let result = this.clone().read_loop(&mut rd, &id2).await;
+        let result = tokio::select! {
+            biased;
+            _ = peer.superseded.notified() => Ok(()),
+            result = this.clone().read_loop(&mut rd, &id2) => result,
+        };
 
         // A superseded connection must not mark its replacement offline.
-        {
+        let removed = {
             let mut map = this.peers.lock().unwrap();
-            if map.get(&id).is_some_and(|p| Arc::ptr_eq(p, &peer)) {
+            let current = map.get(&id).is_some_and(|p| Arc::ptr_eq(p, &peer));
+            if current {
                 map.remove(&id);
                 if let Some(queue) = &this.presence {
                     let _ = queue.try_send(Presence::Offline(id.clone()));
                 }
             }
-        }
-        if this.presence.is_none() {
+            current
+        };
+        if removed && this.presence.is_none() {
             db::set_offline(&this.db, &id);
         }
         let _ = peer.tx.send(qzoj_proto::encode(Kind::Bye, &[]));
@@ -565,6 +574,41 @@ impl Signal {
         }
     }
 
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reconnect_supersedes_old_reader_and_keeps_replacement_online() {
+        let db = db::open(std::path::Path::new(":memory:"), false).unwrap();
+        let signal = Signal::new(db.clone(), Config::from_env(), false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect = || async {
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (incoming, addr) = listener.accept().await.unwrap();
+            let task = tokio::spawn(signal.clone().serve(incoming, addr));
+            let mut client = Framed::new(stream);
+            let hello = Hello { id: "123456789".into(), name: "desktop".into(), platform: Platform::Windows, version: "test".into() };
+            client.write(Kind::Hello, &serialize(&hello)).await.unwrap();
+            let (kind, bytes) = client.read().await.unwrap().unwrap();
+            assert_eq!(kind, Kind::HelloAck);
+            assert!(decode::<HelloAck>(&bytes).unwrap().ok);
+            (client, task)
+        };
+        let (_previous, old_task) = connect().await;
+        let (mut current, current_task) = connect().await;
+        tokio::time::timeout(Duration::from_secs(2), old_task).await.unwrap().unwrap().unwrap();
+        current.write(Kind::Query, &serialize(&Query { id: "123456789".into() })).await.unwrap();
+        let (kind, bytes) = current.read().await.unwrap().unwrap();
+        assert_eq!(kind, Kind::QueryAck);
+        assert!(decode::<QueryAck>(&bytes).unwrap().online);
+        let online: bool = db.lock().unwrap().query_row("SELECT online FROM devices WHERE id='123456789'", [], |r| r.get(0)).unwrap();
+        assert!(online);
+        drop(current);
+        current_task.await.unwrap().unwrap();
+    }
 }
 
 /// 把 `Framed` 拆成读写两半（写侧由独立 task 持有）

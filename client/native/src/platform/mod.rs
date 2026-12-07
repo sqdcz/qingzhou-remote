@@ -41,6 +41,7 @@ pub fn crop(f: RawFrame, a: qzoj_proto::SecondaryArea) -> RawFrame {
 
 pub trait Capturer: Send {
     fn cursor_embedded(&self) -> bool { false }
+    fn separate_cursor(&mut self) -> bool { false }
     /// 抓一帧。失败一般不致命（比如显示器刚切换），返回 Err 让调用方退避重试
     fn grab(&mut self) -> Result<RawFrame, String>;
     /// 屏幕当前尺寸，不必抓全帧
@@ -216,7 +217,18 @@ mod mac;
 pub use x11::{X11Capturer, X11Injector};
 
 #[cfg(target_os = "windows")]
-pub use win::{WinCapturer, WinInjector};
+pub use win::{sample_cursor, WinCapturer, WinInjector};
+
+/// Virtual-desktop pixels relative to its top-left, independent of the video encoder.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub struct SystemPointer {
+    pub x: i32, pub y: i32, pub visible: bool, pub buttons: u8, pub handle: usize,
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sample_cursor(_: usize) -> (SystemPointer, Option<qzoj_proto::CursorShape>) {
+    (SystemPointer::default(), None)
+}
 
 #[cfg(target_os = "macos")]
 pub use mac::{MacCapturer, MacInjector};

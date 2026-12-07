@@ -29,7 +29,9 @@ object Json {
         "failed" -> Event.Failed(o.optString("reason"))
         "ended" -> Event.Ended(o.optString("reason"))
         "stats" -> Event.Stats(
-            o.optDouble("fps", 0.0).toFloat(), o.optInt("kbps"), o.optInt("rtt")
+            o.optDouble("fps").takeIf { it.isFinite() }?.toFloat(),
+            o.optInt("kbps", -1).takeIf { it >= 0 }, o.optInt("rtt", -1).takeIf { it >= 0 },
+            o.optInt("w"), o.optInt("h")
         )
         "lan_device" -> Event.LanDevice(
             o.optString("id"), o.optString("name"), o.optString("platform"), o.optString("addr")

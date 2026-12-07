@@ -30,7 +30,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -72,6 +71,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.Dialog
 import androidx.core.view.WindowCompat
@@ -83,7 +86,6 @@ import com.qingzhou.remote.core.Engine
 import com.qingzhou.remote.core.Event
 import java.io.File
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -103,7 +105,10 @@ internal fun SessionScreen(
 
     var view by remember { mutableStateOf<RemoteView?>(null) }
     val metrics by engine.stats.collectAsStateWithLifecycle()
-    val stats = "%.0f fps · %d kbps · %d ms".format(metrics.first, metrics.second, metrics.third)
+    val receivedRate = metrics?.kbps?.let { "${mbps(it)} Mbps" } ?: "未收到"
+    val receivedFps = metrics?.fps?.let { "%.1f fps".format(it) } ?: "未收到"
+    val latency = metrics?.rtt?.let { "$it ms" } ?: "未收到"
+    val stats = "接收 $receivedRate · 帧率 $receivedFps · 延迟 $latency"
     var showSheet by rememberSaveable { mutableStateOf(false) }
     var tab by rememberSaveable { mutableStateOf(0) }
     var showMetrics by rememberSaveable { mutableStateOf(false) }
@@ -111,19 +116,19 @@ internal fun SessionScreen(
     var controls by rememberSaveable { mutableStateOf(true) }
     var confirmExit by rememberSaveable { mutableStateOf(false) }
     var computerKeyboard by rememberSaveable { mutableStateOf(false) }
-    var custom by remember { mutableStateOf(prefs.customVideo) }
+
     var maxEdge by remember { mutableStateOf(prefs.maxEdge) }
     var bitrate by remember { mutableStateOf(prefs.bitrate) }
     var fitFill by remember { mutableStateOf(false) }
     var tx by remember { mutableStateOf<Tx?>(null) }
 
-    var quality by remember { mutableStateOf(prefs.quality) }
+
     var fps by remember { mutableStateOf(prefs.fps) }
     var touchpad by remember { mutableStateOf(prefs.touchpad) }
     var codecPref by remember { mutableStateOf(prefs.codecPref) }
 
-    LaunchedEffect(custom, quality, fps, maxEdge, bitrate) {
-        if (custom) engine.videoCustom(maxEdge, bitrate, fps) else engine.videoPref(quality, fps)
+    LaunchedEffect(fps, maxEdge, bitrate) {
+        engine.videoCustom(maxEdge, bitrate, fps)
     }
 
     LaunchedEffect(Unit) {
@@ -189,11 +194,17 @@ internal fun SessionScreen(
                     view = it
                     it.setTouchpad(touchpad)
                     it.startLoop()
+                    engine.control(0)
                 }
             },
             modifier = Modifier.fillMaxSize().padding(
                 end = if (controls) dockWidth else 0.dp,
             ),
+            onReset = null,
+            onRelease = { released ->
+                released.stopLoop()
+                if (view === released) view = null
+            },
             update = { it.setTouchpad(touchpad) },
         )
 
@@ -271,45 +282,26 @@ internal fun SessionScreen(
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
-                        val (rw, rh) = view?.remoteSize() ?: (0 to 0)
-                        InfoLine("画面", if (rw > 0) "$rw × $rh" else "—")
-                        InfoLine("传输", stats)
+                        val sample = metrics
+                        InfoLine("实际接收分辨率", if (sample != null && sample.w > 0 && sample.h > 0) "${sample.w} × ${sample.h}" else "未收到")
+                        InfoLine("实际接收码率", receivedRate)
+                        InfoLine("帧率 / 延迟", "$receivedFps / $latency")
                         // 已发送的触控事件数：手机上不动时，看这个就知道是没发出去还是发了没生效
                         InfoLine("触控", "${RemoteView.sentEvents.get()} 次")
                     }
 
                     SheetRow(if (showMetrics) "隐藏画面上的实时指标" else "在画面上显示实时指标") { showMetrics = !showMetrics }
                     Spacer(Modifier.height(14.dp))
-                    SheetLabel("画质")
-                    SegRow(
-                        options = listOf("流畅", "均衡", "清晰"),
-                        selected = if (custom) -1 else quality,
-                    ) {
-                        custom = false
-                        prefs.customVideo = false
-                        quality = it
-                        prefs.quality = it
+                    VideoOptions("分辨率（最长边）", listOf(1280, 1920, 2560, 3840, 7680), maxEdge,
+                        listOf("720p", "1080p", "1440p", "4K", "8K"), false) {
+                        maxEdge = it
+                        prefs.maxEdge = it
                     }
-
-                    SheetRow(if (custom) "✓ 自定义画质" else "自定义画质") {
-                        custom = !custom
-                        prefs.customVideo = custom
+                    VideoOptions("目标码率", listOf(1000, 2000, 4000, 8000, 12000, 20000, 50000), bitrate,
+                        listOf("1", "2", "4", "8", "12", "20", "50"), true) {
+                        bitrate = it
+                        prefs.bitrate = it
                     }
-                    if (custom) {
-                        VideoOptions("最长边", listOf(1280, 1920, 2560, 3840, 7680), maxEdge, "px") {
-                            maxEdge = it; prefs.maxEdge = it
-                        }
-                        VideoOptions("目标码率", listOf(1000, 2000, 4000, 8000, 16000, 32000, 60000, 100000), bitrate, "kbps") {
-                            bitrate = it; prefs.bitrate = it
-                        }
-                        Text("beta.7 被控端使用清晰档", color = Color.LightGray, fontSize = 11.sp)
-                    }
-                    if (!custom) Text(
-                        listOf("宽度最高 1280 像素", "宽度最高 1920 像素", "原屏分辨率")[quality.coerceIn(0, 2)] +
-                            " · 实际码率见上方传输数据",
-                        color = Color(0xFF8A8F98), fontSize = 10.sp,
-                        modifier = Modifier.padding(start = 2.dp, top = 4.dp),
-                    )
 
                     Spacer(Modifier.height(12.dp))
                     SheetLabel("编码（下次连接生效）")
@@ -398,9 +390,6 @@ internal fun SessionScreen(
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose { view?.stopLoop() }
-    }
 }
 
 /** 进入沉浸式：收起状态栏/导航栏，画面延伸到刘海区域 */
@@ -443,10 +432,13 @@ private fun ImmersiveSession() {
 @Composable
 private fun SessionPanel(onDismiss: () -> Unit, content: @Composable () -> Unit) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.Absolute.Left) {
-            Spacer(Modifier.weight(1f).fillMaxHeight().clickable(onClick = onDismiss))
-            Column(Modifier.weight(1f).fillMaxHeight().background(DockColor)
-                .windowInsetsPadding(WindowInsets.displayCutout).padding(horizontal = 10.dp, vertical = 8.dp)) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val landscape = maxWidth > maxHeight
+            Spacer(Modifier.fillMaxSize().clickable(onClick = onDismiss))
+            val panel = if (landscape) Modifier.align(androidx.compose.ui.AbsoluteAlignment.CenterRight).fillMaxWidth(0.5f).fillMaxHeight()
+                else Modifier.align(Alignment.BottomCenter).fillMaxWidth().heightIn(max = maxHeight * 0.78f)
+            Column(panel.background(DockColor).windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 10.dp, vertical = 8.dp)) {
                 content()
             }
         }
@@ -455,7 +447,7 @@ private fun SessionPanel(onDismiss: () -> Unit, content: @Composable () -> Unit)
 
 @Composable
 private fun ComputerKeyboard(keyboard: RemoteKeyboard?, close: () -> Unit) {
-    var modifiers by remember { mutableStateOf(emptySet<Int>()) }
+    var modifiers by remember(keyboard) { mutableStateOf(emptySet<Int>()) }
     DisposableEffect(keyboard) {
         onDispose { keyboard?.modifiers = emptySet() }
     }
@@ -529,15 +521,35 @@ private fun PadBtn(label: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun VideoOptions(label: String, values: List<Int>, selected: Int, unit: String, choose: (Int) -> Unit) {
+private fun VideoOptions(label: String, values: List<Int>, selected: Int, labels: List<String>, rate: Boolean, choose: (Int) -> Unit) {
     var open by remember { mutableStateOf(false) }
+    var editing by rememberSaveable { mutableStateOf(false) }
+    val unit = if (rate) "Mbps" else "px"
+    val value = if (rate) mbps(selected) else selected.toString()
+    val preset = labels.getOrNull(values.indexOf(selected)) ?: "自定义"
     Box {
-        SheetRow("$label · $selected $unit ▾") { open = true }
+        SheetRow("$label · $preset" + (if (rate && preset != "自定义") " Mbps" else "（$value $unit）") + " ▾") { open = true }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            values.forEach { value -> DropdownMenuItem(text = { Text("$value $unit") }, onClick = { choose(value); open = false }) }
+            values.forEachIndexed { index, number ->
+                val option = if (rate) "${labels[index]} Mbps" else "${labels[index]}（$number px）"
+                DropdownMenuItem(text = { Text(if (selected == number) "✓ $option" else option) },
+                    onClick = { choose(number); open = false })
+            }
+            DropdownMenuItem(text = { Text("自定义…") }, onClick = { open = false; editing = true })
         }
     }
+    if (editing) {
+        var draft by rememberSaveable { mutableStateOf(value) }
+        val number = parseVideoValue(draft, rate)
+        AlertDialog(onDismissRequest = { editing = false }, title = { Text("自定义$label") },
+            text = { OutlinedTextField(value = draft, onValueChange = { draft = it }, singleLine = true,
+                label = { Text(if (rate) "0.5–100 Mbps" else "640–7680 px") },
+                keyboardOptions = KeyboardOptions(keyboardType = if (rate) KeyboardType.Decimal else KeyboardType.Number)) },
+            confirmButton = { TextButton(enabled = number != null, onClick = { number?.let(choose); editing = false }) { Text("应用") } },
+            dismissButton = { TextButton(onClick = { editing = false }) { Text("取消") } })
+    }
 }
+
 
 @Composable
 private fun SheetLabel(t: String) {

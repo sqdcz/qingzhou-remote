@@ -5,11 +5,10 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
-import com.qingzhou.remote.core.Engine
 
 /** The remote display itself is the editor. Only composing text stays on the phone. */
-internal class RemoteIme(private val view: View, private val engine: Engine) {
-    val keyboard = RemoteKeyboard(engine::key, engine::text)
+internal class RemoteIme(private val view: View, private val binding: SessionBinding) {
+    val keyboard = RemoteKeyboard(binding::key, binding::text)
     private var connection: Connection? = null
 
     fun connect(info: EditorInfo): BaseInputConnection {

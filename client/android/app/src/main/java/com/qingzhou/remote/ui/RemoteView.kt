@@ -6,6 +6,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import com.qingzhou.remote.core.Engine
+import com.qingzhou.remote.core.NativeBridge
 
 /**
  * 远程画面容器：JPEG 画布与 H.264 Surface 双路径。
@@ -16,11 +17,12 @@ class RemoteView(context: Context) : FrameLayout(context) {
 
     enum class FitMode { FILL, FIT }
 
-    private val canvas = RemoteCanvasView(context)
-    private val surface = H264SurfaceView(context)
+    private val binding = SessionBinding()
+    private val canvas = RemoteCanvasView(context, binding)
+    private val surface = H264SurfaceView(context, binding)
     private var useSurface = false
 
-    internal val ime = RemoteIme(this, Engine.instance)
+    internal val ime = RemoteIme(this, binding)
 
     override fun onCheckIsTextEditor() = true
     override fun onCreateInputConnection(outAttrs: EditorInfo) = ime.connect(outAttrs)
@@ -61,15 +63,14 @@ class RemoteView(context: Context) : FrameLayout(context) {
             canvas.invalidate()
             canvas.startLoop()
         }
-        canvas.onH264Detected = { payload, w, h ->
+        canvas.onH264Detected = { frame, w, h ->
             if (!useSurface) {
                 useSurface = true
                 canvas.stopLoop()
                 canvas.visibility = GONE
                 surface.visibility = VISIBLE
-                surface.localCursor = canvas.localCursor
                 surface.setTouchpad(canvas.touchpadMode)
-                surface.startLoop(payload, w, h)
+                surface.startLoop(frame, w, h)
             }
         }
     }
@@ -121,5 +122,20 @@ class RemoteView(context: Context) : FrameLayout(context) {
 
     companion object {
         val sentEvents = RemoteCanvasView.sentEvents
+    }
+}
+
+/** A disposed renderer or input connection must never consume the next session's frames or input. */
+class SessionBinding {
+    private val engine = Engine.instance
+    private val id = engine.sessionId.value
+    private val active get() = engine.inSession.value && engine.sessionId.value == id
+
+    fun frame(): ByteArray? = if (active) engine.takeFrame() else null
+    fun cursorAfter(sequence: Long): ByteArray? = if (active) NativeBridge.nativeCursorAfter(engine.handle(), sequence) else null
+    fun key(code: Int, down: Boolean) { if (active) engine.key(code, down) }
+    fun text(text: String) { if (active) engine.text(text) }
+    fun pointer(x: Int, y: Int, kind: Int, button: Int, arg: Int) {
+        if (active) NativeBridge.nativePointer(engine.handle(), x, y, kind, button, arg)
     }
 }

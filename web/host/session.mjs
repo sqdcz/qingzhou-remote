@@ -45,12 +45,13 @@ export class HostSession {
   #id;
   #password;
 
-  constructor({ address, selectDisplay, capture, changed, sent, Socket = WebSocket }) {
+  constructor({ address, selectDisplay, capture, changed, sent, qualityChanged, Socket = WebSocket }) {
     this.address = address;
     this.selectDisplay = selectDisplay;
     this.capture = capture;
     this.changed = changed;
     this.sent = sent;
+    this.qualityChanged = qualityChanged;
     this.Socket = Socket;
   }
 
@@ -61,6 +62,7 @@ export class HostSession {
 
   #applyQuality(request, settings) {
     request.settings = settings;
+    this.qualityChanged?.(settings);
     if (request.frameTimer) {
       clearTimeout(request.frameTimer);
       request.frameTimer = setTimeout(() => void this.#sendVideo(request), 0);
@@ -185,6 +187,7 @@ export class HostSession {
 
   #release(request, reason) {
     this.#request = undefined;
+    this.qualityChanged?.(this.#localQuality);
     clearTimeout(request.timeout);
     clearTimeout(request.frameTimer);
     if (request.stream) {

@@ -133,14 +133,37 @@ private fun Root() {
     // Snackbar 是 suspend 的，按钮回调里要经 scope 调用
     val scope = rememberCoroutineScope()
 
-    var server by remember { mutableStateOf(prefs.server) }
+    var nodePlan by remember { mutableStateOf(prefs.nodePlan) }
+    val server = remember(nodePlan) { nodePlan.registration() }
+    val activeServer by engine.onlineServer.collectAsStateWithLifecycle()
+    fun applyPlan(plan: com.qingzhou.remote.NodePlan) {
+        prefs.nodePlan = plan
+        nodePlan = plan
+    }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                prefs.pendingTailnet?.let { endpoint ->
+                    prefs.pendingTailnet = null
+                    val current = prefs.nodePlan
+                    val nodes = (current.nodes.map { it.copy(selected = it.address == endpoint) } +
+                        com.qingzhou.remote.ServerNode(endpoint, true)).distinctBy { it.address }
+                    applyPlan(current.copy(nodes = nodes))
+                }
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     var peer by remember { mutableStateOf(prefs.lastPeer) }
     var pwd by remember { mutableStateOf(prefs.lastPwd) }
     val inSession by engine.inSession.collectAsStateWithLifecycle()
     val progress = ConnectionProgressState
     val activePeer by engine.peer.collectAsStateWithLifecycle()
     var showSettings by rememberSaveable { mutableStateOf(false) }
-    var secondaryOn by remember { mutableStateOf(false) }
+    val sessionId by engine.sessionId.collectAsStateWithLifecycle()
+    var secondaryOn by remember(sessionId) { mutableStateOf(false) }
     val lanDevices by engine.lanDevices.collectAsStateWithLifecycle()
     val online by engine.online.collectAsStateWithLifecycle()
     BackHandler(enabled = showSettings && !inSession) { showSettings = false }
@@ -168,7 +191,7 @@ private fun Root() {
         }
         engine.events.collect { e ->
             when (e) {
-                is Event.Online -> notify("已连上服务器")
+                is Event.Online -> notify("已连上服务器 · ${e.server}")
                 is Event.Offline -> notify("服务器断开：${e.reason}（${e.retry} 秒后重试）")
                 is Event.Failed -> if (progress.stages.isEmpty()) notify(e.reason)
                 is Event.Ended -> {
@@ -224,48 +247,40 @@ private fun Root() {
         // 否则状态栏那条会被留白，刘海两边是黑的
         Box(Modifier.fillMaxSize().then(if (inSession) Modifier else Modifier.padding(pad))) {
             if (inSession) {
-                SessionScreen(
-                    snack = snack,
-                    peer = activePeer.ifBlank { peer },
-                    path = progress.path,
-                    onBack = { engine.disconnect() },
-                    secondaryOn = secondaryOn,
-                    onToggleSecondary = { view ->
-                        val r = view?.visibleRemoteRect()
-                        if (secondaryOn) {
-                            engine.secondary(-1, 0, 0, 0)
-                            secondaryOn = false
-                        } else if (r != null) {
-                            engine.secondary(r[0], r[1], r[2], r[3])
-                            secondaryOn = true
-                        } else {
-                            // 已经铺满整屏了，没有"更小的可见区域"可选
-                        }
-                    },
-                )
+                androidx.compose.runtime.key(sessionId) {
+                    SessionScreen(
+                        snack = snack,
+                        peer = activePeer.ifBlank { peer },
+                        path = progress.path,
+                        onBack = { engine.disconnect() },
+                        secondaryOn = secondaryOn,
+                        onToggleSecondary = { view ->
+                            val r = view?.visibleRemoteRect()
+                            if (secondaryOn) {
+                                engine.secondary(-1, 0, 0, 0)
+                                secondaryOn = false
+                            } else if (r != null) {
+                                engine.secondary(r[0], r[1], r[2], r[3])
+                                secondaryOn = true
+                            } else {
+                                // 已经铺满整屏了，没有"更小的可见区域"可选
+                            }
+                        },
+                    )
+                }
             } else if (progress.stages.isNotEmpty()) {
                 BackHandler { progress.leave() }
                 ConnectionProgress(peer, progress.stages, progress.failure, progress.cancelling,
                     onLeave = progress::leave, onRetry = { progress.connect(peer.trim(), pwd) })
             } else if (showSettings) {
-                SettingsScreen(
-                    prefs = prefs,
-                    server = server,
-                    onClose = { showSettings = false },
-                    serverReady = !starting,
-                    onSelectServer = { selected ->
-                        if (selected != server) {
-                            prefs.selectServer(selected)
-                            server = selected
-                        }
-                    },
-                )
+                SettingsScreen(prefs, nodePlan, activeServer.takeIf { online }.orEmpty(),
+                    onClose = { showSettings = false }, onApply = ::applyPlan)
             } else {
                 HomeScreen(
                     deviceId = prefs.deviceId,
                     online = online,
                     lanDevices = lanDevices,
-                    server = server,
+                    server = activeServer.takeIf { online && it.isNotBlank() } ?: nodePlan.selected.first(),
                     peer = peer,
                     onPeerChange = {
                         peer = it
