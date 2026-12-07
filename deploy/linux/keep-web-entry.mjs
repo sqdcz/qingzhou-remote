@@ -35,6 +35,8 @@ for (const [route, file] of [['/viewer', 'viewer.html'], ['/web', 'index.html']]
 }
 async function check(origin) {
   const browser = await openPublicBrowser(chromium, origin);
+  // A stalled response body or renderer can outlive Playwright's navigation timeout.
+  const deadline = setTimeout(() => { void browser.close().catch(() => {}); }, 45_000);
   try {
     const page = await browser.newPage();
     for (const [route, sha] of expected) {
@@ -49,7 +51,10 @@ async function check(origin) {
         socket.onerror = () => { clearTimeout(timer); fail(Error('WSS unavailable')); };
       });
     });
-  } finally { await browser.close(); }
+  } finally {
+    clearTimeout(deadline);
+    await browser.close();
+  }
 }
 if (process.argv[2] === '--check') {
   await check(new URL(process.argv[3]).origin);
