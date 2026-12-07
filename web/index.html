@@ -36,10 +36,11 @@
           </div>
         </div>
         <button id="logout" type="button" hidden>下线</button>
+        <details id="quality"><summary>共享画质</summary></details>
         <aside><h3>共享权限</h3><p>对方仅可观看所选画面。声音、键鼠、剪贴板和文件操作均已关闭。</p></aside>
       </section>
       <section class="stage card" aria-labelledby="stage-title">
-        <div class="bar"><h2 id="stage-title">共享预览</h2></div>
+        <div class="bar"><h2 id="stage-title">共享预览</h2><span id="video-stats"></span></div>
         <div class="monitor">
           <div class="empty" id="placeholder"><span class="display-icon" aria-hidden="true"></span><span>尚未选择共享画面</span></div>
           <video id="preview" aria-label="所选共享画面" muted playsinline disablepictureinpicture hidden></video>

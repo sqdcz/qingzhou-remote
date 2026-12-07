@@ -31,6 +31,9 @@ pub mod crypto;
 /// 局域网设备发现（UDP 广播，不依赖信令服务器）
 pub mod lan;
 
+/// 用户输入的信令地址和手动直连地址。
+pub mod endpoint;
+
 /// 帧头长度：4 字节长度 + 1 字节类型
 pub const HEADER_LEN: usize = 5;
 /// 单帧上限。视频帧按 JPEG 编码，1080p 高质量通常 200 KB 以内，
@@ -431,6 +434,13 @@ pub struct AuthAck {
     pub codec: u8,
 }
 
+pub const VIDEO_MAX_EDGE: u32 = 7680;
+pub const VIDEO_MAX_PIXELS: u64 = 7680 * 4320;
+
+pub fn valid_video_size(w: u32, h: u32) -> bool {
+    w > 0 && h > 0 && w.max(h) <= VIDEO_MAX_EDGE && u64::from(w) * u64::from(h) <= VIDEO_MAX_PIXELS
+}
+
 /// 一帧画面。差分更新：只带变化的矩形
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoFrame {
@@ -509,6 +519,10 @@ pub enum Control {
     /// 单独一条而不是复用 `Quality`：帧率要改采集节奏，画质只改编码参数，
     /// 两者的接受方是不同环节，合在一起会让"只调画质却把帧率重置了"这种坑出现。
     VideoPref { quality: u8, fps: u8 },
+    /// Longest output edge, target video payload rate (decimal kbps), and capture fps.
+    VideoCustom { max_edge: u16, bitrate_kbps: u32, fps: u8 },
+    /// Host composites the system cursor into each captured frame.
+    CursorEmbedded,
 }
 
 /// 副屏投送区域（屏幕坐标，像素）
@@ -688,6 +702,14 @@ pub const TRIAL_QUOTA_BYTES: u64 = 5 * BYTES_PER_GB;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_controls_keep_beta7_discriminants() {
+        assert_eq!(serialize(&Control::VideoPref { quality: 2, fps: 30 }), [8, 0, 0, 0, 2, 30]);
+        assert_eq!(serialize(&Control::VideoCustom { max_edge: 7680, bitrate_kbps: 50000, fps: 60 }),
+            [9, 0, 0, 0, 0, 30, 80, 195, 0, 0, 60]);
+        assert_eq!(serialize(&Control::CursorEmbedded), [10, 0, 0, 0]);
+    }
 
     #[test]
     fn frame_roundtrip() {

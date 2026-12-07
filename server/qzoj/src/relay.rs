@@ -54,7 +54,7 @@ impl Relay {
     }
 
     pub async fn run(self: Arc<Self>) -> Result<(), String> {
-        let addr = format!("{}:{}", self.cfg.listen_host, self.cfg.relay_port);
+        let addr = crate::net::endpoint(&self.cfg.listen_host, self.cfg.relay_port);
         let listener = TcpListener::bind(&addr)
             .await
             .map_err(|e| format!("中继端口 {addr} 绑定失败：{e}"))?;
@@ -227,7 +227,7 @@ impl Relay {
                             kbps,
                         };
                         // from/to 在 record() 里从 sessions 表补全
-                        if let Err(e) = self.record(session, &usage) {
+                        if let Err(e) = self.record(session, usage).await {
                             log::warn(&format!("结算失败：{e}"));
                         }
                     }
@@ -253,7 +253,7 @@ impl Relay {
                                 bytes: delta,
                                 kbps,
                             };
-                            if let Err(e) = self.record(session, &usage) {
+                            if let Err(e) = self.record(session, usage).await {
                                 log::warn(&format!("收尾结算失败：{e}"));
                             }
                         }
@@ -270,65 +270,62 @@ impl Relay {
         Ok(())
     }
 
-    /// 本机部署时直接写库；from/to 从 sessions 表里补
-    fn record(&self, session: SessionId, usage: &RelayUsage) -> Result<(), String> {
-        let conn = self.db.lock().unwrap();
-        let pair: Option<(String, String)> = conn
-            .query_row(
-                "SELECT from_id,to_id FROM sessions WHERE sid=?1 ORDER BY id DESC LIMIT 1",
-                rusqlite::params![session as i64],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .ok();
-
-        let (from, to) = pair.unwrap_or_default();
-        drop(conn);
-
-        if from.is_empty() {
-            // 会话还没登记（信令的 open_session 在 accept 时写）。
-            // 这里再查两次，每次 200ms：正常情况第一次就查得到，
-            // 查不到说明会话根本不是走信令建起来的，跳过并记日志。
-            for _ in 0..2 {
-                std::thread::sleep(Duration::from_millis(200));
-                if let Ok(Some(pair)) = lookup_session(&self.db, session) {
-                    let u = RelayUsage {
-                        session,
-                        from: pair.0,
-                        to: pair.1,
-                        bytes: usage.bytes,
-                        kbps: usage.kbps,
-                    };
-                    db::charge_relay(&self.db, &u)?;
+    async fn record(&self, session: SessionId, mut usage: RelayUsage) -> Result<(), String> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            // Older signaling nodes can register the session just after pairing. Keep
+            // the bounded retry and all SQLite writes off the socket runtime.
+            for attempt in 0..3 {
+                if let Some((from, to)) = lookup_session(&db, session)? {
+                    usage.from = from;
+                    usage.to = to;
+                    db::charge_relay(&db, &usage)?;
                     return Ok(());
                 }
+                if attempt < 2 { std::thread::sleep(Duration::from_millis(200)); }
             }
             log::warn(&format!("会话 {session} 尚未登记，跳过本次结算"));
-            return Ok(());
-        }
-
-        let u = RelayUsage {
-            session,
-            from,
-            to,
-            bytes: usage.bytes,
-            kbps: usage.kbps,
-        };
-        db::charge_relay(&self.db, &u)?;
-        Ok(())
+            Ok(())
+        }).await.map_err(|e| e.to_string())?
     }
 }
 
 /// 从 sessions 表里查会话的双方
 fn lookup_session(db: &Db, session: SessionId) -> Result<Option<(String, String)>, String> {
     let conn = db.lock().unwrap();
-    let pair = conn
-        .query_row(
+    use rusqlite::OptionalExtension;
+    conn.query_row(
             "SELECT from_id,to_id FROM sessions WHERE sid=?1 ORDER BY id DESC LIMIT 1",
             rusqlite::params![session as i64],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
-        .ok();
-    Ok(pair)
+        .optional().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn delayed_session_registration_allows_other_connections_to_run() {
+        let db = db::open(std::path::Path::new(":memory:"), false).unwrap();
+        db::migrate_settings(&db);
+        let relay = Relay::new(Config::from_env(), db.clone());
+        let usage = RelayUsage { session: 17, from: String::new(), to: String::new(), bytes: 128, kbps: 1 };
+        let register = async {
+            tokio::task::yield_now().await;
+            db::upsert_device(&db, &crate::model::DeviceHello {
+                id: "a".into(), name: "fixture".into(), platform: "test".into(), version: "1".into(),
+            }).unwrap();
+            db::open_session(&db, 17, "a", "b", "relay");
+        };
+        let (result, ()) = tokio::join!(biased; relay.record(17, usage), register);
+        result.unwrap();
+        let bytes: i64 = db.lock().unwrap().query_row(
+            "SELECT relayed_bytes FROM sessions WHERE sid=17", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(bytes, 128);
+    }
 }
 
 /// 双向拷贝，边拷边计数。返回拷贝字节数。

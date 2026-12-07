@@ -247,17 +247,9 @@ impl Conn {
                             Err(_) => break,
                         };
                         let mut batch = first;
-                        let mut buf = Vec::new();
-                        while let Ok(b) = out_rx.try_recv() {
-                            batch.extend_from_slice(&b);
-                            if batch.len() >= 512 * 1024 {
-                                buf.extend_from_slice(&batch);
-                                batch.clear();
-                            }
-                        }
-                        if !buf.is_empty() {
-                            buf.extend_from_slice(&batch);
-                            batch = std::mem::take(&mut buf);
+                        while batch.len() < 64 * 1024 {
+                            let Ok(bytes) = out_rx.try_recv() else { break };
+                            batch.extend_from_slice(&bytes);
                         }
                         if wr.write_all(&batch).is_err() {
                             break 'outer;

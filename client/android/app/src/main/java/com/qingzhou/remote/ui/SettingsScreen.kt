@@ -16,21 +16,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.qingzhou.remote.BootHelper
 import com.qingzhou.remote.Prefs
-import java.net.URI
-
-internal fun serverEndpoint(input: String, requirePort: Boolean = false): String? {
-    val raw = input.trim()
-    val uri = runCatching { URI("tcp://" + raw) }.getOrNull() ?: return null
-    val host = uri.host ?: return null
-    if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null ||
-        uri.rawPath.orEmpty().isNotEmpty() || raw.endsWith(':')) return null
-    val port = when {
-        uri.port in 1..65535 -> uri.port
-        uri.port == -1 && !requirePort -> if (host == Prefs.OFFICIAL_SERVER.substringBefore(':')) 29964 else 21116
-        else -> return null
-    }
-    return "$host:$port"
-}
 
 private const val WEBSITE = "http://120.220.76.234:81/"
 private fun openPage(context: Context, url: String) {

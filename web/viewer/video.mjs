@@ -1,6 +1,6 @@
 const MAX_SIDE = 8192;
 const MAX_PIXELS = 33_554_432;
-const MAX_QUEUE_BYTES = 24 * 1024 * 1024;
+const MAX_QUEUE_BYTES = 64 * 1024 * 1024;
 const MAX_QUEUED = 32;
 
 export function readVideo(reader) {
@@ -17,10 +17,10 @@ export function readVideo(reader) {
   const full = x === 0 && y === 0 && width === screenWidth && height === screenHeight;
   if (!width || !height || screenWidth > MAX_SIDE || screenHeight > MAX_SIDE ||
       screenWidth * screenHeight > MAX_PIXELS || x + width > screenWidth || y + height > screenHeight ||
-      (key && !full) || data[0] !== 0xff || data[1] !== 0xd8) {
+      (key && (x !== 0 || y !== 0)) || data[0] !== 0xff || data[1] !== 0xd8) {
     throw new Error('远端画面格式无效。');
   }
-  return { seq, x, y, width, height, screenWidth, screenHeight, data, full };
+  return { seq, x, y, width, height, screenWidth, screenHeight, data, full, key };
 }
 
 export class JpegScreen {
@@ -31,6 +31,7 @@ export class JpegScreen {
   #busy = false;
   #closed = false;
   #previous;
+  #tiles;
   #revision = 0;
   #requested = 0;
   #onFrame;
@@ -49,18 +50,36 @@ export class JpegScreen {
     const expected = this.#previous && ((this.#previous.seq + 1) >>> 0);
     const sameSize = this.#previous && next.screenWidth === this.#previous.screenWidth &&
       next.screenHeight === this.#previous.screenHeight;
-    if (!next.full && (!sameSize || next.seq !== expected)) {
+    const refresh = next.full || next.key;
+    if (!refresh && (!sameSize || next.seq !== expected)) {
       if (this.#previous) this.#resetQueue();
       this.#request();
       return;
     }
-    if (next.full || this.#queue.length >= MAX_QUEUED || this.#queuedBytes + next.data.length > MAX_QUEUE_BYTES) {
-      this.#resetQueue(!next.full);
-      if (!next.full) {
+    if (refresh) {
+      this.#resetQueue(false);
+      if (!next.full) this.#tiles = { x: 0, y: 0, height: next.height };
+    } else if (this.#queue.length >= MAX_QUEUED || this.#queuedBytes + next.data.length > MAX_QUEUE_BYTES) {
+      this.#resetQueue();
+      this.#request();
+      return;
+    }
+    if (this.#tiles) {
+      const tile = this.#tiles;
+      if (tile.x !== next.x || tile.y !== next.y || (tile.x !== 0 && tile.height !== next.height)) {
+        this.#resetQueue();
         this.#request();
         return;
       }
+      tile.height = next.height;
+      tile.x += next.width;
+      if (tile.x === next.screenWidth) {
+        tile.x = 0;
+        tile.y += next.height;
+      }
+      if (tile.y === next.screenHeight) this.#tiles = undefined;
     }
+    next.complete = !this.#tiles;
     this.#previous = { seq: next.seq, screenWidth: next.screenWidth, screenHeight: next.screenHeight };
     this.#queue.push(next);
     this.#queuedBytes += next.data.length;
@@ -71,6 +90,7 @@ export class JpegScreen {
     this.#queue = [];
     this.#queuedBytes = 0;
     this.#previous = undefined;
+    this.#tiles = undefined;
     if (invalidate) this.#revision++;
   }
 
@@ -94,12 +114,12 @@ export class JpegScreen {
           if (image.width !== next.width || image.height !== next.height) {
             throw new Error('JPEG 尺寸不匹配');
           }
-          if (next.full && (this.#canvas.width !== next.screenWidth || this.#canvas.height !== next.screenHeight)) {
+          if ((next.full || next.key) && (this.#canvas.width !== next.screenWidth || this.#canvas.height !== next.screenHeight)) {
             this.#canvas.width = next.screenWidth;
             this.#canvas.height = next.screenHeight;
           }
           this.#context.drawImage(image, next.x, next.y);
-          this.#onFrame(next.screenWidth, next.screenHeight);
+          if (next.complete) this.#onFrame(next.screenWidth, next.screenHeight);
         } catch {
           if (!this.#closed && revision === this.#revision) {
             this.#resetQueue();

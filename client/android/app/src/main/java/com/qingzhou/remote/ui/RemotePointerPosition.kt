@@ -10,18 +10,21 @@ internal class RemotePointerPosition(private val sink: PointerSink) {
         private set
     var y = 0
         private set
-    private var ready = false
+    private var width = 0
+    private var height = 0
+    private val ready get() = width > 0 && height > 0
 
     fun reset(width: Int, height: Int) {
-        ready = width > 0 && height > 0
+        this.width = width
+        this.height = height
         x = width / 2
         y = height / 2
     }
 
     fun sendAt(rx: Float, ry: Float, kind: Int, button: Int = 0, arg: Int = 0) {
         if (!ready) return
-        x = rx.toInt()
-        y = ry.toInt()
+        x = rx.toInt().coerceIn(0, width - 1)
+        y = ry.toInt().coerceIn(0, height - 1)
         sink.send(x, y, kind, button, arg)
     }
 

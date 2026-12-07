@@ -58,7 +58,6 @@ struct KeyInput {
 union InputUnion {
     mouse: MouseInput,
     key: KeyInput,
-    _pad: [u8; 32],
 }
 
 #[repr(C)]
@@ -73,6 +72,9 @@ extern "system" {
     fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
+    fn GetCursorInfo(info: *mut CursorInfo) -> i32;
+    fn GetIconInfo(cursor: *mut c_void, info: *mut IconInfo) -> i32;
+    fn DrawIconEx(dc: *mut c_void, x: i32, y: i32, cursor: *mut c_void, w: i32, h: i32, step: u32, brush: *mut c_void, flags: u32) -> i32;
     fn SetCursorPos(x: i32, y: i32) -> i32;
     fn SystemParametersInfoW(action: u32, param: u32, out: *mut c_void, win_ini: u32) -> i32;
 }
@@ -96,9 +98,6 @@ const SRCCOPY: u32 = 0x00CC_0020;
 const BI_RGB: u32 = 0;
 const INPUT_MOUSE: u32 = 0;
 const INPUT_KEYBOARD: u32 = 1;
-const MOUSEEVENTF_MOVE: u32 = 0x0001;
-const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
-const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
 const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
 const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
 const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
@@ -108,6 +107,40 @@ const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
 const MOUSEEVENTF_WHEEL: u32 = 0x0800;
 const KEYEVENTF_KEYUP: u32 = 0x0002;
 const KEYEVENTF_UNICODE: u32 = 0x0004;
+
+#[repr(C)]
+struct CursorInfo {
+    size: u32,
+    flags: u32,
+    cursor: *mut c_void,
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct IconInfo {
+    is_icon: i32,
+    hotspot_x: u32,
+    hotspot_y: u32,
+    mask: *mut c_void,
+    color: *mut c_void,
+}
+
+unsafe fn draw_cursor(dc: *mut c_void, ox: i32, oy: i32) {
+    let mut cursor: CursorInfo = std::mem::zeroed();
+    cursor.size = std::mem::size_of::<CursorInfo>() as u32;
+    if GetCursorInfo(&mut cursor) == 0 || cursor.flags != 1 { return; }
+    draw_cursor_icon(dc, cursor.cursor, cursor.x - ox, cursor.y - oy);
+}
+
+unsafe fn draw_cursor_icon(dc: *mut c_void, cursor: *mut c_void, x: i32, y: i32) {
+    let mut icon: IconInfo = std::mem::zeroed();
+    if GetIconInfo(cursor, &mut icon) == 0 { return; }
+    DrawIconEx(dc, x - icon.hotspot_x as i32, y - icon.hotspot_y as i32,
+        cursor, 0, 0, 0, std::ptr::null_mut(), 3);
+    if !icon.mask.is_null() { DeleteObject(icon.mask); }
+    if !icon.color.is_null() { DeleteObject(icon.color); }
+}
 
 pub struct WinCapturer {
     w: i32,
@@ -128,6 +161,7 @@ impl WinCapturer {
 }
 
 impl Capturer for WinCapturer {
+    fn cursor_embedded(&self) -> bool { true }
     fn grab(&mut self) -> Result<RawFrame, String> {
         unsafe {
             let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -156,6 +190,9 @@ impl Capturer for WinCapturer {
                 return Err("BitBlt 失败".into());
             }
 
+            draw_cursor(mem, ox, oy);
+            // GetDIBits requires a bitmap deselected from its DC.
+            SelectObject(mem, old);
             let mut bi = BitmapInfo {
                 header: BitmapInfoHeader {
                     size: std::mem::size_of::<BitmapInfoHeader>() as u32,
@@ -177,7 +214,6 @@ impl Capturer for WinCapturer {
             let mut buf = vec![0u8; (w * h * 4) as usize];
             let lines = GetDIBits(mem, bmp, 0, h as u32, buf.as_mut_ptr() as *mut c_void, &mut bi, 0);
 
-            SelectObject(mem, old);
             DeleteObject(bmp);
             DeleteDC(mem);
             ReleaseDC(std::ptr::null_mut(), screen);
@@ -208,25 +244,55 @@ impl Capturer for WinCapturer {
     }
 }
 
-pub struct WinInjector;
+pub struct WinInjector {
+    held: Vec<MouseButton>,
+}
 
 impl WinInjector {
     pub fn new() -> Result<Self, String> {
-        Ok(Self)
+        Ok(Self { held: Vec::new() })
+    }
+
+    fn button(&mut self, button: MouseButton, down: bool, deliver: impl FnOnce(Input) -> Result<(), String>) -> Result<(), String> {
+        deliver(button_input(button, down))?;
+        self.held.retain(|held| *held != button);
+        if down { self.held.push(button); }
+        Ok(())
+    }
+
+    fn release_buttons(&mut self, mut deliver: impl FnMut(Input) -> Result<(), String>) {
+        for button in self.held.drain(..) { let _ = deliver(button_input(button, false)); }
     }
 }
 
-fn send(input: Input) {
-    unsafe {
-        SendInput(1, &input, std::mem::size_of::<Input>() as i32);
+fn button_input(button: MouseButton, down: bool) -> Input {
+    let flags = match (button, down) {
+        (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
+        (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
+        (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+        (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
+        (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+        (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+    };
+    Input { kind: INPUT_MOUSE, u: InputUnion { mouse: MouseInput { flags, ..Default::default() } } }
+}
+
+impl Drop for WinInjector {
+    fn drop(&mut self) {
+        self.release_buttons(send);
     }
 }
 
-fn mouse(flags: u32, data: u32) {
-    send(Input {
-        kind: INPUT_MOUSE,
-        u: InputUnion { mouse: MouseInput { dx: 0, dy: 0, mouse_data: data, flags: flags | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, time: 0, extra: 0 } },
-    });
+fn send(input: Input) -> Result<(), String> {
+    if unsafe { SendInput(1, &input, std::mem::size_of::<Input>() as i32) } == 1 {
+        Ok(())
+    } else {
+        Err(format!("SendInput 失败：{}", std::io::Error::last_os_error()))
+    }
+}
+
+fn desktop_coordinate(pixel: i32, origin: i32, extent: i32) -> i32 {
+    origin.saturating_add(pixel.clamp(0, extent.max(1) - 1))
 }
 
 impl Injector for WinInjector {
@@ -234,48 +300,23 @@ impl Injector for WinInjector {
         unsafe {
             match ev {
                 InputKind::Mouse { x, y, action } => {
-                    let (vw, vh) = (
-                        GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
-                        GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
-                    );
-                    // SendInput 要求归一化到 0..65535
-                    let nx = ((*x as i64 * 65535) / vw as i64).clamp(0, 65535) as u32;
-                    let ny = ((*y as i64 * 65535) / vh as i64).clamp(0, 65535) as u32;
-                    let abs = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+                    let dx = desktop_coordinate(*x, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN));
+                    let dy = desktop_coordinate(*y, GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+                    if SetCursorPos(dx, dy) == 0 {
+                        return Err(format!("SetCursorPos 失败：{}", std::io::Error::last_os_error()));
+                    }
                     match action {
-                        // 移动用 SetCursorPos 而不是 SendInput。
-                        //
-                        // SendInput 受 UIPI 限制：当前前台窗口如果是管理员权限进程，
-                        // 非提权的我们会注入失败，而且是**静默失败**——手机这边照常
-                        // 画光标，电脑那边一动不动，看起来就是"控制不了"。
-                        // SetCursorPos 是直接设光标位置，不受这条限制。
-                        MouseKind::Move => {
-                            SetCursorPos(*x, *y);
-                        }
+                        MouseKind::Move => {}
                         MouseKind::Down(b) | MouseKind::Up(b) => {
-                            // 先确保光标在目标位置，再发按键
-                            SetCursorPos(*x, *y);
-                            let _ = (nx, ny, abs);
-                            let f = match (b, matches!(action, MouseKind::Down(_))) {
-                                (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
-                                (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
-                                (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
-                                (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
-                                (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
-                                (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
-                            };
-                            send(Input {
-                                kind: INPUT_MOUSE,
-                                u: InputUnion { mouse: MouseInput { dx: 0, dy: 0, mouse_data: 0, flags: f, time: 0, extra: 0 } },
-                            });
+                            let down = matches!(action, MouseKind::Down(_));
+                            self.button(*b, down, send)?;
                         }
                         MouseKind::Wheel(dy) => {
-                            let _ = nx;
                             // 一格 120
                             send(Input {
                                 kind: INPUT_MOUSE,
-                                u: InputUnion { mouse: MouseInput { dx: 0, dy: 0, mouse_data: (*dy as i32 * 120) as u32, flags: MOUSEEVENTF_WHEEL, time: 0, extra: 0 } },
-                            });
+                                u: InputUnion { mouse: MouseInput { dx: 0, dy: 0, mouse_data: dy.saturating_mul(120) as u32, flags: MOUSEEVENTF_WHEEL, time: 0, extra: 0 } },
+                            })?;
                         }
                     }
                 }
@@ -283,7 +324,7 @@ impl Injector for WinInjector {
                     send(Input {
                         kind: INPUT_KEYBOARD,
                         u: InputUnion { key: KeyInput { vk: *code as u16, scan: 0, flags: if *down { 0 } else { KEYEVENTF_KEYUP }, time: 0, extra: 0 } },
-                    });
+                    })?;
                 }
                 InputKind::Text(s) => {
                     // Unicode 方式发送，中文也能进
@@ -291,11 +332,11 @@ impl Injector for WinInjector {
                         send(Input {
                             kind: INPUT_KEYBOARD,
                             u: InputUnion { key: KeyInput { vk: 0, scan: unit, flags: KEYEVENTF_UNICODE, time: 0, extra: 0 } },
-                        });
+                        })?;
                         send(Input {
                             kind: INPUT_KEYBOARD,
                             u: InputUnion { key: KeyInput { vk: 0, scan: unit, flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time: 0, extra: 0 } },
-                        });
+                        })?;
                     }
                 }
             }
@@ -305,6 +346,77 @@ impl Injector for WinInjector {
 
     fn backend(&self) -> &'static str {
         "SendInput"
+    }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    #[test]
+    fn virtual_desktop_maps_both_edges_and_negative_origin() {
+        assert_eq!(desktop_coordinate(-1, -2560, 6400), -2560);
+        assert_eq!(desktop_coordinate(2560, -2560, 6400), 0);
+        assert_eq!(desktop_coordinate(6500, -2560, 6400), 3839);
+    }
+
+    #[test]
+    fn disconnect_releases_only_successful_unmatched_downs() {
+        for _ in 0..1024 {
+            let mut injector = WinInjector::new().unwrap();
+            injector.button(MouseButton::Middle, true, |_| Err("denied".into())).unwrap_err();
+            for button in [MouseButton::Left, MouseButton::Right, MouseButton::Right] {
+                injector.button(button, true, |_| Ok(())).unwrap();
+            }
+            injector.button(MouseButton::Left, false, |_| Ok(())).unwrap();
+            let mut flags = Vec::new();
+            injector.release_buttons(|input| { flags.push(unsafe { input.u.mouse.flags }); Ok(()) });
+            assert_eq!(flags, [MOUSEEVENTF_RIGHTUP]);
+        }
+    }
+
+    // A one-pixel cursor with a nonzero hotspot detects offset and DPI rescaling.
+    #[test]
+    fn gdi_draws_cursor_hotspot_at_the_requested_frame_pixel() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateCursor(instance: *mut c_void, x: i32, y: i32, w: i32, h: i32, and_mask: *const u8, xor_mask: *const u8) -> *mut c_void;
+            fn DestroyCursor(cursor: *mut c_void) -> i32;
+        }
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn PatBlt(dc: *mut c_void, x: i32, y: i32, w: i32, h: i32, rop: u32) -> i32;
+            fn GetPixel(dc: *mut c_void, x: i32, y: i32) -> u32;
+        }
+        unsafe {
+            let mut and_mask = [0xff; 128];
+            let mut xor_mask = [0; 128];
+            // (5, 7) in a 32x32 one-bit bitmap.
+            and_mask[7 * 4] &= !0x04;
+            xor_mask[7 * 4] = 0x04;
+            let cursor = CreateCursor(std::ptr::null_mut(), 5, 7, 32, 32, and_mask.as_ptr(), xor_mask.as_ptr());
+            assert!(!cursor.is_null());
+            let screen = GetDC(std::ptr::null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 64, 64);
+            let old = SelectObject(dc, bitmap);
+            let cleared = PatBlt(dc, 0, 0, 64, 64, 0x42); // BLACKNESS
+            draw_cursor_icon(dc, cursor, 26, 33);
+            let hotspot = GetPixel(dc, 26, 33);
+            let beside = GetPixel(dc, 25, 33);
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            DestroyCursor(cursor);
+            assert_ne!(cleared, 0);
+            assert_eq!((hotspot, beside), (0x00ff_ffff, 0));
+        }
+    }
+
+    #[test]
+    fn sendinput_abi_matches_windows_pointer_width() {
+        assert_eq!(std::mem::size_of::<Input>(), if cfg!(target_pointer_width = "64") { 40 } else { 28 });
     }
 }
 

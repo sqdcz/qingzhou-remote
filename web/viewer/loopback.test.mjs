@@ -19,6 +19,7 @@ let approvals = 0;
 let denied = 0;
 let relayRequests = 0;
 let input = [];
+const settings = [];
 let endPeer;
 let tamper;
 let fixtureError;
@@ -175,8 +176,9 @@ relay.on('connection', socket => {
       const patch = frame(Kind.Video, hostEncrypt(key, 3n, jpegRect(2, 8, 9, 8, 8, images.patch, false)));
       socket.send(Buffer.concat([ack, full.subarray(0, 69)]));
       socket.send(Buffer.concat([full.subarray(69), patch]));
+      if (approvals === 2) socket.send(frame(Kind.Control, hostEncrypt(key, 4n, new Writer().u32(10).finish())));
       tamper = () => {
-        const corrupted = hostEncrypt(key, 4n, jpegRect(3, 8, 9, 8, 8, images.patch, false));
+        const corrupted = hostEncrypt(key, 5n, jpegRect(3, 8, 9, 8, 8, images.patch, false));
         corrupted[corrupted.length - 1] ^= 1;
         socket.send(frame(Kind.Video, corrupted));
       };
@@ -191,7 +193,12 @@ relay.on('connection', socket => {
       }
       event.end();
     } else if (kind === Kind.Control) {
-      assert.equal(new Reader(hostDecrypt(key, Buffer.from(payload))).u32(), 0);
+      const control = new Reader(hostDecrypt(key, Buffer.from(payload)));
+      const command = control.u32();
+      if (command === 8) settings.push([command, control.u8(), control.u8()]);
+      else if (command === 9) settings.push([command, control.u16(), control.u32(), control.u8()]);
+      else assert.equal(command, 0);
+      control.end();
     } else if (kind === Kind.Bye) {
       endPeer = true;
     } else {
@@ -238,7 +245,8 @@ try {
   browser = await chromium.launch(process.env.QINGZHOU_BROWSER
     ? { executablePath: process.env.QINGZHOU_BROWSER } : { channel: 'msedge' });
   const page = await browser.newPage();
-  page.setDefaultTimeout(5_000);
+  page.setDefaultTimeout(15_000);
+  page.setDefaultNavigationTimeout(30_000);
   page.on('pageerror', error => { fixtureError = error; });
   const jpegData = await page.evaluate(() => {
     const makeImage = (width, height, color) => {
@@ -254,6 +262,47 @@ try {
   });
   images = Object.fromEntries(Object.entries(jpegData).map(([name, data]) => [name, Buffer.from(data, 'base64')]));
   await page.goto('http://127.0.0.1:' + server.address().port + '/viewer.html');
+
+  const mosaic = await page.evaluate(async () => {
+    const { Writer, Reader } = await import('/viewer/protocol.mjs');
+    const { JpegScreen } = await import('/viewer/video.mjs');
+    const tile = document.createElement('canvas');
+    tile.width = 3840;
+    tile.height = 540;
+    const tileContext = tile.getContext('2d');
+    const samples = [];
+    for (const color of ['#f00', '#0f0']) {
+      tileContext.fillStyle = color;
+      tileContext.fillRect(0, 0, tile.width, tile.height);
+      const blob = await new Promise(resolve => tile.toBlob(resolve, 'image/jpeg'));
+      samples.push(new Uint8Array(await blob.arrayBuffer()));
+    }
+    const target = document.createElement('canvas');
+    const completed = [];
+    let refreshes = 0;
+    let ready;
+    const drawn = new Promise(resolve => { ready = resolve; });
+    const screen = new JpegScreen(target, (w, h) => { completed.push([w, h]); ready(); }, () => refreshes++);
+    function send(seq, x, y, key) {
+      const bytes = samples[x ? 1 : 0];
+      const payload = new Writer().u32(seq).u32(x).u32(y).u32(3840).u32(540).u32(7680).u32(4320)
+        .u64(bytes.length).bytes(bytes).bool(key).finish();
+      screen.receive(new Reader(payload));
+    }
+    send(1, 0, 0, true);
+    send(3, 0, 540, false); // Lose a tile in transit before the first complete image.
+    let seq = 4;
+    for (let y = 0; y < 4320; y += 540) {
+      for (let x = 0; x < 7680; x += 3840) send(seq++, x, y, x === 0 && y === 0);
+    }
+    await Promise.race([drawn, new Promise((_, reject) => setTimeout(() => reject(Error('8K decode timeout')), 10000))]);
+    const context = target.getContext('2d');
+    const left = context.getImageData(0, 4319, 1, 1).data;
+    const right = context.getImageData(7679, 4319, 1, 1).data;
+    screen.close();
+    return { completed, refreshes, pixels: left[0] > 245 && right[1] > 245 };
+  });
+  assert.deepEqual(mosaic, { completed: [[7680, 4320]], refreshes: 1, pixels: true });
 
   const connect = async () => {
     await page.locator('#device').fill(target);
@@ -281,14 +330,36 @@ try {
     const [base] = context.getImageData(2, 2, 1, 1).data;
     return red < 10 && green > 245 && base > 245;
   });
+  await page.locator('#quality summary').click();
+  await page.getByLabel('画质', {exact: true}).selectOption('custom');
+  await page.getByLabel('分辨率上限', {exact: true}).selectOption('3840');
+  assert.equal(await page.getByLabel('最长边（像素）').inputValue(), '3840');
+  await page.getByLabel('分辨率上限', {exact: true}).selectOption('7680');
+  assert.equal(await page.getByLabel('最长边（像素）').inputValue(), '7680');
+  await page.getByRole('slider').press('Home');
+  assert.equal(await page.getByLabel('目标码率（kbps）').inputValue(), '500');
+  await page.getByLabel('目标码率（kbps）').fill('18000');
+  assert.equal(await page.getByRole('slider').inputValue(), '18000');
+  await page.getByLabel('目标帧率（fps）').fill('45');
+  await page.getByRole('button', {name: '应用画质'}).click();
+  await waitUntil(() => settings.length === 2, 'custom quality controls');
+  assert.deepEqual(settings, [[8, 2, 45], [9, 7680, 18000, 45]]);
+  await page.locator('#quality summary').click();
+  await page.waitForFunction(() => /fps · 接收 .* Mbps/.test(document.querySelector('#video-stats').textContent));
   const canvas = await page.locator('#screen').boundingBox();
   const mouseX = Math.ceil(canvas.x + canvas.width / 2);
   const mouseY = Math.ceil(canvas.y + canvas.height / 2);
-  const inputX = Math.floor((mouseX - canvas.x) / canvas.width * 64);
-  const inputY = Math.floor((mouseY - canvas.y) / canvas.height * 48);
+  const inputX = Math.floor((mouseX - canvas.x) / canvas.width * 32);
+  const inputY = Math.floor((mouseY - canvas.y) / canvas.height * 24);
   await page.mouse.click(mouseX, mouseY);
   await page.mouse.move(mouseX, mouseY);
   await page.mouse.wheel(0, 120);
+  assert.notEqual(await page.locator('#screen').evaluate(el => getComputedStyle(el).cursor), 'none');
+  await page.mouse.down();
+  await page.mouse.move(canvas.x + canvas.width + 40, canvas.y + canvas.height + 20, {steps: 4});
+  await page.mouse.up();
+  await waitUntil(() => input.some(event => event.join(',') === '0,31,23,2,0'), 'captured release outside canvas');
+  assert(input.some(event => event.join(',') === '0,31,23,0,'));
   await page.keyboard.down('a');
   await page.keyboard.press('Escape'); // Esc releases held keys and returns focus to Disconnect.
   await page.keyboard.up('a');
@@ -307,6 +378,8 @@ try {
   const approveAgain = await connect();
   approveAgain(true);
   await page.locator('#screen').waitFor();
+  await page.locator('#screen').focus();
+  await page.waitForFunction(() => getComputedStyle(document.querySelector('#screen')).cursor === 'none');
   tamper();
   await page.getByText('画面数据未通过加密验证').waitFor();
   assert.equal(await page.locator('#screen').isVisible(), false);

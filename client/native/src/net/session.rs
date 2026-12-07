@@ -22,6 +22,7 @@ use crate::platform::{self, Capturer};
 
 /// 主控端要画的画布：整屏 RGBA + 尺寸
 pub struct Canvas {
+    pub cursor_embedded: bool,
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
@@ -77,14 +78,14 @@ impl Host {
     /// 起一个被控端会话
     ///
     /// `quality` 0/1/2；`on_denied` 在上层已经校验过密码，这里只负责跑
-    pub fn start(mut conn: Conn, quality: u8, codec: u8, stop: Arc<AtomicBool>) -> Host {
+    pub fn start(conn: Conn, quality: u8, codec: u8, stop: Arc<AtomicBool>) -> Host {
         let outbox = conn.outbox();
         let mut cap0 = platform::capturer();
         let screen = cap0.size();
         let backend = (cap0.backend().to_string(), platform::injector().backend().to_string());
         let status = Arc::new(Mutex::new(String::new()));
         let (in_tx, in_rx) = mpsc::channel::<InputKind>();
-        let mut geometry = FrameGeometry { origin: (0, 0), source: screen, encoded: screen };
+        let geometry = Arc::new(Mutex::new(FrameGeometry { origin: (0, 0), source: screen, encoded: screen }));
 
         // ---- 注入线程 ----
         let status_inj = status.clone();
@@ -110,7 +111,7 @@ impl Host {
                 .ok();
         }
 
-        // 提前取一份发件箱给剪贴板线程（conn 下面会被采集线程 move 走）
+        // 接收线程持有连接，其余线程各自保留发送端。
         let clip_out = conn.outbox();
 
         // 远程终端与端口转发的共享状态。
@@ -123,16 +124,32 @@ impl Host {
         let tunnels_for_cap = tunnels.clone();
 
         // ---- 采集 + 发送线程 ----
-        let in_tx2 = in_tx.clone();
+        let out = conn.outbox();
+        let (other_tx, other_rx) = mpsc::channel();
+        {
+            let recv_stop = stop.clone();
+            let geometry = geometry.clone();
+            let inputs = in_tx.clone();
+            let receiver = thread::Builder::new().name("qz-host-recv".into()).spawn(move || {
+                route_host_packets(conn, &recv_stop, &geometry, &inputs, &other_tx);
+                recv_stop.store(true, Ordering::Relaxed);
+            });
+            if let Err(e) = receiver {
+                *status.lock().unwrap() = format!("输入接收线程启动失败：{e}");
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
         let status_cap = status.clone();
         {
             let stop = stop.clone();
             let status = status_cap.clone();
-            let out = conn.outbox();
             thread::Builder::new()
                 .name("qz-capture".into())
                 .spawn(move || {
                     let mut cap: Box<dyn Capturer> = platform::capturer();
+                    if cap.cursor_embedded() {
+                        let _ = out.send_raw(Kind::Control, &qzoj_proto::serialize(&Control::CursorEmbedded));
+                    }
                     let mut enc = Encoder::with_codec(codec, quality);
                     // 副屏区域（None = 整屏）
                     let mut sec: Option<qzoj_proto::SecondaryArea> = None;
@@ -140,27 +157,26 @@ impl Host {
                     let mut next = Instant::now();
                     let mut recv_files = crate::file_transfer::Receiver::new(crate::file_transfer::progress_map());
 
-                    while !stop.load(Ordering::Relaxed) && conn.alive() {
+                    while !stop.load(Ordering::Relaxed) {
                         // 先看有没有控制指令（请求关键帧 / 改画质 / 断开）
                         // 先取空积压报文，再处理：处理过程中可能 spawn 线程、加锁，
                         // 期间新到的报文留在 conn 的队列里，下一帧再取，不会丢。
                         let mut batch: Vec<(Kind, Vec<u8>)> = Vec::new();
-                        while let Some(item) = conn.try_recv() {
+                        while let Ok(item) = other_rx.try_recv() {
                             batch.push(item);
                             if batch.len() >= 64 {
                                 break;
                             }
                         }
+                        let was_key_requested = force_key;
                         for (kind, payload) in batch {
                             dispatch_to_host(
                                 kind,
                                 payload,
                                 &out,
-                                &in_tx2,
                                 &mut force_key,
                                 &mut enc,
                                 &mut sec,
-                                geometry,
                                 &mut recv_files,
                                 &term_for_cap,
                                 &tunnels_for_cap,
@@ -171,11 +187,14 @@ impl Host {
                         // 帧率可被主控端实时调整（Control::VideoPref），每轮重算
                         let frame_gap = Duration::from_millis((1000 / enc.fps.max(10) as u64).max(1));
                         let now = Instant::now();
+                        if force_key && !was_key_requested { next = now; }
                         if now < next {
                             thread::sleep((next - now).min(Duration::from_millis(8)));
                             continue;
                         }
                         next = now + frame_gap;
+                        // Skip before capture so codec references always match what was sent.
+                        if out.capture_backpressured() { continue; }
 
                         let (frame, origin) = match cap.grab() {
                             Ok(f) => match sec {
@@ -195,8 +214,14 @@ impl Host {
                         // 一帧可能要发多个矩形（多脏区），逐块发出去
                         let source = (frame.width, frame.height);
                         let parts = enc.encode(frame, force_key);
+                        if let Some((_, kbps)) = enc.custom {
+                            // A forced IDR or JPEG refresh can exceed one frame's allocation.
+                            // Charge its actual bytes before sampling the next desktop update.
+                            let bytes: usize = parts.iter().map(|p| p.data.len()).sum();
+                            next = next.max(now + Duration::from_secs_f64(bytes as f64 * 0.008 / f64::from(kbps)));
+                        }
                         if let Some(part) = parts.first() {
-                            geometry = FrameGeometry { origin, source, encoded: (part.screen_w, part.screen_h) };
+                            *geometry.lock().unwrap() = FrameGeometry { origin, source, encoded: (part.screen_w, part.screen_h) };
                             force_key = false;
                         }
                         let mut send_failed = false;
@@ -291,6 +316,32 @@ impl Host {
     }
 }
 
+fn route_host_packets(
+    conn: Conn,
+    stop: &AtomicBool,
+    geometry: &Mutex<FrameGeometry>,
+    inputs: &Sender<InputKind>,
+    others: &Sender<(Kind, Vec<u8>)>,
+) {
+    while !stop.load(Ordering::Relaxed) && conn.alive() {
+        match conn.recv_timeout(Duration::from_millis(120)) {
+            Ok((Kind::Input, payload)) => {
+                if let Ok(mut event) = decode::<InputEvent>(&payload) {
+                    if let InputKind::Mouse { x, y, .. } = &mut event.kind {
+                        let g = *geometry.lock().unwrap();
+                        *x = source_coordinate(*x, g.encoded.0, g.source.0, g.origin.0);
+                        *y = source_coordinate(*y, g.encoded.1, g.source.1, g.origin.1);
+                    }
+                    if inputs.send(event.kind).is_err() { break; }
+                }
+            }
+            Ok(packet) => if others.send(packet).is_err() { break; },
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
 /// 被控端：处理一条从主控端发来的报文（输入、控制、文件、终端、转发）。
 ///
 /// 单独抽成函数，而不是留在一个巨型 `match` 里，是为了让采集线程的主循环
@@ -301,39 +352,36 @@ fn dispatch_to_host(
     kind: Kind,
     payload: Vec<u8>,
     out: &super::transport::Outbox,
-    in_tx: &Sender<InputKind>,
     force_key: &mut bool,
     enc: &mut Encoder,
     sec: &mut Option<qzoj_proto::SecondaryArea>,
-    geometry: FrameGeometry,
     recv_files: &mut crate::file_transfer::Receiver,
     term_slot: &Arc<Mutex<Option<crate::term::Terminal>>>,
     tunnels: &Arc<Mutex<std::collections::HashMap<u32, std::net::TcpStream>>>,
     stop: &Arc<AtomicBool>,
 ) {
     match kind {
-        Kind::Input => {
-            if let Ok(mut msg) = decode::<InputEvent>(&payload) {
-                if let InputKind::Mouse { x, y, .. } = &mut msg.kind {
-                    *x = source_coordinate(*x, geometry.encoded.0, geometry.source.0, geometry.origin.0);
-                    *y = source_coordinate(*y, geometry.encoded.1, geometry.source.1, geometry.origin.1);
-                }
-                let _ = in_tx.send(msg.kind);
-            }
-        }
         Kind::Control => {
             if let Ok(c) = decode::<Control>(&payload) {
                 match c {
                     Control::Keyframe => *force_key = true,
                     Control::Quality(q) => {
+                        enc.custom = None;
                         enc.quality = q.min(2);
                         *force_key = true;
                     }
                     Control::VideoPref { quality, fps } => {
+                        enc.custom = None;
                         enc.quality = quality.min(2);
                         // 帧率上限放宽到 60：局域网下 60 帧明显更跟手；
                         // 太低（<10）就没法操作了，下限兜到 10
                         enc.fps = fps.clamp(10, 60) as u32;
+                        *force_key = true;
+                    }
+                    Control::VideoCustom { max_edge, bitrate_kbps, fps } => {
+                        enc.custom = Some((max_edge.clamp(640, 7680), bitrate_kbps.clamp(500, 100_000)));
+                        enc.quality = 2;
+                        enc.fps = u32::from(fps.clamp(10, 60));
                         *force_key = true;
                     }
                     Control::Ping(t) => {
@@ -346,7 +394,7 @@ fn dispatch_to_host(
                         // 差分参考帧是按旧尺寸算的，继续用它做差分会画出错位的方块。
                         let v = a.map(|v| v.sane());
                         *sec = v;
-                        *enc = Encoder::with_codec(enc.codec, enc.quality);
+                        enc.reset();
                         *force_key = true;
                         crate::app::log_line(&format!(
                             "副屏区域：{}",
@@ -356,7 +404,7 @@ fn dispatch_to_host(
                             }
                         ));
                     }
-                    Control::Disconnect | Control::Pong(_) => {}
+                    Control::Disconnect | Control::Pong(_) | Control::CursorEmbedded => {}
                 }
             }
         }
@@ -600,6 +648,7 @@ impl Viewer {
     /// 起一个主控端会话。`conn` 已经建好（P2P 或中继都行）。
     pub fn start(conn: Conn, screen: (u32, u32), codec: u8, stop: Arc<AtomicBool>) -> Viewer {
         let canvas = Arc::new(Mutex::new(Canvas {
+            cursor_embedded: false,
             width: screen.0.max(1),
             height: screen.1.max(1),
             pixels: Vec::new(),
@@ -616,7 +665,7 @@ impl Viewer {
         let sent = conn.sent.clone();
         let recv = conn.recv.clone();
         let out = conn.outbox();
-        let rtt = Arc::new(AtomicU32::new(0));
+        let rtt = Arc::new(AtomicU32::new(u32::MAX));
         let ping_sent = Arc::new(AtomicU64::new(0));
         crate::app::log_line("远程画面接收启动");
 
@@ -695,13 +744,14 @@ impl Viewer {
             let kbps = kbps.clone();
             let mut conn = conn;
             let fps = fps.clone();
-            let recv_bytes = conn.recv.clone();
+            let mut video_bytes = 0u64;
             let ping_sent_rcv = ping_sent.clone();
             let rtt_rcv = rtt.clone();
             thread::Builder::new()
                 .name("qz-view-recv".into())
                 .spawn(move || {
                     let mut got = 0u32;
+                    let mut tiled_refresh = false;
                     let mut last_stat = Instant::now();
                     // 解码器（特别是 H.264）必须一直活着：帧间参考靠它保存上一帧
                     let mut dec = super::videodec::Decoder::new(codec);
@@ -712,31 +762,40 @@ impl Viewer {
                         if stop.load(Ordering::Relaxed) || !conn.alive() {
                             break;
                         }
-                        match conn.try_recv() {
+                        match conn.recv_timeout(Duration::from_millis(50)).ok() {
                             Some((Kind::Video, payload)) => {
                                 let Ok(vf) = decode::<VideoFrame>(&payload) else { continue };
+                                video_bytes += vf.data.len() as u64;
+                                if !valid_video_size(vf.screen_w, vf.screen_h) || vf.w == 0 || vf.h == 0
+                                    || vf.x.checked_add(vf.w).map_or(true, |r| r > vf.screen_w)
+                                    || vf.y.checked_add(vf.h).map_or(true, |b| b > vf.screen_h) { continue; }
                                 // H.264 需要连续喂，解码器要在循环外持住
                                 let Ok(Some(img)) = dec.decode(&vf.data) else { continue };
+                                if img.width < vf.w || img.width > vf.w + 1 || img.height < vf.h || img.height > vf.h + 1 { continue; }
                                 let mut c = canvas.lock().unwrap();
-                                // 尺寸变了（被控端切了分辨率）就重开画布
-                                if c.width != vf.screen_w || c.height != vf.screen_h || c.pixels.is_empty() {
-                                    c.width = vf.screen_w.max(1);
-                                    c.height = vf.screen_h.max(1);
-                                    // 新画布先填成不透明的深色。全 0 就是全透明，
-                                    // 上传到纹理后会跟上一个帧叠在一起，画面拖影。
-                                    let n = (c.width as usize) * (c.height as usize) * 4;
-                                    c.pixels = vec![0u8; n];
-                                    for px in c.pixels.chunks_exact_mut(4) {
-                                        px.copy_from_slice(&[16, 18, 22, 255]);
+                                if vf.x == 0 && vf.y == 0 && (img.width, img.height) == (vf.screen_w, vf.screen_h) {
+                                    c.width = img.width;
+                                    c.height = img.height;
+                                    c.pixels = img.pixels;
+                                } else {
+                                    if c.width != vf.screen_w || c.height != vf.screen_h || c.pixels.is_empty() {
+                                        c.width = vf.screen_w;
+                                        c.height = vf.screen_h;
+                                        c.pixels = [16, 18, 22, 255].repeat((c.width * c.height) as usize);
                                     }
+                                    blit(&mut c, &img, vf.x, vf.y);
                                 }
-                                blit(&mut c, &img, vf.x, vf.y);
+                                if vf.key {
+                                    c.keys += 1;
+                                    tiled_refresh = vf.x == 0 && vf.y == 0 && (vf.w, vf.h) != (vf.screen_w, vf.screen_h);
+                                }
+                                if tiled_refresh && (vf.x + vf.w != vf.screen_w || vf.y + vf.h != vf.screen_h) {
+                                    continue;
+                                }
+                                tiled_refresh = false;
                                 c.version = c.version.wrapping_add(1);
                                 c.at = Instant::now();
                                 c.frames += 1;
-                                if vf.key {
-                                    c.keys += 1;
-                                }
                                 got += 1;
                             }
                             Some((Kind::Bye, _)) => {
@@ -744,9 +803,12 @@ impl Viewer {
                                 break;
                             }
                             Some((Kind::Control, payload)) => {
-                                if let Ok(Control::Pong(t)) = decode::<Control>(&payload) {
+                                let control = decode::<Control>(&payload);
+                                if matches!(control, Ok(Control::CursorEmbedded)) {
+                                    canvas.lock().unwrap().cursor_embedded = true;
+                                } else if let Ok(Control::Pong(t)) = control {
                                     let sent_at = ping_sent_rcv.load(Ordering::Relaxed);
-                                    if sent_at == t {
+                                    if t <= sent_at && sent_at - t < 30_000 {
                                         let d = now_millis().saturating_sub(t);
                                         rtt_rcv.store(d.min(u32::MAX as u64) as u32, Ordering::Relaxed);
                                     }
@@ -781,14 +843,14 @@ impl Viewer {
                                     let _ = tools_tx.send((k, payload));
                                 }
                             }
-                            None => thread::sleep(Duration::from_millis(2)),
+                            None => {}
                         }
                         // 每秒统计一次
                         let el = last_stat.elapsed();
                         if el >= Duration::from_secs(1) {
                             let f = got as f32 / el.as_secs_f32();
                             fps.store((f * 10.0) as u32, Ordering::Relaxed);
-                            let bytes = recv_bytes.take();
+                            let bytes = std::mem::take(&mut video_bytes);
                             kbps.store(((bytes as f64 * 8.0) / el.as_secs_f64() / 1000.0) as u32, Ordering::Relaxed);
                             got = 0;
                             last_stat = Instant::now();
@@ -866,8 +928,9 @@ impl Viewer {
     }
 
     /// 当前链路延迟（毫秒）
-    pub fn rtt_ms(&self) -> u32 {
-        self.rtt.load(Ordering::Relaxed)
+    pub fn rtt_ms(&self) -> Option<u32> {
+        let value = self.rtt.load(Ordering::Relaxed);
+        (value != u32::MAX).then_some(value)
     }
 
     /// 取画布副本（只有版本变了才需要调用方重传纹理）
@@ -886,6 +949,10 @@ impl Viewer {
     /// 直接读画布，不拷贝。用完要尽快放手（持锁期间别做重活）
     pub fn with_canvas<R>(&self, f: impl FnOnce(&Canvas) -> R) -> Option<R> {
         self.canvas.lock().ok().map(|c| f(&c))
+    }
+
+    pub fn video_bitrate_kbps(&self) -> u64 {
+        self.kbps.load(Ordering::Relaxed) as u64
     }
 
     pub fn stats(&self) -> ViewerStats {
@@ -1153,10 +1220,8 @@ pub fn is_private(addr: &str) -> bool {
 
 /// Unix 毫秒时间戳（Ping/Pong 用）
 fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 /* ==========================================================================
@@ -1254,6 +1319,121 @@ mod session_e2e_tests {
         (Conn::adopt(c, Path::Lan), Conn::adopt(s, Path::Lan))
     }
 
+    #[test]
+    fn drag_reaches_injector_queue_with_stalled_video_receiver() {
+        use std::io::Write;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_nodelay(true).unwrap();
+        let host = Conn::adopt(listener.accept().unwrap().0, Path::Lan);
+        let out = host.outbox();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (inputs, events) = mpsc::channel();
+        let (others, _commands) = mpsc::channel();
+        let worker_stop = stop.clone();
+        let worker = thread::spawn(move || {
+            let screen = (1920, 1080);
+            let geometry = Mutex::new(FrameGeometry { origin: (0, 0), source: screen, encoded: screen });
+            route_host_packets(host, &worker_stop, &geometry, &inputs, &others);
+        });
+        // No peer reads: saturate the actual TCP send buffer before sending the drag.
+        let video = vec![0; 128 * 1024];
+        let mut sent = 0;
+        for _ in 0..1024 {
+            if !out.capture_backpressured() {
+                out.send_raw(Kind::Video, &video).unwrap();
+                sent += 1;
+            } else {
+                thread::sleep(Duration::from_millis(10));
+                if out.capture_backpressured() { break; }
+            }
+        }
+        assert!(out.capture_backpressured());
+        let mut delays = Vec::new();
+        let drag_start = Instant::now();
+        for x in 0..242 {
+            let action = match x {
+                0 => MouseKind::Down(MouseButton::Left),
+                241 => MouseKind::Up(MouseButton::Left),
+                _ => MouseKind::Move,
+            };
+            let packet = Msg::Input(InputEvent { kind: InputKind::Mouse { x, y: 10, action } }).encode().unwrap();
+            let start = Instant::now();
+            peer.write_all(&packet).unwrap();
+            let event = events.recv_timeout(Duration::from_secs(2)).unwrap();
+            delays.push(start.elapsed().as_micros());
+            match event {
+                InputKind::Mouse { x: rx, y: 10, action: received } => {
+                    assert_eq!(rx, x);
+                    assert_eq!(std::mem::discriminant(&received), std::mem::discriminant(&action));
+                }
+                other => panic!("unexpected drag event {other:?}"),
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+        assert!(out.capture_backpressured());
+        delays.sort_unstable();
+        eprintln!("stalled TCP drag: samples={} video_packets={} video_packet_KiB=128 duration_ms={} p50_us={} p95_us={} max_us={}",
+            delays.len(), sent, drag_start.elapsed().as_millis(), delays[120], delays[229], delays[241]);
+        stop.store(true, Ordering::Relaxed);
+        drop(peer);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "manual desktop capture and encode timing"]
+    fn measure_desktop_h264_capture_encode() {
+        let mut cap = crate::platform::capturer();
+        let mut enc = Encoder::with_codec(CODEC_H264, 1);
+        let mut grabs = Vec::new();
+        let mut encodes = Vec::new();
+        let mut emitted = 0;
+        for seq in 0..30 {
+            let start = Instant::now();
+            let mut frame = cap.grab().unwrap();
+            grabs.push(start.elapsed().as_micros());
+            // Keep encoding active on an idle captured desktop with a small drag marker.
+            let side = 32usize.min(frame.width as usize).min(frame.height as usize);
+            let x = (seq * 8) % (frame.width as usize - side + 1);
+            for row in 0..side {
+                let begin = (row * frame.width as usize + x) * 4;
+                frame.pixels[begin..begin + side * 4].fill(if seq % 2 == 0 { 255 } else { 64 });
+            }
+            let start = Instant::now();
+            let parts = enc.encode(frame, seq == 0);
+            encodes.push(start.elapsed().as_micros());
+            assert!(parts.iter().all(|part| part.data.starts_with(&[0, 0, 0, 1]) || part.data.starts_with(&[0, 0, 1])));
+            emitted += parts.len();
+        }
+        assert_eq!(emitted, 30);
+        grabs.sort_unstable();
+        encodes.sort_unstable();
+        eprintln!("H264 balanced: backend={} screen={:?} samples=30 emitted={} capture_p50_us={} capture_p95_us={} encode_p50_us={} encode_p95_us={}",
+            cap.backend(), cap.size(), emitted, grabs[14], grabs[28], encodes[14], encodes[28]);
+    }
+
+    #[test]
+    fn cursor_only_motion_refreshes_old_and_new_positions() {
+        let frame = |x: usize, y: usize| {
+            let mut pixels = vec![0; 128 * 96 * 4];
+            for row in y..y+8 {
+                let start = 4 * (row * 128 + x);
+                pixels[start..start+8*4].fill(255);
+            }
+            crate::platform::RawFrame { width: 128, height: 96, pixels }
+        };
+        for codec in [qzoj_proto::CODEC_JPEG, qzoj_proto::CODEC_H264] {
+            let mut enc = Encoder::with_codec(codec, 2);
+            assert!(!enc.encode(frame(17, 16), true).is_empty());
+            assert!(enc.encode(frame(17, 16), false).is_empty());
+            let updates = enc.encode(frame(96, 64), false);
+            for (x, y) in [(17, 16), (96, 64)] {
+                assert!(updates.iter().any(|r| r.x <= x && x < r.x+r.w && r.y <= y && y < r.y+r.h));
+            }
+            assert!(enc.encode(frame(96, 64), false).is_empty());
+        }
+    }
+
     /// 跑一遍完整链路：真实抓屏 → 编码 → 传输 → 解码 → 画布。
     /// `codec` 决定走 JPEG 还是 H.264，两条都要过。
     fn run_e2e(codec: u8) {
@@ -1304,6 +1484,8 @@ mod session_e2e_tests {
         assert!(frames > 0, "10 秒内一帧画面都没收到");
         let (w, h) = viewer.with_canvas(|c| (c.width, c.height)).unwrap();
         assert_eq!((w, h), screen);
+        #[cfg(windows)]
+        assert_eq!(viewer.with_canvas(|c| c.cursor_embedded), Some(true));
         let has_pixels = viewer.with_canvas(|c| c.pixels.len()).unwrap_or(0);
         assert_eq!(has_pixels, (w * h * 4) as usize, "画布尺寸与像素缓冲区不一致");
     }

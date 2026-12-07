@@ -143,6 +143,8 @@ pub enum Active {
         texture: Option<egui::TextureHandle>,
         /// 上次贴图的画面版本，没变就不重复上传
         uploaded: u64,
+        /// 当前显示纹理对应的远端像素尺寸，独立于本机显卡的纹理上限。
+        source_size: (u32, u32),
         /// 会话建立时刻。首帧超时判定要用：连上了却一直没画面＝假连接。
         opened_at: Instant,
         /// 这条链路是不是直连。直连没画面要自动切中继，中继没画面只能报错。
@@ -287,11 +289,11 @@ impl NetTask {
         }
     }
 
-    /// 无信令直连：地址必须是 IP:port，密码仍走数据通道握手校验。
+    /// 无信令直连：用户输入主机名或 IP 以及端口，密码仍走数据通道握手校验。
     pub fn begin_lan_connect(&mut self, st: &mut State, addr: &str, name: &str, pwd: String) {
         let addr = addr.trim().to_string();
-        if !transport::is_ip_port(&addr) {
-            st.phase = Some(ConnectPhase::Failed("局域网地址格式应为 IP:端口，例如 192.168.1.24:21118".into()));
+        if qzoj_proto::endpoint::parse(&addr, None).is_none() {
+            st.phase = Some(ConnectPhase::Failed("直连地址须填写主机名或 IP 及端口，例如 desktop:21118".into()));
             return;
         }
         let session_id = new_session_id();
@@ -313,7 +315,7 @@ impl NetTask {
         std::thread::Builder::new()
             .name("qz-lan-connect".into())
             .spawn(move || {
-                let r = crate::net::session::try_direct(&[addr], session_id, &pwd, &my_name)
+                let r = crate::net::session::try_direct(&qzoj_proto::endpoint::resolve_direct(&addr), session_id, &pwd, &my_name)
                     .map(|(conn, screen, codec, _)| (conn, screen, codec))
                     .ok_or_else(|| "局域网直连失败，请确认对方已打开且密码正确".to_string());
                 let _ = tx.send(r);
@@ -772,21 +774,16 @@ impl NetTask {
         let mut tunnel_in: Vec<TunnelMsg> = Vec::new();
         let Some(active) = self.active.as_mut() else { return };
         match active {
-            Active::Viewing { viewer, texture, uploaded, opened_at, via_direct, .. } => {
+            Active::Viewing { viewer, texture, uploaded, source_size, opened_at, via_direct, .. } => {
                 let stats = viewer.stats();
                 let ver = viewer.version();
                 if ver != *uploaded {
                     if let Some((v, w, h, px)) = viewer.snapshot() {
                         // 换画布尺寸时必须重建纹理：set() 不会改纹理大小，
                         // 分辨率一变，新帧会被按旧尺寸裁剪，画面就成了拖影。
-                        let need_new = match texture {
-                            Some(t) => t.size() != [w as usize, h as usize],
-                            None => true,
-                        };
-                        let img = egui::ColorImage::from_rgba_unmultiplied(
-                            [w as usize, h as usize],
-                            &px,
-                        );
+                        let limit = ctx.input(|i| i.max_texture_side);
+                        let img = display_image(&px, w as usize, h as usize, limit);
+                        let need_new = texture.as_ref().map(|t| t.size()) != Some(img.size);
                         match texture {
                             Some(t) if !need_new => t.set(img, egui::TextureOptions::LINEAR),
                             _ => {
@@ -797,6 +794,7 @@ impl NetTask {
                                 ))
                             }
                         }
+                        *source_size = (w, h);
                         *uploaded = v;
                     }
                 }
@@ -917,7 +915,7 @@ impl NetTask {
     /// 用户点了"连接"，把动作推进到 `Connecting`
     pub fn begin_connect(&mut self, st: &mut State, id: &str, name: &str, pwd: String) {
         // 局域网设备列表直接把 IP:端口 当 id。没有信令也能走这条分支。
-        if transport::is_ip_port(id) {
+        if qzoj_proto::endpoint::parse(id, None).is_some() {
             self.begin_lan_connect(st, id, name, pwd);
             return;
         }
@@ -1229,6 +1227,7 @@ impl NetTask {
             stop,
             texture: None,
             uploaded: u64::MAX,
+            source_size: (0, 0),
             opened_at: Instant::now(),
             via_direct: path != transport::Path::Relay,
         });
@@ -1551,6 +1550,46 @@ impl NetTask {
         // 后台的握手/拨号线程可能还在跑，句柄先扔掉，结果到了也没人认领
         self.host_hs_rx = None;
         self.connect_rx = None;
+    }
+}
+
+/// 老显卡可能只能上传 2048/4096 边长的纹理。只缩放显示副本，保留解码画布与输入坐标。
+fn display_image(rgba: &[u8], width: usize, height: usize, limit: usize) -> egui::ColorImage {
+    let longest = width.max(height);
+    let limit = limit.max(1);
+    if longest <= limit {
+        return egui::ColorImage::from_rgba_unmultiplied([width, height], rgba);
+    }
+    let scaled = |n: usize| ((n * limit + longest / 2) / longest).max(1);
+    let (w, h) = (scaled(width), scaled(height));
+    let columns: Vec<usize> = (0..w).map(|x| ((2 * x + 1) * width / (2 * w)) * 4).collect();
+    let mut pixels = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let src_y = (2 * y + 1) * height / (2 * h);
+        let row = &rgba[src_y * width * 4..(src_y + 1) * width * 4];
+        for &x in &columns {
+            pixels.push(egui::Color32::from_rgba_unmultiplied(row[x], row[x + 1], row[x + 2], row[x + 3]));
+        }
+    }
+    egui::ColorImage { size: [w, h], pixels }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    #[test]
+    fn texture_limit_samples_the_whole_remote_canvas_in_both_orientations() {
+        let rgba: Vec<u8> = (0..32).flat_map(|n| [n, 0, 0, 255]).collect();
+        let wide = display_image(&rgba, 8, 4, 4);
+        assert_eq!(wide.size, [4, 2]);
+        assert_eq!(wide.pixels[0].r(), 9);
+        assert_eq!(wide.pixels[7].r(), 31);
+        let tall = display_image(&rgba, 4, 8, 4);
+        assert_eq!(tall.size, [2, 4]);
+        assert_eq!(tall.pixels[7].r(), 31);
+        assert_eq!(display_image(&rgba, 8, 4, 8).pixels[1].r(), 1);
+        assert_eq!(display_image(&rgba, 32, 1, 4).size, [4, 1]);
     }
 }
 

@@ -40,6 +40,7 @@ pub fn crop(f: RawFrame, a: qzoj_proto::SecondaryArea) -> RawFrame {
 }
 
 pub trait Capturer: Send {
+    fn cursor_embedded(&self) -> bool { false }
     /// 抓一帧。失败一般不致命（比如显示器刚切换），返回 Err 让调用方退避重试
     fn grab(&mut self) -> Result<RawFrame, String>;
     /// 屏幕当前尺寸，不必抓全帧
@@ -382,9 +383,7 @@ mod tests {
 
     #[test]
     fn injector_builds_on_this_platform() {
-        // 注入失败也不该 panic，返回 Err 就行
-        let mut inj = injector();
-        let _ = inj.inject(&InputKind::Mouse { x: 5, y: 5, action: qzoj_proto::MouseKind::Move });
-        eprintln!("注入后端：{}", inj.backend());
+        // 自动测试可能运行在交互桌面，检查实际后端初始化即可。
+        assert!(!injector().backend().is_empty());
     }
 }

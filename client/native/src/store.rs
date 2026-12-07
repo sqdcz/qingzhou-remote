@@ -102,11 +102,18 @@ pub fn save_minimize_to_tray(on: bool) {
     let _ = std::fs::write(data_dir().join("minimize_to_tray.txt"), if on { "1" } else { "0" });
 }
 
+pub fn signal_endpoint(input: &str) -> Option<String> {
+    let (official, official_port) = crate::net::DEFAULT_SIGNAL.rsplit_once(':')?;
+    let default_port = if input.trim() == official { official_port.parse().ok()? } else { 21116 };
+    let (host, port) = qzoj_proto::endpoint::parse(input, Some(default_port))?;
+    Some(format!("{host}:{port}"))
+}
+
 /// 读取信令服务器地址。没配过时返回 None，由调用方用默认值。
 pub fn load_server_addr() -> Option<String> {
     let text = std::fs::read_to_string(data_dir().join("server_addr.txt")).ok()?;
     let s = text.trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
+    if s.is_empty() { None } else { signal_endpoint(&s).or(Some(s)) }
 }
 
 /// Older versions stored just the active endpoint. Keep it available in the custom editor.
@@ -203,16 +210,16 @@ pub struct Usage {
 }
 
 /// 极简 HTTP GET。连不上就返回 None，不阻塞界面太久（1.5s 超时）。
-pub fn fetch_usage(api_host: &str, id: &str) -> Option<Usage> {
+pub fn fetch_usage(signal_addr: &str, id: &str) -> Option<Usage> {
     use std::io::{Read, Write};
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
 
-    let addr = if api_host.contains(':') { api_host.to_string() } else { format!("{api_host}:8080") };
-    let mut s = TcpStream::connect_timeout(
-        &addr.to_socket_addrs().ok()?.next()?,
-        Duration::from_millis(1200),
-    ).ok()?;
+    let (host, _) = qzoj_proto::endpoint::parse(signal_addr, Some(21116))?;
+    let addr = format!("{host}:8080");
+    let mut s = addr.to_socket_addrs().ok()?.find_map(|a| {
+        TcpStream::connect_timeout(&a, Duration::from_millis(1200)).ok()
+    })?;
     s.set_read_timeout(Some(Duration::from_millis(1500))).ok()?;
     s.set_write_timeout(Some(Duration::from_millis(1500))).ok()?;
     let req = format!("GET /api/client/usage?id={id} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");

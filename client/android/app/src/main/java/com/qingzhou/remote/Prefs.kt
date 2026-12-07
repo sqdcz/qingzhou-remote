@@ -55,6 +55,16 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("quality", 1).coerceIn(0, 2)
         set(v) = sp.edit().putInt("quality", v.coerceIn(0, 2)).apply()
 
+    var customVideo: Boolean
+        get() = sp.getBoolean("custom_video", false)
+        set(v) = sp.edit().putBoolean("custom_video", v).apply()
+    var maxEdge: Int
+        get() = sp.getInt("max_edge", 1920)
+        set(v) = sp.edit().putInt("max_edge", v).apply()
+    var bitrate: Int
+        get() = sp.getInt("bitrate_kbps", 8000)
+        set(v) = sp.edit().putInt("bitrate_kbps", v).apply()
+
     /** 目标帧率：30 或 60。局域网下 60 明显更跟手，跨网建议留 30 */
     var fps: Int
         get() = sp.getInt("fps", 30).let { if (it >= 60) 60 else 30 }

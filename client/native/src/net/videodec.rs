@@ -45,10 +45,14 @@ impl Decoder {
 
     /// 解一帧。返回 `Ok(None)` 表示这一包还没凑成一帧（H.264 会缓冲）。
     pub fn decode(&mut self, data: &[u8]) -> Result<Option<Decoded>, String> {
+        if data.starts_with(&[0xff, 0xd8]) {
+            return jpegdec::decode(data).map(Some);
+        }
         if let Some(d) = self.h264.as_mut() {
             let yuv = d.decode(data).map_err(|e| format!("H.264 解码失败：{e}"))?;
             let Some(yuv) = yuv else { return Ok(None) };
             let (w, h) = yuv.dimensions();
+            if !qzoj_proto::valid_video_size(w as u32, h as u32) { return Err("H.264 尺寸越界".into()); }
             let mut pixels = vec![0u8; w * h * 4];
             // openh264 0.6 的 read_rgb8 输出 BT.601 视频范围，write_rgba8
             // 却按全范围转换；直接调用会把 RGB 黑白压成约 16..235。

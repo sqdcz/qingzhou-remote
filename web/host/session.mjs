@@ -1,12 +1,15 @@
 import { FrameStream, JPEG, Kind, Reader, WEB, Writer, frame, sessionSecrets, trimPassword } from '../viewer/protocol.mjs';
 
+import { presets } from '../viewer/quality.mjs';
+
 const INCOMING = 7;
 const ANSWER = 8;
 const HOST_NAME = '轻舟网页共享';
 const CONSENT_TIMEOUT = 50_000;
 const CONNECT_TIMEOUT = 20_000;
 const MAX_BUFFER_BYTES = 256 * 1024;
-const MAX_JPEG_BYTES = 512 * 1024;
+const MAX_JPEG_BYTES = 15 * 1024 * 1024;
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
 function credentials() {
   const number = new Uint32Array(1);
@@ -38,15 +41,30 @@ export class HostSession {
   #request;
   #choosing = false;
   #state = 'offline';
+  #localQuality = presets[1];
   #id;
   #password;
 
-  constructor({ address, selectDisplay, capture, changed, Socket = WebSocket }) {
+  constructor({ address, selectDisplay, capture, changed, sent, Socket = WebSocket }) {
     this.address = address;
     this.selectDisplay = selectDisplay;
     this.capture = capture;
     this.changed = changed;
+    this.sent = sent;
     this.Socket = Socket;
+  }
+
+  setQuality(settings) {
+    this.#localQuality = settings;
+    if (this.#request) this.#applyQuality(this.#request, settings);
+  }
+
+  #applyQuality(request, settings) {
+    request.settings = settings;
+    if (request.frameTimer) {
+      clearTimeout(request.frameTimer);
+      request.frameTimer = setTimeout(() => void this.#sendVideo(request), 0);
+    }
   }
 
   start() {
@@ -269,7 +287,7 @@ export class HostSession {
       return;
     }
     const peer = name.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, '').trim().slice(0, 64);
-    const request = { id, peer: peer ? peer + '（' + from + '）' : from, seq: 0 };
+    const request = { id, peer: peer ? peer + '（' + from + '）' : from, seq: 0, settings: this.#localQuality };
     this.#request = request;
     this.#arm(request, CONSENT_TIMEOUT, '确认超时，已拒绝本次请求。');
     this.#show('pending', '收到观看请求，请在本页选择允许或拒绝。');
@@ -319,7 +337,7 @@ export class HostSession {
     reader.u32();
     const codecs = reader.u8();
     reader.end();
-    const { width, height } = this.capture.size();
+    const { width, height } = this.capture.size(request.settings);
     const ok = session === request.id && matchesDigest(digest, request.digest) &&
       (codecs & JPEG) !== 0 && width > 0 && height > 0 && request.track.readyState === 'live';
     request.digest.fill(0);
@@ -333,6 +351,9 @@ export class HostSession {
     }
     clearTimeout(request.timeout);
     this.#show('streaming', '正在向对方共享所选画面。');
+    if (request.track.getSettings?.().cursor === 'always') {
+      this.#send(this.#relay, Kind.Control, request.cipher.encrypt(new Writer().u32(10).finish()));
+    }
     void this.#sendVideo(request);
   }
 
@@ -347,20 +368,33 @@ export class HostSession {
       if (this.#relay.bufferedAmount < MAX_BUFFER_BYTES) {
         this.#send(this.#relay, Kind.Control, request.cipher.encrypt(new Writer().u32(4).u64(stamp).finish()));
       }
+    } else if (command === 1 || command === 8) {
+      const preset = presets[Math.min(2, reader.u8())];
+      const fps = command === 8 ? clamp(reader.u8(), 10, 60) : request.settings.fps;
+      reader.end();
+      this.#applyQuality(request, { ...preset, fps });
+    } else if (command === 9) {
+      const maxEdge = clamp(reader.u16(), 640, 7680);
+      const bitrate = clamp(reader.u32(), 500, 100000);
+      const fps = clamp(reader.u8(), 10, 60);
+      reader.end();
+      this.#applyQuality(request, { quality: 2, maxEdge, bitrate, fps });
     }
-    // Every video frame is a keyframe. Input and any capture-changing commands have no effect.
   }
 
   async #sendVideo(request) {
     const relay = this.#relay;
     if (this.#request !== request) return;
+    request.frameTimer = undefined;
+    const started = performance.now();
+    let bytesSent = 0;
     if (request.track.readyState !== 'live') {
       this.endShare('画面采集已结束。');
       return;
     }
     try {
       if (!request.track.muted && relay.readyState === this.Socket.OPEN && relay.bufferedAmount < MAX_BUFFER_BYTES) {
-        const image = await this.capture.jpeg();
+        const image = await this.capture.jpeg(request.settings);
         if (this.#request !== request) return;
         if (image && image.bytes.length <= MAX_JPEG_BYTES && !request.track.muted &&
             request.track.readyState === 'live' && relay.bufferedAmount < MAX_BUFFER_BYTES) {
@@ -369,9 +403,13 @@ export class HostSession {
           const payload = new Writer().u32(request.seq).u32(0).u32(0)
             .u32(width).u32(height).u32(width).u32(height).u64(bytes.length).bytes(bytes).bool(true).finish();
           this.#send(relay, Kind.Video, request.cipher.encrypt(payload));
+          bytesSent = payload.length + 29;
+          this.sent?.(bytesSent, width, height);
         }
       }
-      request.frameTimer = setTimeout(() => void this.#sendVideo(request), 125);
+      const { fps, bitrate } = request.settings;
+      const interval = Math.max(1000 / fps, bytesSent * 8 / bitrate);
+      request.frameTimer = setTimeout(() => void this.#sendVideo(request), Math.max(0, interval - (performance.now() - started)));
     } catch {
       if (this.#request === request) this.endShare('画面编码或发送失败，已停止共享。');
     }

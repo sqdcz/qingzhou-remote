@@ -24,13 +24,15 @@ pub struct Encoder {
     pub codec: u8,
     /// 目标帧率。抓屏循环按它算间隔，主控端可以实时调
     pub fps: u32,
+    /// Explicit longest edge and video kbps requested by a beta.8 viewer.
+    pub custom: Option<(u16, u32)>,
     /// H.264 编码器（懒创建：切到 H.264 才付这份开销）
     h264: Option<H264Enc>,
 }
 
 impl Encoder {
     pub fn with_codec(codec: u8, quality: u8) -> Self {
-        Self { prev: None, seq: 0, quality, codec, fps: 30, h264: None }
+        Self { prev: None, seq: 0, quality, codec, fps: 30, custom: None, h264: None }
     }
 
     /// 尺寸变了就扔掉参考帧，下次一定发关键帧
@@ -46,23 +48,28 @@ impl Encoder {
     ///   静态画面几乎不花钱。所以不再切脏区，但会先比一遍内存，
     ///   完全相同就干脆不编码也不发。
     pub fn encode(&mut self, frame: RawFrame, force_key: bool) -> Vec<VideoFrame> {
-        // 分辨率是三档画质的一部分，而不只是码率：
-        //   流畅 = 最长边 1280（16:9 即 720p）
-        //   均衡 = 最长边 1920（16:9 即 1080p）
-        //   清晰 = 被控端原屏
-        let max_w = match self.quality {
-            0 => 1280,
-            1 => 1920,
-            _ => u32::MAX,
-        };
-        let frame = if frame.width > max_w {
-            downscale_rgba(frame, max_w)
-        } else {
-            frame
-        };
-        if self.codec == CODEC_H264 {
+        let (w, h) = (frame.width, frame.height);
+        if w == 0 || h == 0 || u64::from(w) * u64::from(h) != (frame.pixels.len() / 4) as u64 {
+            return Vec::new();
+        }
+        let edge = self.custom.map(|(edge, _)| u32::from(edge)).unwrap_or(match self.quality {
+            0 => 1280, 1 => 1920, _ => qzoj_proto::VIDEO_MAX_EDGE,
+        });
+        let mut scale = (edge as f64 / w.max(h) as f64).min(
+            (qzoj_proto::VIDEO_MAX_PIXELS as f64 / (w as f64 * h as f64)).sqrt());
+        if self.custom.is_none() {
+            // beta.7 peers expect one codec and a single complete keyframe.
+            scale = scale.min(3840.0 / w.max(h) as f64).min(2160.0 / w.min(h) as f64);
+        }
+        let frame = if scale < 1.0 {
+            resize_rgba(frame, ((w as f64 * scale) as usize).max(2) & !1,
+                        ((h as f64 * scale) as usize).max(2) & !1)
+        } else { frame };
+        if self.codec == CODEC_H264 && frame.width.max(frame.height) <= 3840 && frame.width.min(frame.height) <= 2160 {
             return self.encode_h264(frame, force_key);
         }
+        // OpenH264 level 5.2 stops at 4K. Custom-capable peers also decode JPEG rectangles.
+        let force_key = self.h264.take().is_some() || force_key;
 
         let (sw, sh) = (frame.width, frame.height);
         let key = force_key || self.prev.is_none();
@@ -77,9 +84,10 @@ impl Encoder {
                         return Vec::new();
                     }
                     Some(rects) => {
+                        self.prev = None;
                         let out: Vec<VideoFrame> = rects
                             .iter()
-                            .map(|&(x, y, w, h)| self.finish(&frame, x, y, w, h, false))
+                            .flat_map(|&(x, y, w, h)| self.jpeg_tiles(&frame, x, y, w, h, false))
                             .collect();
                         self.prev = Some(frame);
                         return out;
@@ -89,9 +97,10 @@ impl Encoder {
             // 尺寸变了：整屏重发关键帧
         }
 
-        let vf = self.finish(&frame, 0, 0, sw, sh, true);
+        self.prev = None;
+        let tiles = self.jpeg_tiles(&frame, 0, 0, sw, sh, true);
         self.prev = Some(frame);
-        vec![vf]
+        tiles
     }
 
     fn encode_h264(&mut self, frame: RawFrame, force_key: bool) -> Vec<VideoFrame> {
@@ -99,8 +108,9 @@ impl Encoder {
 
         let pw = (sw as usize + 1) & !1;
         let ph = (sh as usize + 1) & !1;
-        let rebuild = self.h264.as_ref().map(|h| (h.w, h.h, h.quality, h.fps))
-            != Some((pw, ph, self.quality, self.fps));
+        let bitrate = self.custom.map(|(_, kbps)| kbps * 1000).unwrap_or_else(|| bitrate_for(self.quality, pw, ph));
+        let rebuild = self.h264.as_ref().map(|h| (h.w, h.h, h.quality, h.fps, h.bitrate))
+            != Some((pw, ph, self.quality, self.fps, bitrate));
         let key = force_key || rebuild || self.prev.is_none();
 
         // 新编码器需要先发送关键帧，即使画面没有变化。
@@ -113,8 +123,13 @@ impl Encoder {
         }
 
         if rebuild {
-            match H264Enc::new(pw, ph, self.quality, self.fps) {
+            self.h264 = None;
+            match H264Enc::new(pw, ph, self.quality, self.fps, bitrate, self.custom.is_some()) {
                 Ok(h) => self.h264 = Some(h),
+                Err(e) if self.custom.is_none() => {
+                    crate::app::log_line(&format!("H.264 编码器启动失败：{e}"));
+                    return Vec::new();
+                }
                 Err(e) => {
                     // 编码器起不来（内存不足等）就退回 JPEG，别让会话直接黑掉
                     crate::app::log_line(&format!("H.264 编码器启动失败（{e}），本帧退回 JPEG"));
@@ -125,8 +140,6 @@ impl Encoder {
         }
         let enc = self.h264.as_mut().expect("上面刚确保有编码器");
 
-        self.seq = self.seq.wrapping_add(1);
-        let seq = self.seq;
         let data = match enc.push(&frame.pixels, sw as usize, sh as usize, key) {
             Ok(d) => d,
             Err(e) => {
@@ -135,12 +148,13 @@ impl Encoder {
             }
         };
         if data.is_empty() {
-            self.prev = None;
+            if key { self.prev = None; }
             return Vec::new();
         }
         self.prev = Some(frame);
+        self.seq = self.seq.wrapping_add(1);
         vec![VideoFrame {
-            seq,
+            seq: self.seq,
             x: 0,
             y: 0,
             w: sw,
@@ -150,6 +164,22 @@ impl Encoder {
             data,
             key,
         }]
+    }
+
+    fn jpeg_tiles(&mut self, frame: &RawFrame, x: u32, y: u32, w: u32, h: u32, key: bool) -> Vec<VideoFrame> {
+        // Keep beta.7 keyframes whole; newer peers can rebuild larger canvases in strips.
+        if self.custom.is_none() || u64::from(w) * u64::from(h) <= 2048 * 1080 {
+            return vec![self.finish(frame, x, y, w, h, key)];
+        }
+        let key = key || (x == 0 && y == 0 && w == frame.width && h == frame.height);
+        let mut tiles = Vec::new();
+        for dy in (0..h).step_by(1080) {
+            for dx in (0..w).step_by(2048) {
+                tiles.push(self.finish(frame, x + dx, y + dy, (w - dx).min(2048),
+                    (h - dy).min(1080), key && dx == 0 && dy == 0));
+            }
+        }
+        tiles
     }
 
     fn finish(&mut self, frame: &RawFrame, x: u32, y: u32, w: u32, h: u32, key: bool) -> VideoFrame {
@@ -249,11 +279,17 @@ fn dirty_rects(a: &[u8], b: &[u8], w: u32, h: u32) -> Option<Vec<(u32, u32, u32,
 
 /// 按最大宽度等比降采样，宽高补齐到偶数（H.264 色度采样要求）。
 /// 缩小超过两倍时按面积加权，较小的缩放沿用双线性采样。
+#[cfg(test)]
 fn downscale_rgba(src: RawFrame, max_w: u32) -> RawFrame {
     let sw = src.width as usize;
     let sh = src.height as usize;
     let dw = (max_w as usize).max(2) & !1;
     let dh = ((sh as f64 * dw as f64 / sw as f64).round() as usize).max(2) & !1;
+    resize_rgba(src, dw, dh)
+}
+
+fn resize_rgba(src: RawFrame, dw: usize, dh: usize) -> RawFrame {
+    let (sw, sh) = (src.width as usize, src.height as usize);
     let mut out = vec![0u8; dw * dh * 4];
     // At reductions beyond 2:1, a bilinear sample skips whole rows/columns.
     // Integrate each source pixel's overlap with the destination footprint.
@@ -341,23 +377,23 @@ struct H264Enc {
     h: usize,
     quality: u8,
     fps: u32,
+    bitrate: u32,
     /// RGBA → RGB 的复用缓冲，别每帧都分配几兆
     rgb: Vec<u8>,
     yuv: openh264::formats::YUVBuffer,
 }
 
 impl H264Enc {
-    fn new(w: usize, h: usize, quality: u8, fps: u32) -> Result<Self, String> {
+    fn new(w: usize, h: usize, quality: u8, fps: u32, bitrate: u32, rate_limited: bool) -> Result<Self, String> {
         use openh264::encoder::{Encoder, EncoderConfig};
         use openh264::OpenH264API;
 
         let cfg = EncoderConfig::new()
-            .set_bitrate_bps(bitrate_for(quality, w, h))
+            .rate_control_mode(openh264::encoder::RateControlMode::Bitrate)
+            .set_bitrate_bps(bitrate)
             .max_frame_rate(fps as f32)
-            // 必须关掉库的跳帧：它为了凑码率会把帧丢掉，连**关键帧**也丢，
-            // 结果主控端拿到一串没有参考帧的 P 帧，画面全黑（真机实测踩到过）。
-            // 代价是 OpenH264 会打一条"码率无法控制"的警告，可以接受。
-            .enable_skip_frame(false);
+            // Custom rate control may skip predicted frames. Preserve legacy preset behaviour.
+            .enable_skip_frame(rate_limited);
         let enc = Encoder::with_api_config(OpenH264API::from_source(), cfg)
             .map_err(|e| format!("创建编码器失败：{e}"))?;
         Ok(Self {
@@ -366,6 +402,7 @@ impl H264Enc {
             h,
             quality,
             fps,
+            bitrate,
             rgb: vec![0u8; w * h * 3],
             yuv: openh264::formats::YUVBuffer::new(w, h),
         })
@@ -375,14 +412,16 @@ impl H264Enc {
     fn push(&mut self, rgba: &[u8], sw: usize, sh: usize, keyframe: bool) -> Result<Vec<u8>, String> {
         use openh264::formats::RgbSliceU8;
 
-        // 复制边缘像素填充偶数尺寸，避免色度采样将黑色混进最后一列。
-        for y in 0..self.h {
-            let src_row = y.min(sh.saturating_sub(1)) * sw;
-            let dst_row = y * self.w;
-            for x in 0..self.w {
-                let d = (dst_row + x) * 3;
-                let s = (src_row + x.min(sw - 1)) * 4;
-                self.rgb[d..d + 3].copy_from_slice(&rgba[s..s + 3]);
+        // Common even-sized frames only need a linear packing pass. Replicate the
+        // last pixel or row only when chroma sampling requires padding.
+        for (row, dst) in self.rgb.chunks_exact_mut(self.w * 3).enumerate() {
+            let offset = row.min(sh - 1) * sw * 4;
+            let src = &rgba[offset..offset + sw * 4];
+            for (rgb, pixel) in dst.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+                rgb.copy_from_slice(&pixel[..3]);
+            }
+            if sw != self.w {
+                dst[sw * 3..].copy_from_slice(&src[(sw - 1) * 4..(sw - 1) * 4 + 3]);
             }
         }
 
@@ -573,6 +612,12 @@ fn cos_table() -> &'static [[f32; 8]; 8] {
 
 /// 8×8 块的 2D DCT，结果放回原位（前向变换，不缩放）
 fn fdct(block: &mut [f32; 64]) {
+    if block[1..].iter().all(|v| *v == block[0]) {
+        let dc = block[0] * 8.0;
+        block.fill(0.0);
+        block[0] = dc;
+        return;
+    }
     let ct = cos_table();
     let mut tmp = [0f32; 64];
 
@@ -1016,6 +1061,65 @@ mod h264_tests {
             }
         }
         RawFrame { width: w, height: h, pixels: px }
+    }
+
+    #[test]
+    fn custom_h264_target_changes_encoded_bytes() {
+        let mut sizes = Vec::new();
+        for kbps in [500, 8000] {
+            let mut enc = Encoder::with_codec(CODEC_H264, 2);
+            enc.custom = Some((1920, kbps));
+            let mut bytes = 0;
+            for n in 0..30u32 {
+                let mut f = gradient(640, 360);
+                for (i, px) in f.pixels.chunks_exact_mut(4).enumerate() {
+                    let x = i as u32 % 640 + n * 5;
+                    let y = i as u32 / 640;
+                    let texture = x.wrapping_mul(1234567) ^ y.wrapping_mul(54321) ^ (x * y);
+                    px[0] ^= (texture >> 8) as u8;
+                    px[1] ^= (texture >> 12) as u8;
+                }
+                bytes += enc.encode(f, n == 0).iter().map(|p| p.data.len()).sum::<usize>();
+            }
+            sizes.push(bytes);
+        }
+        eprintln!("30 H264 frames at 500 / 8000 kbps: {sizes:?} bytes");
+        assert!(sizes[1] > sizes[0] * 2);
+    }
+
+    #[test]
+    #[ignore = "large release-mode codec integration test"]
+    fn custom_uhd_codec_roundtrip() {
+        let mut enc = Encoder::with_codec(CODEC_H264, 2);
+        let mut dec = crate::net::videodec::Decoder::new(CODEC_H264);
+        for (w, h, kbps) in [(3840, 2160, 20000), (7680, 4320, 50000), (3840, 2160, 8000)] {
+            enc.custom = Some((w as u16, kbps));
+            let start = std::time::Instant::now();
+            let frames = enc.encode(gradient(w, h), true);
+            let encoded = start.elapsed();
+            let mut pixels = 0;
+            let mut bytes = 0;
+            let (mut x, mut y) = (0, 0);
+            for (i, f) in frames.iter().enumerate() {
+                assert_eq!((f.x, f.y, f.screen_w, f.screen_h), (x, y, w, h));
+                assert_eq!(f.key, i == 0);
+                assert_eq!(f.data.starts_with(&[0xff, 0xd8]), w == 7680);
+                assert!(f.data.len() + 128 < qzoj_proto::MAX_FRAME_LEN);
+                let img = dec.decode(&f.data).unwrap().unwrap();
+                assert_eq!((img.width, img.height), (f.w, f.h));
+                let (cx, cy) = (f.w / 2, f.h / 2);
+                let idx = ((cy * f.w + cx) * 4) as usize;
+                assert!(img.pixels[idx].abs_diff(((cx + x) * 255 / w) as u8) < 10);
+                assert!(img.pixels[idx+1].abs_diff(((cy + y) * 255 / h) as u8) < 10);
+                pixels += f.w * f.h;
+                bytes += f.data.len();
+                x += f.w;
+                if x == w { x = 0; y += f.h; }
+            }
+            assert_eq!(pixels, w * h);
+            assert_eq!((x, y), (0, h));
+            eprintln!("{w}x{h} {kbps} kbps: {} packets, {bytes} bytes, encode {:?}, roundtrip {:?}", frames.len(), encoded, start.elapsed());
+        }
     }
 
     /// H.264 编解码闭环：解出来的尺寸要对，画面不能是纯色

@@ -16,6 +16,27 @@ class AndroidRenderCheck {
 
     public static void main(String[] args) throws Exception {
         checkLifecycle();
+        checkRemoteInput();
+        // 60-Hz input/display, eight missed vsyncs. Each new tick adds one frame.
+        int[] backlog = {8};
+        int ticks = 0;
+        while (backlog[0] > 0 && ticks < 10) {
+            backlog[0]++;
+            DecoderOutputKt.pullAvailableFrames(() -> 0L, () -> {
+                if (backlog[0] == 0) return false;
+                backlog[0]--;
+                return true;
+            });
+            ticks++;
+        }
+        require(ticks == 4 && backlog[0] == 0);
+        long[] clock = {0L};
+        int slow = DecoderOutputKt.pullAvailableFrames(() -> clock[0], () -> {
+            clock[0] += 2_500_000L;
+            return true;
+        });
+        require(slow == 1);
+        System.out.printf("60Hz modeled, eight queued frames: caught up in %d vsyncs; 2.5ms pull allowed %d frame%n", ticks, slow);
         var waits = new ArrayList<Long>();
         var rendered = new ArrayList<Integer>();
         var replies = List.of(FORMAT_CHANGED, BUFFERS_CHANGED, 9, 3, TRY_AGAIN).iterator();
@@ -68,6 +89,47 @@ class AndroidRenderCheck {
                           count[0], oldWaitUs, newWaitUs[0]);
         System.out.printf("Host fake-codec elapsed for 30 ready frames, before/after: %.2f/%.2f ms%n",
                           measureDrain(false), measureDrain(true));
+    }
+
+    static void checkRemoteInput() {
+        var sent = new ArrayList<String>();
+        var pointer = new RemotePointerPosition((x, y, kind, button, arg) ->
+            sent.add(kind + ":" + x + "," + y + ":" + button));
+        var drag = new com.qingzhou.remote.ui.RemoteDrag(pointer, 8f);
+        pointer.reset(200, 100);
+        drag.down(12, 18, 24, 36, 10, false);
+        // UP can be the only sample after DOWN. Map and clamp its final location.
+        drag.move(300, 40, 600, 80, 1, 35);
+        drag.up(35);
+        require(sent.equals(List.of("0:24,36:0", "1:24,36:0", "0:199,80:0", "2:199,80:0")));
+        sent.clear();
+        drag.down(0, 0, 0, 0, 100, true);
+        drag.move(-20, -10, 0, 0, 1, 160);
+        drag.up(160);
+        require(sent.equals(List.of("0:179,70:0")));
+        sent.clear();
+        drag.down(0, 0, 0, 0, 200, true);
+        drag.move(-20, -10, 0, 0, 1, 650);
+        drag.cancel();
+        drag.cancel();
+        require(sent.equals(List.of("1:179,70:0", "0:159,60:0", "2:159,60:0")));
+        sent.clear();
+        var keys = new com.qingzhou.remote.ui.RemoteKeyboard((vk, down) -> {
+            sent.add(vk + (down ? "+" : "-")); return Unit.INSTANCE;
+        }, text -> { sent.add(text); return Unit.INSTANCE; });
+        keys.commit("中文🙂");
+        keys.commit("\n");
+        keys.tap(8);
+        keys.setModifiers(java.util.Set.of(17));
+        keys.commit("c");
+        keys.setModifiers(java.util.Set.of());
+        keys.handle(113, 0); // physical Ctrl + C
+        keys.handle(31, 0);
+        keys.handle(31, 1);
+        keys.release();
+        require(sent.equals(List.of("中文🙂", "13+", "13-", "8+", "8-", "17+", "67+", "67-", "17-",
+            "17+", "67+", "67-", "17-")));
+        System.out.println("PASS: direct drag final coordinates, relative move/drag/cancel, Unicode, Enter, Backspace, soft/physical Ctrl+C");
     }
 
     static void checkLifecycle() throws Exception {

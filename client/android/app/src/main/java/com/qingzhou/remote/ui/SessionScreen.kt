@@ -70,6 +70,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.Dialog
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -90,7 +93,6 @@ internal fun SessionScreen(
     peer: String,
     path: String,
     onBack: () -> Unit,
-    onKeyboard: () -> Unit,
     secondaryOn: Boolean,
     onToggleSecondary: (RemoteView?) -> Unit,
 ) {
@@ -108,6 +110,10 @@ internal fun SessionScreen(
     var showPad by rememberSaveable { mutableStateOf(false) }
     var controls by rememberSaveable { mutableStateOf(true) }
     var confirmExit by rememberSaveable { mutableStateOf(false) }
+    var computerKeyboard by rememberSaveable { mutableStateOf(false) }
+    var custom by remember { mutableStateOf(prefs.customVideo) }
+    var maxEdge by remember { mutableStateOf(prefs.maxEdge) }
+    var bitrate by remember { mutableStateOf(prefs.bitrate) }
     var fitFill by remember { mutableStateOf(false) }
     var tx by remember { mutableStateOf<Tx?>(null) }
 
@@ -116,10 +122,8 @@ internal fun SessionScreen(
     var touchpad by remember { mutableStateOf(prefs.touchpad) }
     var codecPref by remember { mutableStateOf(prefs.codecPref) }
 
-    // 首次进入就把偏好推给被控端，别等用户去调
-    LaunchedEffect(Unit) {
-        delay(600)
-        engine.videoPref(quality, fps)
+    LaunchedEffect(custom, quality, fps, maxEdge, bitrate) {
+        if (custom) engine.videoCustom(maxEdge, bitrate, fps) else engine.videoPref(quality, fps)
     }
 
     LaunchedEffect(Unit) {
@@ -177,10 +181,8 @@ internal fun SessionScreen(
 
     BackHandler { if (showPad) showPad = false else confirmExit = true }
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
-        val dockOnSide = maxWidth > maxHeight
         val cutout = WindowInsets.displayCutout.asPaddingValues()
         val dockWidth = 76.dp + cutout.calculateEndPadding(LocalLayoutDirection.current)
-        val dockHeight = 68.dp + cutout.calculateBottomPadding()
         AndroidView(
             factory = { c ->
                 RemoteView(c).also {
@@ -190,8 +192,7 @@ internal fun SessionScreen(
                 }
             },
             modifier = Modifier.fillMaxSize().padding(
-                end = if (controls && dockOnSide) dockWidth else 0.dp,
-                bottom = if (controls && !dockOnSide) dockHeight else 0.dp,
+                end = if (controls) dockWidth else 0.dp,
             ),
             update = { it.setTouchpad(touchpad) },
         )
@@ -199,24 +200,17 @@ internal fun SessionScreen(
         val chrome = Modifier.windowInsetsPadding(WindowInsets.displayCutout)
         if (controls) {
             val items = listOf(
-                Triple("键盘", Icons.Default.Keyboard, onKeyboard),
+                Triple("手机键盘", Icons.Default.Keyboard, { showPad = false; view?.showKeyboard(); Unit }),
+                Triple("电脑键盘", Icons.Default.Keyboard, { view?.hideKeyboard(); computerKeyboard = true }),
                 Triple("鼠标", Icons.Default.Mouse, { showPad = !showPad }),
                 Triple("工具", Icons.Default.MoreHoriz, { showSheet = true }),
                 Triple("收起", Icons.Default.UnfoldLess, { controls = false; showPad = false }),
             )
-            if (dockOnSide) {
-                Column(Modifier.align(Alignment.CenterEnd).fillMaxHeight().background(DockColor)
-                    .width(dockWidth).padding(end = dockWidth - 76.dp, top = cutout.calculateTopPadding(), bottom = cutout.calculateBottomPadding()).verticalScroll(rememberScrollState()),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center) {
-                    items.forEach { (label, icon, click) -> DockItem(label, icon, label == "鼠标" && showPad, click) }
-                }
-            } else {
-                Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(DockColor)
-                    .height(dockHeight).padding(bottom = cutout.calculateBottomPadding()), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceEvenly) {
-                    items.forEach { (label, icon, click) -> DockItem(label, icon, label == "鼠标" && showPad, click) }
-                }
+            Column(Modifier.align(Alignment.CenterEnd).fillMaxHeight().background(DockColor)
+                .width(dockWidth).padding(end = dockWidth - 76.dp, top = cutout.calculateTopPadding(), bottom = cutout.calculateBottomPadding()).verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center) {
+                items.forEach { (label, icon, click) -> DockItem(label, icon, label == "鼠标" && showPad, click) }
             }
         } else {
             IconButton(onClick = { controls = true }, modifier = Modifier.align(Alignment.TopEnd)
@@ -226,7 +220,7 @@ internal fun SessionScreen(
         }
         if (showPad && controls) {
             Row(Modifier.align(Alignment.BottomCenter).then(chrome)
-                .padding(end = if (dockOnSide) 76.dp else 0.dp, bottom = if (dockOnSide) 8.dp else 74.dp)
+                .padding(end = 76.dp, bottom = 8.dp)
                 .background(DockColor, RoundedCornerShape(14.dp)).horizontalScroll(rememberScrollState())
                 .padding(4.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                 PadBtn("左键") { view?.clickButton(0) }
@@ -253,134 +247,151 @@ internal fun SessionScreen(
         text = { Text(peer) }, confirmButton = { TextButton(onClick = { confirmExit = false; onBack() }) { Text("断开连接") } },
         dismissButton = { TextButton(onClick = { confirmExit = false }) { Text("继续会话") } })
 
-    if (showSheet) Dialog(onDismissRequest = { showSheet = false }) {
-        Column(Modifier.widthIn(max = 460.dp).fillMaxWidth().background(DockColor, RoundedCornerShape(20.dp)).padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(peer.ifBlank { "远程设备" }, color = Color.White, fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(path.ifBlank { "活动会话" }, color = Color(0xFFAEBDCF), fontSize = 12.sp)
-                }
-                IconButton(onClick = { showSheet = false }) { Icon(Icons.Default.Close, "关闭工具", tint = Color.White) }
+    if (computerKeyboard) {
+        SessionPanel(onDismiss = { computerKeyboard = false }) {
+            ComputerKeyboard(view?.ime?.keyboard) { computerKeyboard = false }
+        }
+    }
+
+    if (showSheet) SessionPanel(onDismiss = { showSheet = false }) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(peer.ifBlank { "远程设备" }, color = Color.White, fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(path.ifBlank { "活动会话" }, color = Color(0xFFAEBDCF), fontSize = 12.sp)
             }
-            SegRow(listOf("画面", "输入", "会话"), tab) { tab = it }
-            androidx.compose.runtime.key(tab) {
-                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(top = 12.dp)) {
-                    if (tab == 0) {
-                        // 实时状态：分辨率/码率/帧率/延迟，让人知道当前到底什么规格
-                        Column(
-                            Modifier.fillMaxWidth().background(Color(0xFF1E2128), RoundedCornerShape(10.dp))
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(3.dp),
-                        ) {
-                            val (rw, rh) = view?.remoteSize() ?: (0 to 0)
-                            InfoLine("画面", if (rw > 0) "$rw × $rh" else "—")
-                            InfoLine("传输", stats)
-                            // 已发送的触控事件数：手机上不动时，看这个就知道是没发出去还是发了没生效
-                            InfoLine("触控", "${RemoteView.sentEvents.get()} 次")
-                        }
+            IconButton(onClick = { showSheet = false }) { Icon(Icons.Default.Close, "关闭工具", tint = Color.White) }
+        }
+        SegRow(listOf("画面", "输入", "会话"), tab) { tab = it }
+        androidx.compose.runtime.key(tab) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(top = 12.dp)) {
+                if (tab == 0) {
+                    // 实时状态：分辨率/码率/帧率/延迟，让人知道当前到底什么规格
+                    Column(
+                        Modifier.fillMaxWidth().background(Color(0xFF1E2128), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        val (rw, rh) = view?.remoteSize() ?: (0 to 0)
+                        InfoLine("画面", if (rw > 0) "$rw × $rh" else "—")
+                        InfoLine("传输", stats)
+                        // 已发送的触控事件数：手机上不动时，看这个就知道是没发出去还是发了没生效
+                        InfoLine("触控", "${RemoteView.sentEvents.get()} 次")
+                    }
 
-                        SheetRow(if (showMetrics) "隐藏画面上的实时指标" else "在画面上显示实时指标") { showMetrics = !showMetrics }
-                        Spacer(Modifier.height(14.dp))
-                        SheetLabel("画质")
-                        SegRow(
-                            options = listOf("流畅", "均衡", "清晰"),
-                            selected = quality,
-                        ) {
-                            quality = it
-                            prefs.quality = it
-                            engine.videoPref(quality, fps)
-                        }
+                    SheetRow(if (showMetrics) "隐藏画面上的实时指标" else "在画面上显示实时指标") { showMetrics = !showMetrics }
+                    Spacer(Modifier.height(14.dp))
+                    SheetLabel("画质")
+                    SegRow(
+                        options = listOf("流畅", "均衡", "清晰"),
+                        selected = if (custom) -1 else quality,
+                    ) {
+                        custom = false
+                        prefs.customVideo = false
+                        quality = it
+                        prefs.quality = it
+                    }
 
+                    SheetRow(if (custom) "✓ 自定义画质" else "自定义画质") {
+                        custom = !custom
+                        prefs.customVideo = custom
+                    }
+                    if (custom) {
+                        VideoOptions("最长边", listOf(1280, 1920, 2560, 3840, 7680), maxEdge, "px") {
+                            maxEdge = it; prefs.maxEdge = it
+                        }
+                        VideoOptions("目标码率", listOf(1000, 2000, 4000, 8000, 16000, 32000, 60000, 100000), bitrate, "kbps") {
+                            bitrate = it; prefs.bitrate = it
+                        }
+                        Text("beta.7 被控端使用清晰档", color = Color.LightGray, fontSize = 11.sp)
+                    }
+                    if (!custom) Text(
+                        listOf("宽度最高 1280 像素", "宽度最高 1920 像素", "原屏分辨率")[quality.coerceIn(0, 2)] +
+                            " · 实际码率见上方传输数据",
+                        color = Color(0xFF8A8F98), fontSize = 10.sp,
+                        modifier = Modifier.padding(start = 2.dp, top = 4.dp),
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+                    SheetLabel("编码（下次连接生效）")
+                    SegRow(
+                        options = listOf("自动", "H.264 实验", "JPEG"),
+                        selected = codecPref.coerceIn(0, 2),
+                    ) {
+                        codecPref = it
+                        prefs.codecPref = it
+                        engine.setCodecPref(it)
+                    }
+                    Text(
+                        "H.264 省流量但部分机型不出画面，出问题请切回自动",
+                        color = Color(0xFF8A8F98), fontSize = 10.sp,
+                        modifier = Modifier.padding(start = 2.dp, top = 4.dp),
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+                    SheetLabel("帧率")
+                    SegRow(
+                        options = listOf("30", "60"),
+                        selected = if (fps >= 60) 1 else 0,
+                    ) {
+                        fps = if (it == 0) 30 else 60
+                        prefs.fps = fps
+                    }
+
+                    if (fps >= 60) {
                         Text(
-                            listOf("宽度最高 1280 像素", "宽度最高 1920 像素", "原屏分辨率")[quality.coerceIn(0, 2)] +
-                                " · 实际码率见上方传输数据",
+                            "连续滚动时若实测帧率持续低于 30 fps，可先切到 30 帧并降低画质。",
                             color = Color(0xFF8A8F98), fontSize = 10.sp,
                             modifier = Modifier.padding(start = 2.dp, top = 4.dp),
                         )
+                    }
 
-                        Spacer(Modifier.height(12.dp))
-                        SheetLabel("编码（下次连接生效）")
-                        SegRow(
-                            options = listOf("自动", "H.264 实验", "JPEG"),
-                            selected = codecPref.coerceIn(0, 2),
-                        ) {
-                            codecPref = it
-                            prefs.codecPref = it
-                            engine.setCodecPref(it)
+                    Spacer(Modifier.height(12.dp))
+                    SheetLabel("显示比例")
+                    SegRow(
+                        options = listOf("适应", "铺满"),
+                        selected = if (fitFill) 1 else 0,
+                    ) {
+                        val want = if (it == 0) RemoteView.FitMode.FIT else RemoteView.FitMode.FILL
+                        view?.let { current ->
+                            if (current.fitMode != want) current.cycleFitMode()
+                            fitFill = current.fitMode == RemoteView.FitMode.FILL
                         }
-                        Text(
-                            "H.264 省流量但部分机型不出画面，出问题请切回自动",
-                            color = Color(0xFF8A8F98), fontSize = 10.sp,
-                            modifier = Modifier.padding(start = 2.dp, top = 4.dp),
-                        )
+                    }
 
-                        Spacer(Modifier.height(12.dp))
-                        SheetLabel("帧率")
-                        SegRow(
-                            options = listOf("30", "60"),
-                            selected = if (fps >= 60) 1 else 0,
-                        ) {
-                            fps = if (it == 0) 30 else 60
-                            prefs.fps = fps
-                            engine.videoPref(quality, fps)
-                        }
+                    SheetRow("复位缩放") { view?.resetView() }
+                } else if (tab == 1) {
+                    SheetLabel("操作方式")
+                    SegRow(
+                        options = listOf("触控板", "直接点"),
+                        selected = if (touchpad) 0 else 1,
+                    ) {
+                        touchpad = it == 0
+                        prefs.touchpad = touchpad
+                        view?.setTouchpad(touchpad)
+                    }
+                    Text(
+                        if (touchpad) "滑动移动光标，按住后滑动拖拽，轻点左键，长按右键"
+                        else "轻点左键，单指滑动拖拽，长按右键",
+                        color = Color(0xFF8A8F98), fontSize = 10.sp,
+                        modifier = Modifier.padding(start = 2.dp, top = 4.dp),
+                    )
 
-                        if (fps >= 60) {
-                            Text(
-                                "连续滚动时若实测帧率持续低于 30 fps，可先切到 30 帧并降低画质。",
-                                color = Color(0xFF8A8F98), fontSize = 10.sp,
-                                modifier = Modifier.padding(start = 2.dp, top = 4.dp),
-                            )
-                        }
-
-                        Spacer(Modifier.height(12.dp))
-                        SheetLabel("显示比例")
-                        SegRow(
-                            options = listOf("适应", "铺满"),
-                            selected = if (fitFill) 1 else 0,
-                        ) {
-                            val want = if (it == 0) RemoteView.FitMode.FIT else RemoteView.FitMode.FILL
-                            view?.let { current ->
-                                if (current.fitMode != want) current.cycleFitMode()
-                                fitFill = current.fitMode == RemoteView.FitMode.FILL
-                            }
-                        }
-
-                        SheetRow("复位缩放") { view?.resetView() }
-                    } else if (tab == 1) {
-                        SheetLabel("操作方式")
-                        SegRow(
-                            options = listOf("触控板", "直接点"),
-                            selected = if (touchpad) 0 else 1,
-                        ) {
-                            touchpad = it == 0
-                            prefs.touchpad = touchpad
-                            view?.setTouchpad(touchpad)
-                        }
-                        Text(
-                            if (touchpad) "滑动=移动光标，轻点=左键，长按=右键"
-                            else "点到哪，光标就跳到哪（整屏适应时不容易点准）",
-                            color = Color(0xFF8A8F98), fontSize = 10.sp,
-                            modifier = Modifier.padding(start = 2.dp, top = 4.dp),
-                        )
-
-                    } else {
-                        SheetRow("重新请求画面") {
-                            engine.control(0)
-                            showSheet = false
-                        }
-                        SheetRow(if (secondaryOn) "退出副屏" else "开启副屏") {
-                            onToggleSecondary(view)
-                            showSheet = false
-                        }
-                        SheetRow("发送文件") {
-                            showSheet = false
-                            picker.launch(arrayOf("*/*"))
-                        }
-                        SheetRow("断开连接", danger = true) {
-                            showSheet = false
-                            confirmExit = true
-                        }
+                } else {
+                    SheetRow("重新请求画面") {
+                        engine.control(0)
+                        showSheet = false
+                    }
+                    SheetRow(if (secondaryOn) "退出副屏" else "开启副屏") {
+                        onToggleSecondary(view)
+                        showSheet = false
+                    }
+                    SheetRow("发送文件") {
+                        showSheet = false
+                        picker.launch(arrayOf("*/*"))
+                    }
+                    SheetRow("断开连接", danger = true) {
+                        showSheet = false
+                        confirmExit = true
                     }
                 }
             }
@@ -429,6 +440,66 @@ private fun ImmersiveSession() {
     }
 }
 
+@Composable
+private fun SessionPanel(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.Absolute.Left) {
+            Spacer(Modifier.weight(1f).fillMaxHeight().clickable(onClick = onDismiss))
+            Column(Modifier.weight(1f).fillMaxHeight().background(DockColor)
+                .windowInsetsPadding(WindowInsets.displayCutout).padding(horizontal = 10.dp, vertical = 8.dp)) {
+                content()
+            }
+        }
+    }
+}
+
+@Composable
+private fun ComputerKeyboard(keyboard: RemoteKeyboard?, close: () -> Unit) {
+    var modifiers by remember { mutableStateOf(emptySet<Int>()) }
+    DisposableEffect(keyboard) {
+        onDispose { keyboard?.modifiers = emptySet() }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("电脑键盘", Modifier.weight(1f), color = Color.White, fontSize = 18.sp)
+        IconButton(onClick = close) { Icon(Icons.Default.Close, "关闭电脑键盘", tint = Color.White) }
+    }
+    val groups = remember {
+        listOf(
+            "修饰键" to listOf("Ctrl" to 17, "Alt" to 18, "Shift" to 16, "Win" to 91),
+            "编辑与导航" to listOf("Esc" to 27, "Tab" to 9, "Enter" to 13, "退格" to 8, "Del" to 46,
+                "空格" to 32, "←" to 37, "↑" to 38, "↓" to 40, "→" to 39,
+                "Home" to 36, "End" to 35, "PgUp" to 33, "PgDn" to 34, "Ins" to 45),
+            "功能键" to (1..12).map { "F$it" to 111 + it },
+            "字母与数字" to "1234567890QWERTYUIOPASDFGHJKLZXCVBNM".map { it.toString() to it.code },
+        )
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val columns = (maxWidth / 48.dp).toInt().coerceIn(2, 12)
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            groups.forEachIndexed { index, (title, keys) ->
+                SheetLabel(title)
+                for (row in keys.chunked(columns)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                        row.forEach { (label, code) ->
+                            Box(Modifier.weight(1f).heightIn(min = 48.dp)
+                                .background(if (code in modifiers) BrandColor else Color(0xFF344962), RoundedCornerShape(8.dp))
+                                .clickable {
+                                    if (index == 0) {
+                                        modifiers = if (code in modifiers) modifiers - code else modifiers + code
+                                        keyboard?.modifiers = modifiers
+                                    } else keyboard?.tap(code)
+                                }, contentAlignment = Alignment.Center) {
+                                Text(label, color = Color.White, fontSize = 12.sp, maxLines = 1)
+                            }
+                        }
+                        repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
 private val BrandColor = Color(0xFF4C8DFF)
 
 private val DockColor = Color(0xFF192532)
@@ -454,6 +525,17 @@ private fun PadBtn(label: String, onClick: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         Text(label, color = Color.White, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun VideoOptions(label: String, values: List<Int>, selected: Int, unit: String, choose: (Int) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        SheetRow("$label · $selected $unit ▾") { open = true }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            values.forEach { value -> DropdownMenuItem(text = { Text("$value $unit") }, onClick = { choose(value); open = false }) }
+        }
     }
 }
 

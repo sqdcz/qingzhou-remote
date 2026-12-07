@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -23,7 +22,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.AttachFile
@@ -52,7 +50,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextField
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -66,9 +63,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -146,7 +140,6 @@ private fun Root() {
     val progress = ConnectionProgressState
     val activePeer by engine.peer.collectAsStateWithLifecycle()
     var showSettings by rememberSaveable { mutableStateOf(false) }
-    var showKeyboard by remember { mutableStateOf(false) }
     var secondaryOn by remember { mutableStateOf(false) }
     val lanDevices by engine.lanDevices.collectAsStateWithLifecycle()
     val online by engine.online.collectAsStateWithLifecycle()
@@ -179,7 +172,6 @@ private fun Root() {
                 is Event.Offline -> notify("服务器断开：${e.reason}（${e.retry} 秒后重试）")
                 is Event.Failed -> if (progress.stages.isEmpty()) notify(e.reason)
                 is Event.Ended -> {
-                    showKeyboard = false
                     secondaryOn = false
                     notify(e.reason)
                 }
@@ -237,7 +229,6 @@ private fun Root() {
                     peer = activePeer.ifBlank { peer },
                     path = progress.path,
                     onBack = { engine.disconnect() },
-                    onKeyboard = { showKeyboard = true },
                     secondaryOn = secondaryOn,
                     onToggleSecondary = { view ->
                         val r = view?.visibleRemoteRect()
@@ -288,7 +279,7 @@ private fun Root() {
                     connecting = if (starting) "正在连接服务器" else null,
                     onConnect = {
                         val target = peer.trim()
-                        val lanDirect = target.contains(':')
+                        val lanDirect = serverEndpoint(target, requirePort = true) != null
                         if (target.isBlank() || (!lanDirect && server.isBlank())) {
                             scope.launch { snack.showSnackbar(if (lanDirect) "请填写局域网 IP:端口" else "请先填服务器地址") }
                         } else {
@@ -301,14 +292,6 @@ private fun Root() {
         }
     }
 
-    if (showKeyboard && inSession) {
-        KeyboardDialog(
-            onClose = { showKeyboard = false },
-            onSend = { t ->
-                engine.text(t)
-            },
-        )
-    }
 }
 
 /* ------------------------------- 首页 ------------------------------- */
@@ -366,7 +349,7 @@ private fun HomeScreen(
                     value = peer,
                     onValueChange = { v -> onPeerChange(v.trim().take(255)) },
                     label = { Text("对方设备 ID 或局域网地址") },
-                    placeholder = { Text("9 位设备 ID 或 IP:端口") },
+                    placeholder = { Text("9 位设备 ID 或主机:端口") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                     modifier = Modifier.fillMaxWidth(),
@@ -502,43 +485,6 @@ private fun StatusChip(online: Boolean) {
     }
 }
 
-@Composable
-private fun KeyboardDialog(onClose: () -> Unit, onSend: (String) -> Unit) {
-    var draft by rememberSaveable { mutableStateOf("") }
-    var sent by remember { mutableStateOf(false) }
-    val focus = remember { FocusRequester() }
-    fun submit() {
-        if (draft.isEmpty()) return
-        onSend(draft)
-        draft = ""
-        sent = true
-    }
-    AlertDialog(
-        onDismissRequest = onClose,
-        title = { Text("输入到远端电脑") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                TextField(
-                    value = draft,
-                    onValueChange = { draft = it; sent = false },
-                    placeholder = { Text("输入文字，支持中文输入法") },
-                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
-                    minLines = 2,
-                    maxLines = 5,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { submit() }),
-                )
-                LaunchedEffect(Unit) { focus.requestFocus() }
-                Text(if (sent) "文字已提交，可以继续输入。" else "点键盘上的发送，也可以连续输入多段文字。",
-                    style = MaterialTheme.typography.bodySmall)
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { submit() }, enabled = draft.isNotEmpty()) { Text("发送") }
-        },
-        dismissButton = { TextButton(onClick = onClose) { Text("关闭") } },
-    )
-}
 
 /**
  * 用系统默认应用打开收到的文件。

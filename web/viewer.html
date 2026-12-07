@@ -33,10 +33,11 @@
       </section>
       <section class="stage card" aria-labelledby="stage-title">
         <div class="bar"><h2 id="stage-title">远端画面</h2><div class="actions">
-          <span id="dimensions"></span>
+          <span id="dimensions"></span><span id="video-stats"></span>
           <button id="refresh" type="button" hidden>刷新画面</button>
           <button id="disconnect" class="stop" type="button" hidden>取消连接</button>
         </div></div>
+        <details id="quality" hidden><summary>画质设置</summary></details>
         <div class="monitor" id="monitor">
           <canvas id="screen" width="1" height="1" role="img" aria-label="远端桌面画面" aria-describedby="control-hint" tabindex="0" hidden></canvas>
           <div class="empty" id="placeholder"><span class="display-icon" aria-hidden="true"></span><span id="waiting">等待设备连接</span></div>

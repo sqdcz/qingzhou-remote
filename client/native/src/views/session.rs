@@ -24,6 +24,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
     let hosting = matches!(net.active, Some(Active::Hosting { .. }));
     let mut close = false;
     let mut want_quality = None;
+    let mut custom_request = None;
     let mut want_keyframe = false;
     let mut open_term = None;
     ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -53,17 +54,66 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
             ui.strong("连接信息");
             ui.label(format!("{} · {}", sess.peer, sess.path));
             ui.small(if st.toggles.e2ee { "端到端加密" } else { "未启用端到端加密" });
-            if let Some(Active::Viewing { viewer, .. }) = net.active.as_ref() {
-                let (w, h) = viewer.with_canvas(|c| (c.width, c.height)).unwrap_or_default();
-                ui.label(format!("{w}×{h}  ·  {:.0} fps", sess.fps));
-                ui.label(format!("{:.1} Mbps  ·  {} ms  ·  第 {} 帧", sess.kbps / 1000.0, viewer.rtt_ms(), sess.frames));
+            if let Some(Active::Viewing { viewer, texture, source_size, .. }) = net.active.as_ref() {
+                ui.separator();
+                ui.strong("实时统计");
+                if let Some((w, h, frames, keys, age)) = viewer.with_canvas(|c| {
+                    (c.frames > 0).then(|| (c.width, c.height, c.frames, c.keys, c.at.elapsed()))
+                }).flatten() {
+                    ui.label(format!("接收画面  {w} × {h}"));
+                    ui.label(format!("画面更新  {:.1} 次/秒", sess.fps));
+                    ui.label(format!("视频接收  {:.2} Mbps", viewer.video_bitrate_kbps() as f64 / 1000.0));
+                    ui.collapsing("诊断详情", |ui| {
+                        if let Some(texture) = texture {
+                            let [tw, th] = texture.size();
+                            if (tw, th) != (source_size.0 as usize, source_size.1 as usize) {
+                                ui.label(format!("本机显示纹理  {tw} × {th}（显卡上限）"));
+                            }
+                        }
+                        let (sent, received) = viewer.totals();
+                        ui.label(format!("累计接收  {:.2} MiB", received as f64 / 1_048_576.0));
+                        ui.label(format!("累计发送  {:.2} MiB", sent as f64 / 1_048_576.0));
+                        ui.label(format!("解码更新  {frames} 次 · 关键帧 {keys}"));
+                        ui.label(format!("上次画面更新  {:.1} 秒前", age.as_secs_f32()));
+                    });
+                } else {
+                    ui.label("正在等待首帧");
+                }
+                ui.label(match viewer.rtt_ms() {
+                    None => "往返延迟  待测".to_owned(),
+                    Some(0) => "往返延迟  <1 ms".to_owned(),
+                    Some(ms) => format!("往返延迟  {ms} ms"),
+                });
                 ui.separator();
                 ui.strong("画质");
+                let quality_id = drawer_id.with("video-request");
+                let mut settings = ctx.data(|d| d.get_temp::<VideoSettings>(quality_id)).unwrap_or_default();
                 ui.horizontal_wrapped(|ui| {
                     for (i, label) in ["流畅", "均衡", "清晰"].iter().enumerate() {
-                        if ui.selectable_label(i == st.quality, *label).clicked() { want_quality = Some(i as u8); }
+                        if ui.selectable_label(settings.preset == Some(i as u8), *label).clicked() {
+                            settings.preset = Some(i as u8);
+                            want_quality = settings.preset;
+                        }
                     }
                 });
+                ui.collapsing("自定义画质", |ui| {
+                    let (edge, name) = VIDEO_SIZES[settings.size];
+                    ui.label(format!("最长边  {edge} px · {name}"));
+                    ui.add(egui::Slider::new(&mut settings.size, 0..=VIDEO_SIZES.len() - 1).show_value(false));
+                    ui.label("目标码率");
+                    ui.add(egui::Slider::new(&mut settings.mbps, 0.5..=100.0).logarithmic(true).step_by(0.5).suffix(" Mbps"));
+                    ui.label("目标帧率");
+                    ui.add(egui::Slider::new(&mut settings.fps, 10..=60).suffix(" fps"));
+                    if ui.button("应用自定义画质").clicked() {
+                        settings.preset = None;
+                        custom_request = Some(settings);
+                    }
+                    ui.small("按原屏比例缩小。beta.7 对端使用兼容画质档位。");
+                    if VIDEO_SIZES[settings.size].0 == 7680 {
+                        ui.small("Windows 被控端以 JPEG 传输超过 4K 的画面。");
+                    }
+                });
+                ctx.data_mut(|d| d.insert_temp(quality_id, settings));
                 ui.separator();
                 want_keyframe = ui.button("刷新画面").clicked();
                 let label = if st.sec_picking { "取消框选" } else if st.secondary.is_some() { "恢复整屏" } else { "框选副屏" };
@@ -78,24 +128,22 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
     }
     p.rect_filled(stage, CornerRadius::ZERO, Color32::from_rgb(15, 20, 29));
     let tex = match net.active.as_ref() {
-        Some(Active::Viewing { texture, .. }) => texture.as_ref(),
+        Some(Active::Viewing { texture, source_size, .. }) => texture.as_ref().map(|t| (t, *source_size)),
         _ => None,
     };
     // 被控端没有画面可看，显示"正在共享"而不是"等待画面"
 
     match (tex, &st.session, hosting) {
         (_, _, true) => sharing(&p, stage, &pal, &sess, st.toggles.privacy),
-        (Some(t), Some(s), _) if s.has_image => {
-            let size = t.size_vec2();
+        (Some((t, (w, h))), Some(s), _) if s.has_image => {
+            let size = vec2(w as f32, h as f32);
             let img = fit_inside(size, stage);
             p.image(t.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             let local_dialog = st.term_open || st.dialog.is_some() || st.incoming.is_some() || st.lock_guide;
-            if !local_dialog && !ctx.memory(|m| m.any_popup_open()) {
-                if st.sec_picking {
-                    secondary_picker(ui, img, st, &pal);
-                } else {
-                    capture_input(ui, img, net);
-                }
+            let interactive = !local_dialog && !ctx.memory(|m| m.any_popup_open());
+            capture_input(ui, img, size, drawer_id.with("pointer"), interactive && !st.sec_picking, net);
+            if interactive && st.sec_picking {
+                secondary_picker(ui, img, st, &pal);
             }
         }
         _ => waiting(&p, stage, &pal, ctx.input(|i| i.time)),
@@ -110,10 +158,8 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
             st.sec_send = Some(None);
         } else {
             let (sw, sh) = match net.active.as_ref() {
-                Some(Active::Viewing { viewer, .. }) => {
-                    viewer.with_canvas(|c| (c.width, c.height)).unwrap_or((1920, 1080))
-                }
-                _ => (1920, 1080),
+                Some(Active::Viewing { viewer, .. }) => viewer.screen,
+                _ => return,
             };
             let x = (nx * sw as f32).round() as u32;
             let y = (ny * sh as f32).round() as u32;
@@ -131,11 +177,13 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
         st.quality = q as usize;
         // 真正把画质切到对端编码器，不只是改个提示
         net.send_control(Control::Quality(q));
-        st.toast(match q {
-            0 => "画质：流畅（约 1 Mbps）",
-            1 => "画质：均衡（约 3 Mbps）",
-            _ => "画质：清晰（约 6 Mbps）",
-        });
+        st.toast("已发送预设画质请求");
+    }
+    if let Some(settings) = custom_request {
+        for control in settings.controls() {
+            net.send_control(control);
+        }
+        st.toast("已发送自定义画质请求");
     }
 
     if let Some(on) = open_term {
@@ -153,6 +201,33 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
     if close {
         net.disconnect(st);
         st.toast("已断开连接");
+    }
+}
+
+const VIDEO_SIZES: [(u16, &str); 5] = [(1280, "HD"), (1920, "FHD"), (2560, "QHD"), (3840, "4K"), (7680, "8K")];
+
+#[derive(Clone, Copy)]
+struct VideoSettings {
+    preset: Option<u8>,
+    size: usize,
+    mbps: f64,
+    fps: u8,
+}
+
+impl Default for VideoSettings {
+    fn default() -> Self {
+        Self { preset: Some(1), size: 1, mbps: 6.0, fps: 30 }
+    }
+}
+
+impl VideoSettings {
+    fn controls(self) -> [Control; 2] {
+        let max_edge = VIDEO_SIZES[self.size].0;
+        let quality = match max_edge { 1280 => 0, 1920 => 1, _ => 2 };
+        [
+            Control::VideoPref { quality, fps: self.fps },
+            Control::VideoCustom { max_edge, bitrate_kbps: (self.mbps * 1000.0).round() as u32, fps: self.fps },
+        ]
     }
 }
 
@@ -181,79 +256,86 @@ fn fit_inside(content: Vec2, stage: Rect) -> Rect {
     Rect::from_center_size(stage.center(), size)
 }
 
-/// 把舞台区的鼠标键盘翻译成远端坐标
-fn capture_input(ui: &egui::Ui, img: Rect, net: &mut crate::net_task::NetTask) {
-    let Some(Active::Viewing { viewer, .. }) = net.active.as_ref() else {
-        return;
-    };
+#[derive(Clone, Default)]
+struct StagePointer {
+    held: Vec<qzoj_proto::MouseButton>,
+    last: (i32, i32),
+}
 
-    let resp = ui.interact(img, ui.id().with("stage"), Sense::click_and_drag());
-    if !resp.hovered() && !resp.dragged() && !resp.drag_stopped() {
-        return;
-    }
-    let Some((width, height)) = viewer.with_canvas(|c| (c.width, c.height)) else { return };
-    if width == 0 || height == 0 || !img.is_positive() { return; }
-    let to_remote = |pos: egui::Pos2| -> (i32, i32) {
-        let x = ((pos.x - img.left()) / img.width() * width as f32).floor();
-        let y = ((pos.y - img.top()) / img.height() * height as f32).floor();
-        (x.clamp(0.0, (width - 1) as f32) as i32, y.clamp(0.0, (height - 1) as f32) as i32)
-    };
-    let pointer = ui.ctx().pointer_latest_pos();
-    if ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
-        if let Some(pos) = pointer {
-            let (x, y) = to_remote(pos);
-            viewer.input(qzoj_proto::InputKind::Mouse { x, y, action: qzoj_proto::MouseKind::Move });
+impl StagePointer {
+    fn cancel(&mut self, emit: &mut impl FnMut(qzoj_proto::InputKind)) {
+        for button in self.held.drain(..) {
+            emit(qzoj_proto::InputKind::Mouse { x: self.last.0, y: self.last.1, action: qzoj_proto::MouseKind::Up(button) });
         }
     }
 
-    // 按键
-    let buttons = [
-        (egui::PointerButton::Primary, qzoj_proto::MouseButton::Left),
-        (egui::PointerButton::Secondary, qzoj_proto::MouseButton::Right),
-        (egui::PointerButton::Middle, qzoj_proto::MouseButton::Middle),
-    ];
-    if let Some(pos) = pointer {
-        let (x, y) = to_remote(pos);
-        for (eb, rb) in buttons {
-            if ui.ctx().input(|i| i.pointer.button_pressed(eb)) {
-                viewer.input(qzoj_proto::InputKind::Mouse {
-                    x,
-                    y,
-                    action: qzoj_proto::MouseKind::Down(rb),
-                });
+    fn event(&mut self, event: &egui::Event, img: Rect, size: Vec2, emit: &mut impl FnMut(qzoj_proto::InputKind)) {
+        use egui::Event;
+        use qzoj_proto::{MouseButton, MouseKind};
+        let (pos, action) = match *event {
+            Event::PointerMoved(pos) if img.contains(pos) || !self.held.is_empty() => (pos, MouseKind::Move),
+            Event::PointerButton { pos, button, pressed, .. } => {
+                let button = match button {
+                    egui::PointerButton::Primary => MouseButton::Left,
+                    egui::PointerButton::Secondary => MouseButton::Right,
+                    egui::PointerButton::Middle => MouseButton::Middle,
+                    _ => return,
+                };
+                if pressed {
+                    if !img.contains(pos) || self.held.contains(&button) { return; }
+                    self.held.push(button);
+                    (pos, MouseKind::Down(button))
+                } else {
+                    let Some(index) = self.held.iter().position(|b| *b == button) else { return };
+                    self.held.remove(index);
+                    (pos, MouseKind::Up(button))
+                }
             }
-            if ui.ctx().input(|i| i.pointer.button_released(eb)) {
-                viewer.input(qzoj_proto::InputKind::Mouse {
-                    x,
-                    y,
-                    action: qzoj_proto::MouseKind::Up(rb),
-                });
-            }
-        }
+            Event::WindowFocused(false) | Event::PointerGone => { self.cancel(emit); return; }
+            _ => return,
+        };
+        self.last = image_pixel(img, size, pos);
+        emit(qzoj_proto::InputKind::Mouse { x: self.last.0, y: self.last.1, action });
     }
+}
 
-    // 滚轮：egui 是"滚动量"，换算成格子数
-    let scroll = ui.ctx().input(|i| i.raw_scroll_delta.y);
-    if scroll.abs() > 0.5 {
-        let notches = (scroll.abs() / 40.0).ceil() as i32;
-        let dy = if scroll > 0.0 { notches } else { -notches };
-        let (x, y) = pointer.map(to_remote).unwrap_or((0, 0));
-        viewer.input(qzoj_proto::InputKind::Mouse {
-            x,
-            y,
-            action: qzoj_proto::MouseKind::Wheel(dy),
+fn image_pixel(img: Rect, size: Vec2, pos: egui::Pos2) -> (i32, i32) {
+    let relative = (pos - img.min) / img.size();
+    let pixel = relative * size;
+    (pixel.x.floor().clamp(0.0, size.x - 1.0) as i32, pixel.y.floor().clamp(0.0, size.y - 1.0) as i32)
+}
+
+fn capture_input(ui: &egui::Ui, img: Rect, size: Vec2, id: egui::Id, enabled: bool, net: &crate::net_task::NetTask) {
+    let Some(Active::Viewing { viewer, .. }) = net.active.as_ref() else { return };
+    let ctx = ui.ctx();
+    let mut state = ctx.data(|d| d.get_temp::<StagePointer>(id)).unwrap_or_default();
+    let mut emit = |event| viewer.input(event);
+    if enabled && img.is_positive() && size.x >= 1.0 && size.y >= 1.0 && ctx.input(|i| i.focused) {
+        let response = ui.interact(img, id.with("stage"), Sense::click_and_drag());
+        let over_stage = response.contains_pointer();
+        if over_stage && viewer.with_canvas(|c| c.cursor_embedded).unwrap_or(false) {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+        ctx.input(|i| {
+            for event in &i.events {
+                state.event(event, img, size, &mut emit);
+                if over_stage {
+                    if let egui::Event::Text(text) = event {
+                        if !text.is_empty() { emit(qzoj_proto::InputKind::Text(text.clone())); }
+                    }
+                }
+            }
+            if over_stage && i.raw_scroll_delta.y.abs() > 0.5 {
+                if let Some(pos) = i.pointer.latest_pos() {
+                    let (x, y) = image_pixel(img, size, pos);
+                    let scroll = i.raw_scroll_delta.y;
+                    let dy = ((scroll.abs() / 40.0).ceil() * scroll.signum()) as i32;
+                    emit(qzoj_proto::InputKind::Mouse { x, y, action: qzoj_proto::MouseKind::Wheel(dy) });
+                }
+            }
         });
-    }
-
-    // 键盘：只转发可打印字符与常用功能键，避免把 egui 的快捷键也发过去
-    let events = ui.ctx().input(|i| i.events.clone());
-    for ev in events {
-        if let egui::Event::Text(t) = ev {
-            if !t.is_empty() {
-                viewer.input(qzoj_proto::InputKind::Text(t));
-            }
-        }
-    }
+    } else { state.cancel(&mut emit); }
+    ctx.data_mut(|d| d.insert_temp(id, state));
 }
 
 /// 等待首帧
@@ -430,6 +512,56 @@ fn term_panel(ctx: &egui::Context, st: &mut State) {
 #[cfg(test)]
 mod workspace_ui_tests {
     use super::*;
+
+    #[test]
+    fn custom_quality_preserves_legacy_preset_and_requests_exact_limits() {
+        for (size, max_edge, preset, mbps, fps) in [
+            (0, 1280, 0, 0.5, 10), (1, 1920, 1, 3.0, 30), (2, 2560, 2, 8.0, 60),
+            (3, 3840, 2, 24.5, 30), (4, 7680, 2, 100.0, 60),
+        ] {
+            let settings = VideoSettings { size, mbps, fps, ..Default::default() };
+            let [legacy, custom] = settings.controls();
+            assert!(matches!(legacy, Control::VideoPref { quality, fps: f } if quality == preset && f == fps));
+            assert!(matches!(custom, Control::VideoCustom { max_edge: e, bitrate_kbps, fps: f }
+                if e == max_edge && bitrate_kbps == (mbps * 1000.0) as u32 && f == fps));
+        }
+    }
+
+    #[test]
+    fn stage_drag_preserves_down_position_order_and_release_outside() {
+        use qzoj_proto::{InputKind, MouseButton, MouseKind};
+        let mut state = StagePointer::default();
+        let img = Rect::from_min_size(pos2(20.0, 30.0), vec2(100.0, 50.0));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut events = Vec::new();
+        for event in [button(pos2(10.0, 10.0), true), button(pos2(45.0, 55.0), true),
+            egui::Event::PointerMoved(pos2(95.0, 75.0)), button(pos2(140.0, 90.0), false)] {
+            state.event(&event, img, vec2(200.0, 100.0), &mut |e| events.push(e));
+        }
+        assert!(matches!(events.as_slice(), [
+            InputKind::Mouse { x: 50, y: 50, action: MouseKind::Down(MouseButton::Left) },
+            InputKind::Mouse { x: 150, y: 90, action: MouseKind::Move },
+            InputKind::Mouse { x: 199, y: 99, action: MouseKind::Up(MouseButton::Left) },
+        ]));
+        assert!(state.held.is_empty());
+    }
+
+    #[test]
+    fn pointer_loss_releases_drag_once_even_after_outside_moves() {
+        use qzoj_proto::{InputKind, MouseKind};
+        let mut state = StagePointer::default();
+        let img = Rect::from_min_size(pos2(10.0, 10.0), vec2(80.0, 60.0));
+        for _ in 0..1024 {
+            let mut ups = 0;
+            for event in [egui::Event::PointerButton { pos: img.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                egui::Event::PointerMoved(pos2(9999.0, -5.0)), egui::Event::PointerGone, egui::Event::WindowFocused(false)] {
+                state.event(&event, img, vec2(7680.0, 4320.0), &mut |ev| {
+                    if let InputKind::Mouse { x, y, action: MouseKind::Up(_) } = ev { assert_eq!((x, y), (7679, 0)); ups += 1; }
+                });
+            }
+            assert_eq!(ups, 1);
+        }
+    }
 
     #[test]
     fn tools_release_the_entire_canvas_when_collapsed() {

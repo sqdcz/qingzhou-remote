@@ -1,14 +1,16 @@
 package com.qingzhou.remote.ui
 
 import android.content.Context
+import android.view.KeyEvent
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
+import com.qingzhou.remote.core.Engine
 
 /**
  * 远程画面容器：JPEG 画布与 H.264 Surface 双路径。
  *
- * 第一次收到 H.264 帧时自动切换，之后所有帧都走 MediaCodec Surface；
- * 老客户端协商到 JPEG 时继续用原来的 Bitmap 画布。对外 API 保持不变，
- * 会话页不需要知道底层换了渲染器。
+ * 按视频包切换渲染器，切换时将触发切换的首包交给新的渲染器。
  */
 class RemoteView(context: Context) : FrameLayout(context) {
 
@@ -18,16 +20,54 @@ class RemoteView(context: Context) : FrameLayout(context) {
     private val surface = H264SurfaceView(context)
     private var useSurface = false
 
+    internal val ime = RemoteIme(this, Engine.instance)
+
+    override fun onCheckIsTextEditor() = true
+    override fun onCreateInputConnection(outAttrs: EditorInfo) = ime.connect(outAttrs)
+    override fun onKeyDown(keyCode: Int, event: KeyEvent) = ime.handle(event) || super.onKeyDown(keyCode, event)
+    override fun onKeyUp(keyCode: Int, event: KeyEvent) = ime.handle(event) || super.onKeyUp(keyCode, event)
+
+    fun hideKeyboard() {
+        context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(windowToken, 0)
+    }
+
+    fun showKeyboard() {
+        requestFocus()
+        post { context.getSystemService(InputMethodManager::class.java)?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT) }
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) {
+            canvas.cancelPointer()
+            surface.cancelPointer()
+            ime.keyboard.release()
+        }
+    }
+
     init {
+        isFocusableInTouchMode = true
+        requestFocus()
+        descendantFocusability = FOCUS_BLOCK_DESCENDANTS
         addView(canvas, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(surface, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         surface.visibility = GONE
+        surface.onJpegDetected = { frame ->
+            surface.stopLoop()
+            surface.visibility = GONE
+            useSurface = false
+            canvas.visibility = VISIBLE
+            canvas.paintFrame(frame)
+            canvas.invalidate()
+            canvas.startLoop()
+        }
         canvas.onH264Detected = { payload, w, h ->
             if (!useSurface) {
                 useSurface = true
                 canvas.stopLoop()
                 canvas.visibility = GONE
                 surface.visibility = VISIBLE
+                surface.localCursor = canvas.localCursor
                 surface.setTouchpad(canvas.touchpadMode)
                 surface.startLoop(payload, w, h)
             }
@@ -47,16 +87,9 @@ class RemoteView(context: Context) : FrameLayout(context) {
     }
 
     fun cycleFitMode(): FitMode {
-        if (useSurface) {
-            return when (surface.cycleFitMode()) {
-                H264SurfaceView.FitMode.FILL -> FitMode.FILL
-                H264SurfaceView.FitMode.FIT -> FitMode.FIT
-            }
-        }
-        return when (canvas.cycleFitMode()) {
-            RemoteCanvasView.FitMode.FILL -> FitMode.FILL
-            RemoteCanvasView.FitMode.FIT -> FitMode.FIT
-        }
+        canvas.cycleFitMode()
+        surface.cycleFitMode()
+        return fitMode
     }
 
     fun resetView() {
@@ -81,6 +114,7 @@ class RemoteView(context: Context) : FrameLayout(context) {
     }
 
     fun stopLoop() {
+        ime.release()
         canvas.stopLoop()
         surface.stopLoop()
     }

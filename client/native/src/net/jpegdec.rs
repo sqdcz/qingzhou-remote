@@ -141,6 +141,10 @@ fn idct_table() -> &'static [[f32; 8]; 8] {
 
 /// 反量化的系数块 -> 8×8 像素（YCbCr 平面值）
 fn idct(coef: &[i32; 64], out: &mut [f32; 64]) {
+    if coef[1..].iter().all(|&v| v == 0) {
+        out.fill(128.0 + coef[0] as f32 * 0.125);
+        return;
+    }
     let t = idct_table();
     let mut tmp = [0f32; 64];
     // 行（u 方向）
@@ -272,7 +276,11 @@ pub fn decode(data: &[u8]) -> Result<Decoded, String> {
                 }
                 height = ((seg[1] as usize) << 8) | seg[2] as usize;
                 width = ((seg[3] as usize) << 8) | seg[4] as usize;
+                if !qzoj_proto::valid_video_size(width as u32, height as u32) {
+                    return Err("JPEG 尺寸超出视频上限".into());
+                }
                 let nc = seg[5] as usize;
+                if !comps.is_empty() || !matches!(nc, 1 | 3) { return Err("不支持的 JPEG 分量".into()); }
                 for c in 0..nc {
                     let base = 6 + c * 3;
                     if base + 2 >= seg.len() {
@@ -282,6 +290,7 @@ pub fn decode(data: &[u8]) -> Result<Decoded, String> {
                     let hv = seg[base + 1];
                     let h = (hv >> 4) as usize;
                     let v = (hv & 0x0F) as usize;
+                    if !(1..=4).contains(&h) || !(1..=4).contains(&v) { return Err("JPEG 采样系数越界".into()); }
                     let tq = seg[base + 2] as usize;
                     hmax = hmax.max(h);
                     vmax = vmax.max(v);
@@ -305,7 +314,8 @@ pub fn decode(data: &[u8]) -> Result<Decoded, String> {
                 if comps.is_empty() {
                     return Err("SOS 出现在 SOF 之前".into());
                 }
-                let ns = seg[0] as usize;
+                let ns = *seg.first().ok_or("SOS 段为空")? as usize;
+                if ns > comps.len() || seg.len() < 1 + ns * 2 + 3 { return Err("SOS 分量越界".into()); }
                 for i in 0..ns {
                     let cid = seg[1 + i * 2];
                     let tables = seg[2 + i * 2];
@@ -361,11 +371,12 @@ fn decode_scan(
             dc_tbl: c.dc_tbl,
             ac_tbl: c.ac_tbl,
             pred: 0,
-            stride: mcu_w * c.h * 8,
-            plane: vec![0f32; mcu_w * c.h * 8 * mcu_h * c.v * 8],
+            stride: c.h * 8,
+            plane: vec![0f32; c.h * c.v * 64],
         })
         .collect();
 
+    let mut out = vec![0u8; width * height * 4];
     let mut br = BitReader::new(&data[start..]);
     let max_s = 10; // 防止坏数据死循环
 
@@ -430,49 +441,31 @@ fn decode_scan(
                         // 写进平面
                         let stride = comps[ci].stride;
                         let plane = &mut comps[ci].plane;
-                        let ox = (mx * ch + bx) * 8;
-                        let oy = (my * cv + by) * 8;
                         for y in 0..8 {
-                            for x in 0..8 {
-                                let idx = (oy + y) * stride + ox + x;
-                                if idx < plane.len() {
-                                    plane[idx] = pixels[y * 8 + x];
-                                }
-                            }
+                            let idx = (by * 8 + y) * stride + bx * 8;
+                            plane[idx..idx + 8].copy_from_slice(&pixels[y * 8..y * 8 + 8]);
                         }
                     }
                 }
             }
-        }
-    }
-
-    // ---- 合成 RGBA ----
-    let mut out = vec![0u8; width * height * 4];
-    let (y_comp, cb_comp, cr_comp) = match comps.len() {
-        1 => (Some(&comps[0]), None, None),
-        3 => (Some(&comps[0]), Some(&comps[1]), Some(&comps[2])),
-        _ => (comps.first(), None, None),
-    };
-    let Some(yc) = y_comp else { return Err("没有亮度分量".into()) };
-
-    for y in 0..height {
-        for x in 0..width {
-            let yv = sample(yc, x, y, hmax, vmax);
-            let (cb, cr) = match (cb_comp, cr_comp) {
-                (Some(cb), Some(cr)) => (
-                    sample(cb, x, y, hmax, vmax),
-                    sample(cr, x, y, hmax, vmax),
-                ),
-                _ => (128.0, 128.0),
-            };
-            let r = yv + 1.402 * (cr - 128.0);
-            let g = yv - 0.344_136 * (cb - 128.0) - 0.714_136 * (cr - 128.0);
-            let b = yv + 1.772 * (cb - 128.0);
-            let o = (y * width + x) * 4;
-            out[o] = cl(r);
-            out[o + 1] = cl(g);
-            out[o + 2] = cl(b);
-            out[o + 3] = 255;
+            // Convert this MCU before decoding the next one. A whole 8K image needs
+            // only its RGBA output plus these small reusable component buffers.
+            let x0 = mx * hmax * 8;
+            let y0 = my * vmax * 8;
+            for y in 0..(height - y0).min(vmax * 8) {
+                for x in 0..(width - x0).min(hmax * 8) {
+                    let yv = sample(&comps[0], x, y, hmax, vmax);
+                    let (cb, cr) = if comps.len() == 3 {
+                        (sample(&comps[1], x, y, hmax, vmax) - 128.0,
+                         sample(&comps[2], x, y, hmax, vmax) - 128.0)
+                    } else { (0.0, 0.0) };
+                    let o = ((y0 + y) * width + x0 + x) * 4;
+                    out[o..o + 4].copy_from_slice(&[
+                        cl(yv + 1.402 * cr), cl(yv - 0.344_136 * cb - 0.714_136 * cr),
+                        cl(yv + 1.772 * cb), 255,
+                    ]);
+                }
+            }
         }
     }
 

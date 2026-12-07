@@ -28,6 +28,7 @@ const PERSIST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 pub struct Peer {
     pub tx: mpsc::UnboundedSender<Vec<u8>>,
     pub public: String,
+    relay: String,
     pub name: String,
     pub platform: Platform,
     pub last_seen: Mutex<Instant>,
@@ -90,7 +91,7 @@ impl Signal {
     }
 
     pub async fn run(self: Arc<Self>) -> Result<(), String> {
-        let addr = format!("{}:{}", self.cfg.listen_host, self.cfg.signal_port);
+        let addr = crate::net::endpoint(&self.cfg.listen_host, self.cfg.signal_port);
         let listener = TcpListener::bind(&addr)
             .await
             .map_err(|e| format!("信令端口 {addr} 绑定失败：{e}"))?;
@@ -115,8 +116,11 @@ impl Signal {
 
     async fn serve(self: Arc<Self>, sock: TcpStream, addr: SocketAddr) -> Result<(), String> {
         sock.set_nodelay(true).ok();
+        let local = sock.local_addr().map_err(|e| e.to_string())?.ip();
+        let relay_host = crate::net::relay_host(local, &self.cfg.public_host, self.cfg.tailnet_relay_host.as_deref());
+        let relay = crate::net::endpoint(relay_host, self.cfg.relay_port);
         let mut conn = Framed::new(sock);
-        let public = addr.ip().to_string();
+        let public = addr.ip().to_canonical().to_string();
 
         // 第一条消息必须是 Hello
         let (kind, payload) = match conn.read().await? {
@@ -182,6 +186,7 @@ impl Signal {
         let peer = Arc::new(Peer {
             tx,
             public: public.clone(),
+            relay,
             name: hello.name.clone(),
             platform: hello.platform,
             last_seen: Mutex::new(Instant::now()),
@@ -479,7 +484,7 @@ impl Signal {
         let mut candidates = Vec::new();
         if let Some(p) = public {
             candidates.push(Candidate {
-                addr: format!("{p}:{}", self.cfg.data_port),
+                addr: crate::net::endpoint(&p, self.cfg.data_port),
                 source: CandSource::Public,
             });
         }
@@ -536,28 +541,17 @@ impl Signal {
             return Ok(());
         }
         let token = crate::make_relay_token(&self.cfg.secret, req.session);
-        let relay = format!("{}:{}", self.cfg.public_host, self.cfg.relay_port);
-        // 主控端：initiator = true
-        let grant = RelayGrant {
-            session: req.session,
-            ok: true,
-            reason: String::new(),
-            relay: relay.clone(),
-            token: token.clone(),
-            as_host: false,
-        };
-        self.send_to(from, Kind::RelayGrant, &grant);
-        // 被控端：必须也通知它来配对（initiator = false）。
-        // 少了这一步，跨网直连失败时主控连上中继只会干等，被控端根本不来。
-        let grant_host = RelayGrant {
-            session: req.session,
-            ok: true,
-            reason: String::new(),
-            relay,
-            token,
-            as_host: true,
-        };
-        self.send_to(&req.target, Kind::RelayGrant, &grant_host);
+        let peers = self.peers.lock().unwrap();
+        for (id, as_host) in [(from, false), (req.target.as_str(), true)] {
+            if let Some(peer) = peers.get(id) {
+                let grant = RelayGrant {
+                    session: req.session, ok: true, reason: String::new(),
+                    relay: peer.relay.clone(), token: token.clone(), as_host,
+                };
+                let _ = peer.tx.send(qzoj_proto::encode_msg(Kind::RelayGrant, &grant));
+            }
+        }
+        drop(peers);
         log::info(&format!(
             "为会话 {} 分配中继：主控 {from} + 被控 {}",
             req.session, req.target

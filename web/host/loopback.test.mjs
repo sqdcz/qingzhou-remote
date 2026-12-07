@@ -78,16 +78,19 @@ test('Chromium host requires local gestures and sends only approved, encrypted J
       window.testPickerCalls = 0;
       // Substitute only the OS picker. The browser still produces a MediaStream and encodes a JPEG.
       navigator.mediaDevices.getDisplayMedia = async options => {
-        if (options.audio !== false || !navigator.userActivation.isActive) throw Error('Invalid picker invocation');
+        if (options.video.cursor !== 'always' || options.audio !== false || !navigator.userActivation.isActive) throw Error('Invalid picker invocation');
         window.testPickerCalls++;
         const canvas = document.createElement('canvas');
-        canvas.width = 320;
-        canvas.height = 180;
+        canvas.width = 1024;
+        canvas.height = 576;
         const context = canvas.getContext('2d');
-        const paint = () => {
-          context.fillStyle = '#2277cc';
-          context.fillRect(0, 0, canvas.width, canvas.height);
-        };
+        const texture = context.createImageData(canvas.width, canvas.height);
+        let seed = 8712;
+        for (let i = 0; i < texture.data.length; i += 4) {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          texture.data.set([seed >>> 24, seed >>> 16 & 255, seed >>> 8 & 255, 255], i);
+        }
+        const paint = () => context.putImageData(texture, 0, 0);
         const stream = canvas.captureStream(8);
         paint();
         const timer = setInterval(paint, 100);
@@ -98,6 +101,10 @@ test('Chromium host requires local gestures and sends only approved, encrypted J
       };
     });
     await page.goto('http://127.0.0.1:' + server.address().port + '/web');
+    await page.locator('#quality summary').click();
+    await page.getByLabel('画质', {exact: true}).selectOption('custom');
+    await page.getByLabel('最长边（像素）').fill('640');
+    await page.getByRole('button', {name: '应用画质'}).click();
     await page.locator('#start').click();
     const signaling = await waitFor(() => signal.connections.at(0), 'signaling WebSocket');
     await waitFor(() => signaling.packets(Kind.Hello).at(0), 'host registration');
@@ -137,9 +144,25 @@ test('Chromium host requires local gestures and sends only approved, encrypted J
     data.send(Kind.Auth, new Writer().u64(SESSION).bytes(digest).string('Fixture').u32(WEB).u8(JPEG));
     const ciphertext = await waitFor(() => data.packets(Kind.Video).at(0), 'encrypted browser JPEG');
     const video = readVideo(new Reader(cipher.decrypt(ciphertext)));
-    cipher.clear();
-    assert.deepEqual([video.width, video.height, video.full], [320, 180, true]);
+    assert.deepEqual([video.width, video.height, video.full], [640, 360, true]);
     assert.ok(video.data.length > 100);
+    data.send(Kind.Control, { finish: () => cipher.encrypt(new Writer().u32(9).u16(800).u32(1000).u8(60).finish()) });
+    let seen = 1;
+    function nextCustomFrame() {
+      const frames = data.packets(Kind.Video);
+      while (seen < frames.length) {
+        const next = readVideo(new Reader(cipher.decrypt(frames[seen++])));
+        if (next.width === 800 && next.height === 450) return next;
+      }
+    }
+    const first = await waitFor(nextCustomFrame, 'custom 800 × 450 JPEG');
+    const started = performance.now();
+    await waitFor(nextCustomFrame, 'next frame within the bitrate budget');
+    const interval = performance.now() - started;
+    assert(interval >= first.data.length * 8 / 1000 - 80, 'JPEG pacing must honor the 1000 kbps budget');
+    console.log('Custom JPEG:', first.width, '×', first.height, first.data.length, 'bytes, next frame after', Math.round(interval), 'ms at 1000 kbps');
+    await page.waitForFunction(() => /800 × 450 · 实际 .* fps · 发送 .* Mbps/.test(document.querySelector('#video-stats').textContent));
+    cipher.clear();
 
     await page.locator('#stop').click();
     await waitFor(() => data.packets(Kind.Bye).at(0), 'local stop notification');

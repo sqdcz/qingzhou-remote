@@ -26,7 +26,7 @@ const ADMIN_HTML: &str = include_str!("../web/index.html");
 const WEB_ENTRY: &str = r#"<a class="weblink" href="/web" target="_blank" rel="noopener" title="用浏览器作为被控端">网页被控</a>"#;
 
 pub async fn run(cfg: Config, db: Db) -> Result<(), String> {
-    let addr = format!("{}:{}", cfg.listen_host, cfg.api_port);
+    let addr = crate::net::endpoint(&cfg.listen_host, cfg.api_port);
     let listener = TcpListener::bind(&addr)
         .await
         .map_err(|e| format!("管理接口端口 {addr} 绑定失败：{e}"))?;
@@ -35,7 +35,11 @@ pub async fn run(cfg: Config, db: Db) -> Result<(), String> {
     let ctx = Arc::new(Ctx {
         db,
         token: cfg.admin_token.clone(),
-        // 桥接固定走本机回环：信令可能只监听 127.0.0.1，走公网地址反而连不上
+        bridge_ip: match listener.local_addr().map_err(|e| e.to_string())?.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+            std::net::IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+            ip => ip,
+        },
         signal_port: cfg.signal_port,
         relay_port: cfg.relay_port,
         relay_secret: cfg.secret,
@@ -56,7 +60,7 @@ pub async fn run(cfg: Config, db: Db) -> Result<(), String> {
 struct Ctx {
     db: Db,
     token: String,
-    /// 本机信令端口，WebSocket 桥接要往这里转
+    bridge_ip: std::net::IpAddr,
     signal_port: u16,
     relay_port: u16,
     relay_secret: String,
@@ -150,9 +154,9 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
         ws::upgrade(&mut sock, key).await?;
         let leftover = raw.split_off(head_end);
         if relay {
-            return ws::relay_bridge(sock, leftover, ctx.relay_port, &ctx.relay_secret, &ctx.db).await;
+            return ws::relay_bridge(sock, leftover, SocketAddr::new(ctx.bridge_ip, ctx.relay_port), &ctx.relay_secret, &ctx.db).await;
         }
-        return ws::signal_bridge(sock, leftover, ctx.signal_port).await;
+        return ws::signal_bridge(sock, leftover, SocketAddr::new(ctx.bridge_ip, ctx.signal_port)).await;
     }
 
     // 读 body
@@ -209,6 +213,7 @@ fn viewer_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/viewer/main.mjs" => (JS, include_bytes!("../../../web/viewer/main.mjs")),
         "/viewer/session.mjs" => (JS, include_bytes!("../../../web/viewer/session.mjs")),
         "/viewer/protocol.mjs" => (JS, include_bytes!("../../../web/viewer/protocol.mjs")),
+        "/viewer/quality.mjs" => (JS, include_bytes!("../../../web/viewer/quality.mjs")),
         "/viewer/input.mjs" => (JS, include_bytes!("../../../web/viewer/input.mjs")),
         "/viewer/video.mjs" => (JS, include_bytes!("../../../web/viewer/video.mjs")),
         "/viewer/vendor/chacha.mjs" => (JS, include_bytes!("../../../web/viewer/vendor/chacha.mjs")),

@@ -1,8 +1,10 @@
+import { qualityForm, videoStats } from './quality.mjs';
 import { installInput } from './input.mjs';
 import { WEB, trimPassword } from './protocol.mjs';
 import { endpoints, ViewerSession } from './session.mjs';
 import { JpegScreen } from './video.mjs';
 
+const stats = videoStats(document.querySelector('#video-stats'), '接收');
 const workspace = document.querySelector('#workspace');
 const waiting = document.querySelector('#waiting');
 const form = document.querySelector('#connection-form');
@@ -19,6 +21,9 @@ const hint = document.querySelector('#control-hint');
 const status = document.querySelector('#status');
 let current;
 let address;
+const quality = document.querySelector('#quality');
+qualityForm(quality, settings => current?.setQuality(settings)
+  ? (settings.custom ? '已发送自定义请求。旧版设备将使用清晰档。' : '已发送画质请求。') : '连接已结束。');
 
 function showStatus(text, error = false) {
   status.textContent = text;
@@ -50,12 +55,17 @@ form.addEventListener('submit', event => {
   const end = (message, error) => {
     removeInput?.();
     renderer.close();
+    stats.clear();
     current = undefined;
     device.disabled = password.disabled = connect.disabled = false;
     connect.hidden = false;
     disconnect.hidden = refresh.hidden = screen.hidden = hint.hidden = true;
+    quality.open = false;
+    quality.hidden = true;
+    quality.querySelector('output').textContent = '';
     placeholder.hidden = false;
     monitor.classList.remove('live');
+    screen.classList.remove('embedded-cursor');
     workspace.classList.remove('connected');
     waiting.textContent = '等待设备连接';
     dimensions.textContent = '';
@@ -66,16 +76,17 @@ form.addEventListener('submit', event => {
   try {
     renderer = new JpegScreen(screen, (width, height) => {
       session.frameReady();
+      stats.record(0, 1);
       const size = width + ' × ' + height;
       if (drawnSize === size) return;
       if (!drawnSize) {
         placeholder.hidden = true;
-        screen.hidden = refresh.hidden = hint.hidden = false;
+        quality.hidden = screen.hidden = refresh.hidden = hint.hidden = false;
         monitor.classList.add('live');
         const canControl = session.inputScreen?.platform !== WEB;
         screen.tabIndex = canControl ? 0 : -1;
         hint.textContent = canControl ? '点击画面控制键鼠，按 Esc 退出控制。' : '仅观看 · 对方正在共享浏览器画面。';
-        if (canControl) removeInput = installInput(screen, session, () => session.inputScreen, () => disconnect.focus());
+        if (canControl) removeInput = installInput(screen, session, () => ({ width: screen.width, height: screen.height, platform: session.inputScreen.platform }), () => disconnect.focus());
         disconnect.textContent = '断开连接';
         showStatus('已连接设备 ' + target);
       }
@@ -87,7 +98,8 @@ form.addEventListener('submit', event => {
   }
   const session = new ViewerSession({
     device: target, password: password.value, address, status: showStatus,
-    video: reader => renderer.receive(reader), ended: end,
+    cursorEmbedded: () => screen.classList.add('embedded-cursor'),
+    video: (reader, bytes) => { stats.record(bytes, 0); renderer.receive(reader); }, ended: end,
   });
   password.value = '';
   device.disabled = password.disabled = connect.disabled = true;

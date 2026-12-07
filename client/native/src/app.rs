@@ -790,14 +790,10 @@ impl eframe::App for App {
 
         // 设置页改了服务器地址：落盘 + 断开旧连接 + 立刻重连
         if let Some(requested) = self.st.server_addr_apply.take() {
-            let mut addr = requested.trim().to_string();
-            // 只填了 IP 时补默认端口，用户不用记端口号
-            if !addr.is_empty() && !addr.contains(':') {
-                let port = if addr == "120.220.76.234" { ":29964" } else { ":21116" };
-                addr.push_str(port);
-            }
+            let addr = crate::store::signal_endpoint(&requested).unwrap_or_default();
             if addr.is_empty() {
-                self.st.toast("服务器地址不能为空");
+                self.st.server_busy = false;
+                self.st.toast("请输入有效的服务器名称或 IP，IPv6 带端口时请用 [地址]:端口");
             } else if let Err(error) = crate::store::save_server_addr(&addr) {
                 self.st.toast(format!("无法保存服务器地址：{error}"));
             } else {
@@ -960,9 +956,8 @@ impl eframe::App for App {
             self.last_usage = Some(Instant::now());
             let id = self.st.id.clone();
             let host = self.net.signal_addr.clone();
-            let api = host.split(':').next().unwrap_or("127.0.0.1").to_string();
             std::thread::spawn(move || {
-                if let Some(u) = crate::store::fetch_usage(&api, &id) {
+                if let Some(u) = crate::store::fetch_usage(&host, &id) {
                     let _ = usage_chan().tx.send(u);
                 }
             });

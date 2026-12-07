@@ -17,7 +17,7 @@ const KEYS = new Map([
   ...Array.from({ length: 12 }, (_, i) => ['F' + (i + 1), 112 + i, i < 10 ? 67 + i : 85 + i]),
 ].map(([code, windows, x11]) => [code, [windows, x11]]));
 
-const BUTTONS = [0, 2, 1];  // DOM left/middle/right → native left/right/middle
+const BUTTON_MASKS = [1, 2, 4]; // Native left/right/middle in PointerEvent.buttons order.
 
 export function mousePayload(x, y, action, buttonOrDelta) {
   const writer = new Writer().u32(0).u32(x).u32(y).u32(action);
@@ -32,7 +32,8 @@ export function keyPayload(code, down) {
 export function installInput(canvas, session, getScreen, leaveControl) {
   const scope = new AbortController();
   const keys = new Map();
-  const buttons = new Map();
+  const buttons = new Set();
+  let captured;
   let pendingMove;
   let moveAnimation = 0;
   let lastPoint;
@@ -60,44 +61,63 @@ export function installInput(canvas, session, getScreen, leaveControl) {
     }
   }
 
-  function release() {
+  function releaseButtons() {
     cancelAnimationFrame(moveAnimation);
     moveAnimation = 0;
     pendingMove = undefined;
-    const heldKeys = [...keys.values()];
-    const heldButtons = [...buttons.values()];
-    keys.clear();
+    const held = [...buttons];
     buttons.clear();
-    for (const code of heldKeys) session.input(keyPayload(code, false));
-    for (const button of heldButtons) session.input(mousePayload(...lastPoint, 2, button));
+    if (captured !== undefined && canvas.hasPointerCapture(captured)) canvas.releasePointerCapture(captured);
+    captured = undefined;
+    for (const button of held) session.input(mousePayload(...lastPoint, 2, button));
   }
 
-  listen(canvas, 'mousedown', event => {
-    const button = BUTTONS[event.button];
+  function release() {
+    releaseButtons();
+    const held = [...keys.values()];
+    keys.clear();
+    for (const code of held) session.input(keyPayload(code, false));
+  }
+
+  function updateButtons(mask, next) {
+    for (const [button, bit] of BUTTON_MASKS.entries()) {
+      const down = (mask & bit) !== 0;
+      if (down === buttons.has(button)) continue;
+      sendMove();
+      if (session.input(mousePayload(...next, down ? 1 : 2, button))) {
+        if (down) buttons.add(button);
+        else buttons.delete(button);
+        lastPoint = next;
+      }
+    }
+  }
+
+  listen(canvas, 'pointerdown', event => {
     const next = point(event);
-    if (button === undefined || !next) return;
+    if (!event.isPrimary || !next || !(event.buttons & 7) || captured !== undefined) return;
     event.preventDefault();
     canvas.focus({ preventScroll: true });
-    sendMove();
-    if (session.input(mousePayload(...next, 1, button))) {
-      lastPoint = next;
-      buttons.set(event.button, button);
-    }
+    canvas.setPointerCapture(event.pointerId);
+    captured = event.pointerId;
+    updateButtons(event.buttons, next);
   });
-  listen(window, 'mousemove', event => {
-    if (!buttons.size && (event.target !== canvas || document.activeElement !== canvas)) return;
-    pendingMove = point(event);
-    if (pendingMove && !moveAnimation) moveAnimation = requestAnimationFrame(sendMove);
+  listen(canvas, 'pointermove', event => {
+    if (!event.isPrimary || document.activeElement !== canvas ||
+        (captured !== undefined && event.pointerId !== captured)) return;
+    const next = point(event);
+    if (!next) return;
+    if (captured === event.pointerId) updateButtons(event.buttons, next);
+    pendingMove = next;
+    if (!moveAnimation) moveAnimation = requestAnimationFrame(sendMove);
   });
-  listen(window, 'mouseup', event => {
-    if (!buttons.has(event.button)) return;
-    const button = buttons.get(event.button);
-    const next = point(event) ?? lastPoint;
-    sendMove();
-    buttons.delete(event.button);
-    session.input(mousePayload(...next, 2, button));
-    lastPoint = next;
+  listen(canvas, 'pointerup', event => {
+    if (event.pointerId !== captured) return;
+    updateButtons(0, point(event) ?? lastPoint);
+    releaseButtons();
   });
+  for (const type of ['pointercancel', 'lostpointercapture']) {
+    listen(canvas, type, event => { if (event.pointerId === captured) releaseButtons(); });
+  }
   listen(canvas, 'wheel', event => {
     const next = point(event);
     if (document.activeElement !== canvas || !next || !event.deltaY || event.ctrlKey) return;

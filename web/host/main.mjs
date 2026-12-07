@@ -1,7 +1,9 @@
+import { qualityForm, videoStats } from '../viewer/quality.mjs';
 import { DisplayCapture, selectDisplay } from './capture.mjs';
 import { HostSession } from './session.mjs';
 
 const get = id => document.getElementById(id);
+const stats = videoStats(get('video-stats'), '发送');
 const start = get('start');
 const offline = get('offline');
 const credentials = get('credentials');
@@ -14,6 +16,7 @@ const logout = get('logout');
 const status = get('status');
 
 function render({ state, message, choosing, id, password, peer }) {
+  if (state !== 'streaming') stats.clear();
   const online = state !== 'offline' && state !== 'opening';
   offline.hidden = online;
   start.disabled = state !== 'offline' || choosing;
@@ -53,7 +56,12 @@ if (!supportedOrigin || !self.isSecureContext || self !== top) {
     signal: scheme + '//' + location.host + '/ws',
     relay: scheme + '//' + location.host + '/relay-ws',
   };
-  const host = new HostSession({ address, selectDisplay, capture: new DisplayCapture(preview), changed: render });
+  const host = new HostSession({ address, selectDisplay, capture: new DisplayCapture(preview), changed: render,
+    sent: (bytes, width, height) => stats.record(bytes, 1, width, height) });
+  qualityForm(get('quality'), settings => {
+    host.setQuality(settings);
+    return '已应用共享画质。';
+  });
   localClick(start, () => host.start());
   localClick(choose, () => void host.choose());
   localClick(accept, () => void host.accept());

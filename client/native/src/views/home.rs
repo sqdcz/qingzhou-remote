@@ -226,7 +226,7 @@ fn connect_card(ui: &mut Ui, st: &mut State) {
                 .id(egui::Id::new("remote-id-input"))
                 .hint_text(
                     egui::RichText::new(if st.mode == IdentityMode::Id {
-                        "输入对方 ID 或协助码"
+                        "设备 ID、协助码或主机:端口"
                     } else {
                         "输入对方的协助码"
                     })
@@ -245,7 +245,7 @@ fn connect_card(ui: &mut Ui, st: &mut State) {
 
             ui.add_space(10.0);
 
-            let valid = st.remote_input.replace(' ', "").len() >= 6;
+            let valid = st.remote_input.replace(' ', "").len() >= 6 || qzoj_proto::endpoint::parse(&st.remote_input, None).is_some();
             let br = Rect::from_min_size(pos2(outer.right() + 10.0, outer.top() + 3.0), vec2(74.0, 30.0));
             let mut child2 = ui.new_child(
                 egui::UiBuilder::new().max_rect(br).layout(Layout::top_down(Align::LEFT)),
@@ -297,7 +297,7 @@ fn connect_card(ui: &mut Ui, st: &mut State) {
 
         if connect {
             let id = st.remote_input.replace(' ', "");
-            if id.len() >= 6 {
+            if id.len() >= 6 || qzoj_proto::endpoint::parse(&id, None).is_some() {
                 let name = id.clone();
                 crate::views::ask_connect(st, &id, &name);
             }
@@ -556,6 +556,37 @@ mod workspace_ui_tests {
             }]);
         }
         action
+    }
+
+    #[test]
+    fn home_input_preserves_manual_direct_targets() {
+        for target in ["node.example.ts.net:21118", "100.101.102.103:21118", "[fd7a:115c:a1e0::42]:21118"] {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx);
+            let mut st = State::default();
+            let mut frame = |events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(540.0, 240.0))),
+                    events, ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| connect_card(ui, &mut st));
+                })
+            };
+            let _ = frame(vec![]);
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("remote-id-input")));
+            let output = frame(vec![egui::Event::Text(target.into())]);
+            let pos = output.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "连接" => Some(item.shape.visual_bounding_rect().center()),
+                _ => None,
+            }).expect("连接按钮应可见");
+            for pressed in [true, false] {
+                let _ = frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            assert_eq!(st.dialog.as_ref().map(|d| d.id.as_str()), Some(target));
+        }
     }
 
     #[test]

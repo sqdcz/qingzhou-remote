@@ -8,7 +8,7 @@ import android.graphics.Path
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaFormat
-import android.os.SystemClock
+import android.view.ViewConfiguration
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.Surface
@@ -42,9 +42,11 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
     private val frameCb = object : Choreographer.FrameCallback {
         override fun doFrame(t: Long) {
             if (!looping) return
-            val got = sessions.hasCapacity() && pullFrame()
-            if (got) invalidate()
-            Choreographer.getInstance().postFrameCallback(this)
+            val count = pullAvailableFrames(System::nanoTime) {
+                looping && sessions.hasCapacity() && pullFrame()
+            }
+            if (count > 0) invalidate()
+            if (looping) Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
@@ -54,15 +56,6 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
         private set
 
     private val viewport = RemoteViewport(::updateTransform) { scroll(it) }
-    private var padRx = 0f
-    private var padRy = 0f
-    private var padInit = false
-    private var touching = false
-    private var moved = false
-    private var downAt = 0L
-    private var downX = 0f
-    private var downY = 0f
-
     init {
         setBackgroundColor(0xFF000000.toInt())
         addView(texture, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -90,8 +83,8 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
 
     fun setTouchpad(on: Boolean) {
         if (touchpadMode == on) return
+        drag.cancel()
         touchpadMode = on
-        padInit = false
         cursor.setPos(0f, 0f, false)
     }
 
@@ -133,6 +126,8 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
         }
     }
 
+    internal var onJpegDetected: ((ByteArray) -> Unit)? = null
+
     fun startLoop(initial: ByteArray? = null, w: Int = 0, h: Int = 0) {
         if (w > 0 && h > 0) {
             videoW = w; videoH = h
@@ -147,7 +142,10 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
         Choreographer.getInstance().postFrameCallback(frameCb)
     }
 
+    fun cancelPointer() = drag.cancel()
+
     fun stopLoop() {
+        cancelPointer()
         looping = false
         Choreographer.getInstance().removeFrameCallback(frameCb)
         sessions.stop()
@@ -161,13 +159,17 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
         if (magic != 0x515A4652) return false
         fun u32(o: Int) = ((b[o].toInt() and 0xFF) shl 24) or ((b[o + 1].toInt() and 0xFF) shl 16) or
             ((b[o + 2].toInt() and 0xFF) shl 8) or (b[o + 3].toInt() and 0xFF)
-        if ((b[33].toInt() and 0xFF) != 2) return false
+        localCursor = b[32].toInt() and 2 == 0
+        if ((b[33].toInt() and 0xFF) != 2) {
+            onJpegDetected?.invoke(b)
+            return false
+        }
         val w = u32(24); val h = u32(28)
         if (w <= 0 || h <= 0) return false
         if (w != videoW || h != videoH) {
             videoW = w; videoH = h
+            drag.cancel()
             pointer.reset(w, h)
-            padInit = false
             cursor.setPos(0f, 0f, false)
             // SurfaceTexture 的默认 buffer 尺寸是视图尺寸（竖屏约 720×1600），
             // 和解码输出 1280×720 不一致，MediaCodec 渲染上去也是黑的。
@@ -300,9 +302,9 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
     }
 
     private fun updateCursor() {
-        if (!padInit || videoW <= 0) return
+        if (videoW <= 0) return
         val t = transform()
-        cursor.setPos(t[1] + padRx * t[0], t[2] + padRy * t[0], touchpadMode)
+        cursor.setPos(t[1] + pointer.x * t[0], t[2] + pointer.y * t[0], touchpadMode && localCursor)
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
@@ -311,80 +313,40 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
         updateTransform()
     }
 
-    private fun initPad() {
-        if (!padInit) {
-            padRx = pointer.x.toFloat(); padRy = pointer.y.toFloat(); padInit = true
+    private val drag = RemoteDrag(pointer, ViewConfiguration.get(context).scaledTouchSlop.toFloat())
+    var localCursor = false
+        set(value) {
+            if (field == value) return
+            field = value
+            updateCursor()
         }
-    }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         if (videoW <= 0 || videoH <= 0) return true
         if (viewport.handleTouch(e, width, height)) {
-            touching = false
-            moved = false
+            drag.cancel()
             return true
         }
-
-        if (touchpadMode) {
-            initPad()
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downAt = SystemClock.uptimeMillis(); downX = e.x; downY = e.y
-                    moveX = e.x; moveY = e.y
-                    touching = true; moved = false
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (!touching) return true
-                    if (abs(e.x - downX) + abs(e.y - downY) > 6f) moved = true
-                    if (moved) {
-                        val k = (videoW.toFloat() / width.coerceAtLeast(1)).coerceIn(0.5f, 6f) * 0.9f
-                        padRx = (padRx + (e.x - moveX) * k).coerceIn(0f, (videoW - 1).toFloat())
-                        padRy = (padRy + (e.y - moveY) * k).coerceIn(0f, (videoH - 1).toFloat())
-                        moveX = e.x; moveY = e.y
-                        pointer.sendAt(padRx, padRy, 0); updateCursor()
-                    }
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (touching && !moved) {
-                        pointer.sendAt(padRx, padRy, 0)
-                        val b = if (SystemClock.uptimeMillis() - downAt >= 420L) 1 else 0
-                        pointer.sendAt(padRx, padRy, 1, b); pointer.sendAt(padRx, padRy, 2, b)
-                    }
-                    touching = false; moved = false
-                }
-                MotionEvent.ACTION_CANCEL -> { touching = false; moved = false }
-            }
-            return true
-        }
-
         val t = transform()
-        fun rx(x: Float) = ((x - t[1]) / t[0]).coerceIn(0f, (videoW - 1).toFloat())
-        fun ry(y: Float) = ((y - t[2]) / t[0]).coerceIn(0f, (videoH - 1).toFloat())
+        val rx = (e.x - t[1]) / t[0]
+        val ry = (e.y - t[2]) / t[0]
+        val gain = (videoW / width.coerceAtLeast(1).toFloat()).coerceIn(0.5f, 6f) * 0.9f
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                downAt = SystemClock.uptimeMillis(); downX = e.x; downY = e.y
-                touching = true; moved = false
-                pointer.sendAt(rx(e.x), ry(e.y), 0)
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (abs(e.x - downX) + abs(e.y - downY) > 8f) moved = true
-                if (touching && moved) pointer.sendAt(rx(e.x), ry(e.y), 0)
-            }
-            MotionEvent.ACTION_UP -> {
-                if (touching && !moved) {
-                    pointer.sendAt(rx(e.x), ry(e.y), 0)
-                    val b = if (SystemClock.uptimeMillis() - downAt >= 420L) 1 else 0
-                    pointer.sendAt(rx(e.x), ry(e.y), 1, b); pointer.sendAt(rx(e.x), ry(e.y), 2, b)
+                if (touchpadMode || (rx >= 0 && ry >= 0 && rx < videoW && ry < videoH)) {
+                    drag.down(e.x, e.y, rx, ry, e.eventTime, touchpadMode)
                 }
-                touching = false
             }
-            MotionEvent.ACTION_CANCEL -> touching = false
+            MotionEvent.ACTION_MOVE -> drag.move(e.x, e.y, rx, ry, gain, e.eventTime)
+            MotionEvent.ACTION_UP -> {
+                drag.move(e.x, e.y, rx, ry, gain, e.eventTime)
+                drag.up(e.eventTime)
+            }
+            MotionEvent.ACTION_CANCEL -> drag.cancel()
         }
+        updateCursor()
         return true
     }
-
-    private var moveX = 0f
-    private var moveY = 0f
 
     private class CursorView(context: Context) : View(context) {
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xEEFFFFFF.toInt() }

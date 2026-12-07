@@ -278,7 +278,7 @@ impl Core {
     /* ---- 连接流程 ---- */
 
     fn begin_connect(&mut self, peer: &str, pwd: &str) {
-        if transport::is_ip_port(peer) {
+        if qzoj_proto::endpoint::parse(peer, None).is_some() {
             self.begin_lan_connect(peer, pwd);
             return;
         }
@@ -310,8 +310,8 @@ impl Core {
     /// 无信令局域网直连。密码仍在 TCP 数据通道握手里校验。
     fn begin_lan_connect(&mut self, addr: &str, pwd: &str) {
         let addr = addr.trim().to_string();
-        if !transport::is_ip_port(&addr) {
-            self.ev("failed", &format!("\"reason\":{}", jstr("局域网地址格式应为 IP:端口")));
+        if qzoj_proto::endpoint::parse(&addr, None).is_none() {
+            self.ev("failed", &format!("\"reason\":{}", jstr("直连地址须填写主机名或 IP 及端口")));
             return;
         }
         self.session = new_session_id();
@@ -332,7 +332,7 @@ impl Core {
         std::thread::Builder::new()
             .name("qz-a-lan".into())
             .spawn(move || {
-                let res = match transport::try_direct_with_codecs(&[addr], sid, &pwd, &me, codec_pref()) {
+                let res = match transport::try_direct_with_codecs(&qzoj_proto::endpoint::resolve_direct(&addr), sid, &pwd, &me, codec_pref()) {
                     Some((conn, _, codec, _)) => DirectResult::Ok(conn, codec),
                     None => DirectResult::Fail("局域网直连失败，请确认对方已打开且密码正确".into()),
                 };
@@ -995,7 +995,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativePoll<'l>
 ///  20  h       u32
 ///  24  screenW u32
 ///  28  screenH u32
-///  32  flags   u8   bit0 = 关键帧
+///  32  flags   u8   bit0 = 关键帧，bit1 = 内嵌光标
 ///  33  codec   u8   1 = JPEG，2 = H.264
 ///  34  ...         码流（JPEG 或 Annex-B H.264）
 /// ```
@@ -1025,7 +1025,7 @@ fn pack(f: &Frame) -> Vec<u8> {
     v.extend_from_slice(&f.h.to_be_bytes());
     v.extend_from_slice(&f.screen_w.to_be_bytes());
     v.extend_from_slice(&f.screen_h.to_be_bytes());
-    v.push(if f.key { 1 } else { 0 });
+    v.push(u8::from(f.key) | (u8::from(f.embedded_cursor) << 1));
     v.push(f.codec);
     v.extend_from_slice(&f.data);
     v
@@ -1059,7 +1059,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativePointer<
     v.input(InputKind::Mouse { x, y, action: kind });
 }
 
-/// 按键。code 用 USB HID usage（与桌面端一致）
+/// 按键。Windows 被控端使用 Win32 virtual-key code。
 #[no_mangle]
 pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeKey<'l>(
     _env: JNIEnv<'l>,
@@ -1125,6 +1125,17 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeVideoPre
         quality: quality.clamp(0, 2) as u8,
         fps: fps.clamp(10, 60) as u8,
     });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeVideoCustom<'l>(
+    _env: JNIEnv<'l>, _cls: JClass<'l>, h: jlong, edge: jint, kbps: jint, fps: jint,
+) {
+    let Some(v) = viewer(h) else { return };
+    let fps = fps.clamp(10, 60) as u8;
+    v.control(Control::VideoPref { quality: 2, fps });
+    v.control(Control::VideoCustom { max_edge: edge.clamp(640, 7680) as u16,
+        bitrate_kbps: kbps.clamp(500, 100_000) as u32, fps });
 }
 
 /// 发剪贴板给对方
@@ -1264,6 +1275,7 @@ mod tests {
             screen_w: 1920,
             screen_h: 1080,
             key: true,
+            embedded_cursor: true,
             codec: qzoj_proto::CODEC_JPEG,
             data: vec![0xFF, 0xD8, 0xFF],
         };
@@ -1272,7 +1284,7 @@ mod tests {
         assert_eq!(&p[0..4], &0x515A_4652u32.to_be_bytes());
         assert_eq!(u32::from_be_bytes([p[4], p[5], p[6], p[7]]), 7);
         assert_eq!(u32::from_be_bytes([p[24], p[25], p[26], p[27]]), 1920);
-        assert_eq!(p[32], 1);
+        assert_eq!(p[32], 3);
         assert_eq!(p[33], qzoj_proto::CODEC_JPEG);
         assert_eq!(&p[34..], &[0xFF, 0xD8, 0xFF]);
     }

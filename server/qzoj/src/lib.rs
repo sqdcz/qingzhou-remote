@@ -32,6 +32,7 @@ pub struct Config {
     pub listen_host: String,
     /// 对外公布的地址，写进 RelayGrant 的 relay 字段
     pub public_host: String,
+    pub tailnet_relay_host: Option<String>,
     pub signal_port: u16,
     pub relay_port: u16,
     /// 客户端之间直连用的端口（被控端监听）
@@ -52,6 +53,7 @@ impl Config {
         Self {
             listen_host: get("QZOJ_LISTEN", "0.0.0.0"),
             public_host: get("QZOJ_PUBLIC", "127.0.0.1"),
+            tailnet_relay_host: std::env::var("QZOJ_TAILNET_RELAY").ok().filter(|s| !s.trim().is_empty()),
             signal_port: port("QZOJ_SIGNAL_PORT", 21116),
             relay_port: port("QZOJ_RELAY_PORT", 21117),
             data_port: port("QZOJ_DATA_PORT", 21118),
@@ -85,6 +87,7 @@ pub fn run(role_arg: &str) -> Result<(), String> {
              环境变量：\n\
               QZOJ_LISTEN       监听地址，默认 0.0.0.0\n\
               QZOJ_PUBLIC       对外地址，默认 127.0.0.1\n\
+              QZOJ_TAILNET_RELAY  经 Tailscale 地址接入时通告的中继主机（可选）\n\
               QZOJ_SIGNAL_PORT  信令端口，默认 21116\n\
               QZOJ_RELAY_PORT   中继端口，默认 21117\n\
               QZOJ_DATA_PORT    直连端口，默认 21118\n\

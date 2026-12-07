@@ -148,10 +148,10 @@ def main():
     session = open(os.path.join(ui_dir, "SessionScreen.kt"), encoding="utf-8").read()
     check("RemoteView 有 FILL/FIT 显示模式（消黑边）", "enum class FitMode" in rv and "FILL" in rv)
     check("onDraw 走统一 transform（坐标不再两套算法）", canvas.count("val t = transform(bmp)") >= 2)
-    check("触控板语义：移动不误触左键", "touching = true" in canvas and "moved = true" in canvas and "if (!moved)" in canvas and "if (touching && !moved)" in surface)
+    check("两种解码器使用同一拖动状态机", "RemoteDrag(pointer," in canvas and "RemoteDrag(pointer," in surface)
     check("有滚轮手势", "scroll(" in rv)
     check("外部可触发右键/滚轮（控制板用）", "fun clickButton" in rv and "fun scroll" in rv)
-    check("控制板 UI 已挂到会话页", "if (showPad)" in session and "view?.clickButton(1)" in session and "view?.scroll(1)" in session)
+    check("控制板 UI 已挂到会话页", "if (showPad && controls)" in session and "view?.clickButton(1)" in session and "view?.scroll(1)" in session)
     check("显示模式切换入口存在", "cycleFitMode()" in session and "canvas.cycleFitMode()" in rv and "surface.cycleFitMode()" in rv)
 
     core = open(os.path.join(ROOT, "client/android-core/src/lib.rs"), encoding="utf-8").read()

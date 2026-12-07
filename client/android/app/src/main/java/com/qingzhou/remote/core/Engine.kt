@@ -120,6 +120,10 @@ class Engine private constructor() {
     /** 下发画质与目标帧率（被控端据此调编码参数与采集节奏） */
     fun videoPref(quality: Int, fps: Int) = NativeBridge.nativeVideoPref(handle(), quality, fps)
 
+    fun videoCustom(edge: Int, kbps: Int, fps: Int) = NativeBridge.nativeVideoCustom(handle(), edge, kbps, fps)
+
+    fun key(code: Int, down: Boolean) = NativeBridge.nativeKey(handle(), code, down)
+
     fun setCodecPref(pref: Int) = NativeBridge.nativeSetCodecPref(handle(), pref)
 
     fun text(t: String) = NativeBridge.nativeText(handle(), t)

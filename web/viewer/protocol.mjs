@@ -13,15 +13,23 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 
 export class Writer {
-  #bytes = [];
+  #chunks = [];
+  #length = 0;
 
   bytes(value) {
-    for (const byte of value) this.#bytes.push(byte);
+    this.#chunks.push(value);
+    this.#length += value.length;
     return this;
   }
 
-  u8(value) { this.#bytes.push(value); return this; }
+  u8(value) { return this.bytes(Uint8Array.of(value)); }
   bool(value) { return this.u8(value ? 1 : 0); }
+
+  u16(value) {
+    const bytes = new Uint8Array(2);
+    new DataView(bytes.buffer).setUint16(0, value, true);
+    return this.bytes(bytes);
+  }
 
   u32(value) {
     const bytes = new Uint8Array(4);
@@ -40,7 +48,15 @@ export class Writer {
     return this.u64(bytes.length).bytes(bytes);
   }
 
-  finish() { return Uint8Array.from(this.#bytes); }
+  finish() {
+    const result = new Uint8Array(this.#length);
+    let offset = 0;
+    for (const chunk of this.#chunks) {
+      result.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return result;
+  }
 }
 
 export class Reader {
@@ -62,6 +78,11 @@ export class Reader {
     const value = this.u8();
     if (value > 1) throw new Error('协议字段无效');
     return value === 1;
+  }
+
+  u16() {
+    const bytes = this.bytes(2);
+    return new DataView(bytes.buffer, bytes.byteOffset, 2).getUint16(0, true);
   }
 
   u32() {

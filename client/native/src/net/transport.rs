@@ -82,6 +82,7 @@ pub struct Outbox {
     // Keep nonce allocation and enqueue in one order across producers.
     send_order: Arc<Mutex<()>>,
     tx: mpsc::SyncSender<Vec<u8>>,
+    outstanding: Arc<std::sync::atomic::AtomicUsize>,
     /// 端到端加密器（None = 不加密，信令通道就是 None）
     cipher: Arc<Mutex<Option<Cipher>>>,
 }
@@ -104,6 +105,7 @@ impl Outbox {
         Outbox {
             send_order: Arc::new(Mutex::new(())),
             tx,
+            outstanding: Arc::default(),
             cipher: Arc::new(Mutex::new(None)),
         }
     }
@@ -124,7 +126,19 @@ impl Outbox {
                 msg.encode()?
             }
         };
-        self.tx.send(bytes).map_err(|_| "连接已关闭".to_string())
+        self.enqueue(bytes)
+    }
+
+    pub fn capture_backpressured(&self) -> bool {
+        self.outstanding.load(Ordering::Relaxed) >= 2
+    }
+
+    fn enqueue(&self, bytes: Vec<u8>) -> Result<(), String> {
+        self.outstanding.fetch_add(1, Ordering::Relaxed);
+        self.tx.send(bytes).map_err(|_| {
+            self.outstanding.fetch_sub(1, Ordering::Relaxed);
+            "连接已关闭".to_string()
+        })
     }
 
     pub fn send_raw(&self, kind: Kind, payload: &[u8]) -> Result<(), String> {
@@ -142,7 +156,7 @@ impl Outbox {
                 encode(kind, payload)
             }
         };
-        self.tx.send(bytes).map_err(|_| "连接已关闭".to_string())
+        self.enqueue(bytes)
     }
 }
 
@@ -240,10 +254,12 @@ impl Conn {
                 .ok();
         }
 
+        let outstanding = Arc::<std::sync::atomic::AtomicUsize>::default();
         // 写线程
         {
             let closer = closer.clone();
             let sent = sent.clone();
+            let outstanding = outstanding.clone();
             thread::Builder::new()
                 .name("qz-send".into())
                 .spawn(move || {
@@ -256,21 +272,16 @@ impl Conn {
                             Err(_) => break,
                         };
                         let mut batch = first;
-                        let mut buf = Vec::new();
-                        while let Ok(b) = out_rx.try_recv() {
-                            batch.extend_from_slice(&b);
-                            if batch.len() >= 512 * 1024 {
-                                buf.extend_from_slice(&batch);
-                                batch.clear();
-                            }
-                        }
-                        if !buf.is_empty() {
-                            buf.extend_from_slice(&batch);
-                            batch = std::mem::take(&mut buf);
+                        let mut packets = 1;
+                        while batch.len() < 64 * 1024 {
+                            let Ok(bytes) = out_rx.try_recv() else { break };
+                            batch.extend_from_slice(&bytes);
+                            packets += 1;
                         }
                         if wr.write_all(&batch).is_err() {
                             break 'outer;
                         }
+                        outstanding.fetch_sub(packets, Ordering::Relaxed);
                         sent.add(batch.len() as u64);
                     }
                     closer.store(true, Ordering::Relaxed);
@@ -280,7 +291,7 @@ impl Conn {
         }
 
         Self {
-            out: Outbox { send_order: Arc::new(Mutex::new(())), tx: out_tx, cipher: cipher.clone() },
+            out: Outbox { send_order: Arc::new(Mutex::new(())), tx: out_tx, outstanding, cipher: cipher.clone() },
             cipher,
             rx: in_rx,
             closer,
@@ -398,11 +409,8 @@ pub fn data_addr_list(
     if let Some(a) = mapped {
         push(a.to_string());
     }
-    if let Some(ip) = public_ip {
-        let ip = ip.trim();
-        if !ip.is_empty() {
-            push(format!("{ip}:{port}"));
-        }
+    if let Some(ip) = public_ip.and_then(|ip| ip.trim().parse().ok()) {
+        push(SocketAddr::new(ip, port).to_string());
     }
     v.join(",")
 }

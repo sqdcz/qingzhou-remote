@@ -48,12 +48,13 @@ export class ViewerSession {
   inputScreen;
   #platform;
 
-  constructor({ device, password, address, status, video, ended }) {
+  constructor({ device, password, address, status, video, ended, cursorEmbedded }) {
     this.#device = device;
     this.#password = trimPassword(password);
     this.#address = address;
     this.#status = status;
     this.video = video;
+    this.cursorEmbedded = cursorEmbedded;
     this.ended = ended;
   }
 
@@ -193,10 +194,15 @@ export class ViewerSession {
       this.inputScreen = { width, height, platform: this.#platform };
       this.#advance('streaming');
     } else if (this.#stage === 'streaming' && kind === Kind.Video) {
-      this.video(new Reader(this.#cipher.decrypt(payload)));
+      this.video(new Reader(this.#cipher.decrypt(payload)), payload.length + 5);
     } else if (this.#stage === 'streaming' && kind === Kind.Control) {
       const control = new Reader(this.#cipher.decrypt(payload));
-      if (control.u32() === 2) this.#finish('远端设备结束了本次连接。');
+      const command = control.u32();
+      if (command === 2) this.#finish('远端设备结束了本次连接。');
+      else if (command === 10) {
+        control.end();
+        this.cursorEmbedded?.();
+      }
     }
   }
 
@@ -213,6 +219,14 @@ export class ViewerSession {
       return false;
     }
     this.#send(this.#relay, Kind.Input, this.#cipher.encrypt(payload));
+    return true;
+  }
+
+  setQuality({ quality, fps, maxEdge, bitrate, custom }) {
+    if (this.#stage !== 'streaming' || this.#relay?.readyState !== WebSocket.OPEN) return false;
+    const send = writer => this.#send(this.#relay, Kind.Control, this.#cipher.encrypt(writer.finish()));
+    send(new Writer().u32(8).u8(quality).u8(fps));
+    if (custom) send(new Writer().u32(9).u16(maxEdge).u32(bitrate).u8(fps));
     return true;
   }
 

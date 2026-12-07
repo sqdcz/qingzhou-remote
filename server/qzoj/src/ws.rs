@@ -1,7 +1,7 @@
 //! 桥接浏览器 WebSocket 与本机信令或中继协议。
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use bincode::Options;
@@ -349,7 +349,7 @@ where
 pub(crate) async fn signal_bridge(
     ws: TcpStream,
     leftover: Vec<u8>,
-    port: u16,
+    backend: SocketAddr,
 ) -> Result<(), String> {
     ws.set_nodelay(true).ok();
     let (stream, mut writer) = ws.into_split();
@@ -357,7 +357,7 @@ pub(crate) async fn signal_bridge(
     let hello = timeout(RELAY_AUTH_TIMEOUT, read_web_hello(&mut reader, &mut writer))
         .await.map_err(|_| "网页信令注册超时".to_string())??;
     let Some(hello) = hello else { return Ok(()) };
-    let mut tcp = loopback(port).await?;
+    let mut tcp = connect_backend(backend).await?;
     tcp.write_all(&qzoj_proto::encode_msg(Kind::Hello, &hello)).await.map_err(|e| e.to_string())?;
     transport(reader, writer, tcp, true).await
 
@@ -394,7 +394,7 @@ async fn read_web_hello<W: AsyncWriteExt + Unpin>(reader: &mut WsReader, writer:
 pub(crate) async fn relay_bridge(
     ws: TcpStream,
     leftover: Vec<u8>,
-    port: u16,
+    backend: SocketAddr,
     secret: &str,
     db: &Db,
 ) -> Result<(), String> {
@@ -432,7 +432,7 @@ pub(crate) async fn relay_bridge(
 
     // Connect only after checking the role, session and token. The native relay still
     // validates the same frame and handles rendezvous, metering and the pairing timeout.
-    let mut tcp = loopback(port).await?;
+    let mut tcp = connect_backend(backend).await?;
     tcp.write_all(&packet).await.map_err(|e| e.to_string())?;
     transport(reader, writer, tcp, true).await
 }
@@ -522,14 +522,14 @@ async fn accepted_session(db: &Db, session: SessionId) -> Result<bool, String> {
     .map_err(|e| e.to_string())?
 }
 
-async fn loopback(port: u16) -> Result<TcpStream, String> {
+async fn connect_backend(backend: SocketAddr) -> Result<TcpStream, String> {
     let stream = timeout(
         RELAY_AUTH_TIMEOUT,
-        TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
+        TcpStream::connect(backend),
     )
     .await
     .map_err(|_| "本机协议服务连接超时".to_string())?
-    .map_err(|e| format!("本机协议服务端口 {port} 连接失败：{e}"))?;
+    .map_err(|e| format!("本机协议服务 {backend} 连接失败：{e}"))?;
     stream.set_nodelay(true).ok();
     Ok(stream)
 }

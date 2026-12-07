@@ -48,6 +48,20 @@ button:disabled { opacity: .55; cursor: default; }
 :focus-visible { outline: 3px solid #209c90; outline-offset: 2px; }
 .alternate { display: block; margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid var(--line); color: var(--accent); font-size: .85rem; text-underline-offset: .2em; }
 .stage { overflow: hidden; }
+#quality { padding: .7rem 1rem; border-top: 1px solid var(--line); }
+#quality summary { cursor: pointer; font-weight: 650; }
+.quality-form, .quality-form fieldset { display: flex; flex-wrap: wrap; align-items: end; gap: .7rem; }
+.quality-form { margin: .65rem 0; }
+.quality-form fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+.quality-form legend { padding: 0; font-size: .85rem; }
+.quality-form label { display: grid; gap: .2rem; }
+.quality-form input, .quality-form select { margin: 0; width: 8rem; max-width: 100%; min-height: 2.75rem; padding: .45rem; border: 1px solid var(--line); border-radius: .5rem; color: inherit; background: #fafcfb; font: inherit; }
+.quality-form fieldset p { flex-basis: 100%; margin: 0; font-size: .85rem; color: var(--muted); }
+.quality-form input[type=range] { accent-color: var(--accent); padding: 0; }
+#video-stats { color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums; }
+.quality-form output { width: 100%; color: var(--muted); font-size: .85rem; }
+#screen.embedded-cursor:focus { cursor: none; }
+#screen { touch-action: none; user-select: none; }
 .bar, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
 .bar { min-height: 3.6rem; padding: .6rem 1.1rem; justify-content: space-between; }
 .actions { font-size: .85rem; }

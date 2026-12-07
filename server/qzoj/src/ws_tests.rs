@@ -1,3 +1,4 @@
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::net::TcpListener;
@@ -139,8 +140,8 @@ async fn relays_fragmented_auth_ping_and_native_frames() {
     timeout(Duration::from_secs(5), async {
         let db = fixture_db();
         add_session(&db, SESSION, db::now(), None);
-        let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let port = relay.local_addr().unwrap().port();
+        let relay = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let backend = relay.local_addr().unwrap();
         let (mut browser, gateway) = ws_pair().await;
         let request = auth(SESSION, true);
 
@@ -152,7 +153,7 @@ async fn relays_fragmented_auth_ping_and_native_frames() {
             .await
             .unwrap();
         let bridge = tokio::spawn(async move {
-            relay_bridge(gateway, first[..3].to_vec(), port, SECRET, &db).await
+            relay_bridge(gateway, first[..3].to_vec(), backend, SECRET, &db).await
         });
         assert_eq!(
             server_frame(&mut browser).await,
@@ -217,10 +218,10 @@ async fn rejected_auth_never_opens_the_relay() {
     timeout(Duration::from_secs(5), async {
         let db = fixture_db();
         let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let port = relay.local_addr().unwrap().port();
+        let backend = relay.local_addr().unwrap();
         let (mut browser, gateway) = ws_pair().await;
         let bridge =
-            tokio::spawn(async move { relay_bridge(gateway, Vec::new(), port, SECRET, &db).await });
+            tokio::spawn(async move { relay_bridge(gateway, Vec::new(), backend, SECRET, &db).await });
         browser
             .write_all(&client_frame(0x80 | OP_BINARY, &auth(SESSION, true)))
             .await

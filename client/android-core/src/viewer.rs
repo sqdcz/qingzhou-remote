@@ -36,6 +36,7 @@ pub struct Frame {
     pub screen_w: u32,
     pub screen_h: u32,
     pub key: bool,
+    pub embedded_cursor: bool,
     /// 这一帧是什么编码：CODEC_JPEG 或 CODEC_H264。Kotlin 侧据此选解码器
     pub codec: u8,
     pub data: Vec<u8>,
@@ -52,15 +53,16 @@ struct FrameQueue {
 
 impl FrameQueue {
     fn push(&mut self, f: Frame) -> bool {
-        let complete = f.x == 0 && f.y == 0 && f.w == f.screen_w && f.h == f.screen_h
-            && (f.key || f.codec == CODEC_JPEG);
+        // A tiled JPEG refresh begins with a key tile at (0, 0).
+        let complete = f.x == 0 && f.y == 0
+            && (f.key || (f.codec == CODEC_JPEG && f.w == f.screen_w && f.h == f.screen_h));
         if complete {
             self.frames.clear();
             self.bytes = 0;
             self.waiting_for_key = false;
         } else if self.waiting_for_key {
             return false;
-        } else if self.frames.len() >= 32 || self.bytes + f.data.len() > MAX_FRAME_LEN {
+        } else if self.frames.len() >= 32 || self.bytes + f.data.len() > 4 * MAX_FRAME_LEN {
             self.frames.clear();
             self.bytes = 0;
             self.waiting_for_key = true;
@@ -84,7 +86,7 @@ mod frame_queue_tests {
 
     fn frame(seq: u32, codec: u8, key: bool) -> Frame {
         Frame { seq, x: 0, y: 0, w: if key || codec == CODEC_H264 { 80 } else { 16 }, h: 16,
-            screen_w: 80, screen_h: 16, key, codec, data: vec![0; 5] }
+            screen_w: 80, screen_h: 16, key, embedded_cursor: false, codec, data: vec![0; 5] }
     }
 
     #[test]
@@ -269,6 +271,7 @@ impl Viewer {
             thread::Builder::new()
                 .name("qz-a-recv".into())
                 .spawn(move || {
+                    let mut embedded_cursor = false;
                     let mut got = 0u32;
                     let mut last_stat = Instant::now();
                     while !stop.load(Ordering::Relaxed) {
@@ -280,6 +283,11 @@ impl Viewer {
                         match conn.try_recv() {
                             Some((Kind::Video, payload)) => {
                                 let Ok(vf) = decode::<VideoFrame>(&payload) else { continue };
+                                if vf.screen_w == 0 || vf.screen_h == 0 || vf.screen_w.max(vf.screen_h) > 7680
+                                    || u64::from(vf.screen_w) * u64::from(vf.screen_h) > 7680 * 4320
+                                    || vf.w == 0 || vf.h == 0 || vf.x.saturating_add(vf.w) > vf.screen_w
+                                    || vf.y.saturating_add(vf.h) > vf.screen_h { continue; }
+                                let codec = if vf.data.starts_with(&[0xff, 0xd8]) { CODEC_JPEG } else { codec };
                                 // 只做尺寸记录，不解码
                                 *shared.screen.lock().unwrap() = (vf.screen_w, vf.screen_h);
                                 if vf.key {
@@ -296,6 +304,7 @@ impl Viewer {
                                     screen_w: vf.screen_w,
                                     screen_h: vf.screen_h,
                                     key: vf.key,
+                                    embedded_cursor,
                                     codec,
                                     data: vf.data,
                                 };
@@ -310,7 +319,9 @@ impl Viewer {
                                 break;
                             }
                             Some((Kind::Control, payload)) => {
-                                if let Ok(Control::Pong(t)) = decode::<Control>(&payload) {
+                                let control = decode::<Control>(&payload);
+                                if matches!(control, Ok(Control::CursorEmbedded)) { embedded_cursor = true; }
+                                if let Ok(Control::Pong(t)) = control {
                                     if ping_at.load(Ordering::Relaxed) == t {
                                         let d = now_ms().saturating_sub(t);
                                         let d = d.min(u32::MAX as u64) as u32;
