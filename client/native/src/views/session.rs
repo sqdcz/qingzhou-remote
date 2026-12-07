@@ -282,11 +282,12 @@ fn capture_input(ui: &egui::Ui, img: Rect, size: Vec2, id: egui::Id, enabled: bo
     if enabled && img.is_positive() && size.x >= 1.0 && size.y >= 1.0 && ctx.input(|i| i.focused) {
         let response = ui.interact(img, id.with("stage"), Sense::click_and_drag());
         let over_stage = response.contains_pointer();
+        let stage_keyboard = ctx.memory(|m| m.focused().map_or(true, |focus| focus == response.id));
         if over_stage { ctx.set_cursor_icon(egui::CursorIcon::Default); }
         ctx.input(|i| {
             for event in &i.events {
                 state.event(event, img, size, &mut emit);
-                if over_stage {
+                if over_stage && stage_keyboard {
                     if let egui::Event::Text(text) = event {
                         if !text.is_empty() { emit(qzoj_proto::InputKind::Text(text.clone())); }
                     }

@@ -50,7 +50,7 @@ impl VideoSettings {
     pub fn show(&mut self, ui: &mut Ui) {
         ui.columns(2, |cols| {
             let ui = &mut cols[0];
-            ui.label("分辨率");
+            ui.label("分辨率").on_hover_text("保持原屏比例，按最长边限制输出尺寸。");
             ComboBox::from_id_salt("resolution").width(ui.available_width().min(140.0))
                 .selected_text(if self.custom_edge { "自定义".into() } else { self.resolution_label() })
                 .show_ui(ui, |ui| {
@@ -63,6 +63,7 @@ impl VideoSettings {
                     ui.selectable_value(&mut self.custom_edge, true, "自定义");
                 });
             if self.custom_edge {
+                ui.small("最长边");
                 ui.add(DragValue::new(&mut self.max_edge).range(640..=7680).suffix(" px").update_while_editing(false));
             }
             let ui = &mut cols[1];
