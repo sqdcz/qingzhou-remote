@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { openPublicBrowser } from './public-web-browser.mjs';
 import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -30,7 +30,8 @@ const account = 'qingzhou-web-bridge@' + env.QINGZHOU_BRIDGE_HOST;
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const expected = new Map();
 for (const [route, file] of [['/viewer', 'viewer.html'], ['/web', 'index.html']]) {
-  expected.set(route, digest(await readFile(new URL('../../web/' + file, import.meta.url))));
+  const asset = env.QINGZHOU_RELEASE_WEB_DIR ? join(env.QINGZHOU_RELEASE_WEB_DIR, file) : new URL('../../web/' + file, import.meta.url);
+  expected.set(route, digest(await readFile(asset)));
 }
 async function check(origin) {
   const browser = await openPublicBrowser(chromium, origin);
@@ -81,7 +82,8 @@ for (;;) {
   try {
     if (candidate !== verified) {
       const script = fileURLToPath(new URL('./verify-public-web.mjs', import.meta.url));
-      await exec(process.execPath, [script, candidate], { windowsHide: true, timeout: 150000 });
+      const args = env.QINGZHOU_RELEASE_WEB_DIR ? [script, candidate, '--quality'] : [script, candidate];
+      await exec(process.execPath, args, { windowsHide: true, timeout: 150000 });
       verified = candidate;
       console.log(new Date().toISOString(), 'end-to-end passed', candidate);
     }

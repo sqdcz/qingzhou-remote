@@ -25,23 +25,37 @@ try {
   for (const page of [host, viewer]) {
     page.on('websocket', ws => sockets.add(ws.url()));
   }
-  await host.addInitScript(() => {
+  const checkQuality = process.argv.includes('--quality');
+  await host.addInitScript(checkQuality => {
     Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { value: async () => {
       const canvas = document.createElement('canvas');
-      canvas.width = 320;
-      canvas.height = 180;
+      canvas.width = checkQuality ? 960 : 320;
+      canvas.height = checkQuality ? 540 : 180;
       const ctx = canvas.getContext('2d');
-      const paint = () => { ctx.fillStyle = '#1670e0'; ctx.fillRect(0, 0, 320, 180); };
+      const paint = () => { ctx.fillStyle = '#1670e0'; ctx.fillRect(0, 0, canvas.width, canvas.height); };
       paint();
       const stream = canvas.captureStream(10);
       const timer = setInterval(paint, 100);
       stream.getVideoTracks()[0].addEventListener('ended', () => clearInterval(timer));
       return stream;
     }});
-  });
+  }, checkQuality);
   await host.goto(url + '/web');
+  if (checkQuality) {
+    await host.locator('#quality summary').click();
+    const form = host.locator('#quality form');
+    await form.locator('[name=mode]').selectOption('custom');
+    await form.locator('[name=bitrate]').fill('500');
+    await form.locator('[name=fps]').fill('10');
+    await form.locator('button[type=submit]').click();
+    await host.locator('#quality summary').click();
+  }
   await host.locator('#start').click();
-  await host.locator('#credentials').waitFor();
+  try {
+    await host.locator('#credentials').waitFor();
+  } catch (error) {
+    throw new Error('Registration unavailable. Host: ' + await host.locator('#status').textContent(), {cause: error});
+  }
   const device = (await host.locator('#device').textContent()).trim();
   const password = (await host.locator('#password').textContent()).trim();
   await viewer.goto(url + '/viewer');
@@ -67,6 +81,36 @@ try {
     return r < 45 && g > 85 && g < 140 && b > 180;
   });
   const firstFrameMs = Date.now() - accepted;
+  if (checkQuality) {
+    for (const [page, edge, height] of [[viewer, 640, 360], [host, 800, 450]]) {
+      await page.locator('#quality summary').click();
+      const form = page.locator('#quality form');
+      await form.locator('[name=mode]').selectOption('custom');
+      for (const preset of ['3840', '7680']) {
+        await form.locator('[name=resolution]').selectOption(preset);
+        assert.equal(await form.locator('[name=maxEdge]').inputValue(), preset);
+      }
+      await form.locator('[name=maxEdge]').fill(String(edge));
+      assert.equal(await form.locator('[name=resolution]').inputValue(), 'other');
+      await form.locator('[name=bitrate]').fill('1500');
+      assert.equal(await form.locator('[name=slider]').inputValue(), '1500');
+      await form.locator('[name=fps]').fill('12');
+      await form.locator('button[type=submit]').click();
+      await viewer.waitForFunction(([width, height]) => {
+        const c = document.querySelector('#screen');
+        return c.width === width && c.height === height;
+      }, [edge, height], {timeout: 30_000});
+      await page.locator('#quality summary').click();
+    }
+    await viewer.locator('#refresh').click();
+    for (const [page, direction] of [[viewer, '接收'], [host, '发送']]) {
+      await page.waitForFunction(direction => {
+        const text = document.querySelector('#video-stats').textContent;
+        return text.includes(direction) && /[1-9]\d*(?:\.\d+)? fps/.test(text);
+      }, direction);
+    }
+    console.log('Verified viewer and host quality changes at 640x360 and 800x450, refresh action and both frame-rate counters.');
+  }
   const stopped = Date.now();
   await host.locator('#stop').click();
   assert.equal(await host.locator('#preview').evaluate(v => v.srcObject), null);
