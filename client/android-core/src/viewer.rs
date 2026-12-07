@@ -10,13 +10,11 @@
 //!
 //! 所以这里的职责收窄成三件事：
 //!
-//! 1. 收 `VideoFrame`，原样放进一个"最新帧"槽位（覆盖式，不排队）
+//! 1. 按序缓存未绘制的差分矩形或 H.264 参考帧
 //! 2. 把输入事件和控制指令排队发出去
 //! 3. 维护统计（fps / kbps / rtt）
-//!
-//! 覆盖式槽位是刻意的：网络比屏幕快的时候，排队只会让画面越来越延迟。
-//! 丢掉中间帧、永远只显示最新的，才是远程桌面该有的行为。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -43,10 +41,74 @@ pub struct Frame {
     pub data: Vec<u8>,
 }
 
+/// A partial JPEG and an H.264 P-frame both depend on earlier updates.
+/// On overload request one replacement, then resume from it.
+#[derive(Default)]
+struct FrameQueue {
+    frames: VecDeque<Arc<Frame>>,
+    bytes: usize,
+    waiting_for_key: bool,
+}
+
+impl FrameQueue {
+    fn push(&mut self, f: Frame) -> bool {
+        let complete = f.x == 0 && f.y == 0 && f.w == f.screen_w && f.h == f.screen_h
+            && (f.key || f.codec == CODEC_JPEG);
+        if complete {
+            self.frames.clear();
+            self.bytes = 0;
+            self.waiting_for_key = false;
+        } else if self.waiting_for_key {
+            return false;
+        } else if self.frames.len() >= 32 || self.bytes + f.data.len() > MAX_FRAME_LEN {
+            self.frames.clear();
+            self.bytes = 0;
+            self.waiting_for_key = true;
+            return true;
+        }
+        self.bytes += f.data.len();
+        self.frames.push_back(Arc::new(f));
+        false
+    }
+
+    fn pop(&mut self) -> Option<Arc<Frame>> {
+        let f = self.frames.pop_front()?;
+        self.bytes -= f.data.len();
+        Some(f)
+    }
+}
+
+#[cfg(test)]
+mod frame_queue_tests {
+    use super::*;
+
+    fn frame(seq: u32, codec: u8, key: bool) -> Frame {
+        Frame { seq, x: 0, y: 0, w: if key || codec == CODEC_H264 { 80 } else { 16 }, h: 16,
+            screen_w: 80, screen_h: 16, key, codec, data: vec![0; 5] }
+    }
+
+    #[test]
+    fn keep_all_dependencies_and_recover_once_on_overload() {
+        for codec in [CODEC_H264, CODEC_JPEG] {
+            let mut q = FrameQueue::default();
+            for n in 0..5 { assert!(!q.push(frame(n, codec, n == 0))); }
+            for n in 0..5 { assert_eq!(q.pop().unwrap().seq, n); }
+            for n in 5..37 { assert!(!q.push(frame(n, codec, false))); }
+            assert!(q.push(frame(37, codec, false)));
+            assert!(!q.push(frame(38, codec, false)));
+            assert!(q.pop().is_none());
+            assert!(!q.push(frame(39, codec, true)));
+            assert!(!q.push(frame(40, codec, false)));
+            assert_eq!(q.pop().unwrap().seq, 39);
+            assert_eq!(q.pop().unwrap().seq, 40);
+            assert_eq!(q.bytes, 0);
+        }
+    }
+}
+
 /// 会话共享状态。UI 线程（JNI 调用）与收包线程都碰它。
 pub struct Shared {
-    /// 最新一帧。取走即清空，避免同一帧被重复绘制
-    pub frame: Mutex<Option<Arc<Frame>>>,
+    frame: Mutex<FrameQueue>,
     /// 累计收到的帧数 / 关键帧数
     pub frames: AtomicU64,
     pub keys: AtomicU64,
@@ -69,7 +131,7 @@ pub struct Shared {
 impl Shared {
     fn new() -> Self {
         Self {
-            frame: Mutex::new(None),
+            frame: Mutex::new(FrameQueue::default()),
             frames: AtomicU64::new(0),
             keys: AtomicU64::new(0),
             fps10: AtomicU32::new(0),
@@ -225,7 +287,6 @@ impl Viewer {
                                 }
                                 shared.frames.fetch_add(1, Ordering::Relaxed);
                                 got += 1;
-                                // 覆盖式：直接替换，不排队
                                 let f = Frame {
                                     seq: vf.seq,
                                     x: vf.x,
@@ -238,16 +299,10 @@ impl Viewer {
                                     codec,
                                     data: vf.data,
                                 };
-                                // 覆盖式：直接替换，不排队。
-                                // **但关键帧不能这么顶掉**：H.264 的 P 帧要靠关键帧做参考，
-                                // 一帧 IDR 还没被 UI 取走就被后面的 P 帧覆盖，解码器永远
-                                // 拿不到参考帧，画面就一直黑（真机踩过）。
-                                {
-                                    let mut slot = shared.frame.lock().unwrap();
-                                    let pending_key = matches!(slot.as_ref(), Some(old) if old.key);
-                                    if !pending_key || f.key {
-                                        *slot = Some(Arc::new(f));
-                                    }
+                                let request_key = shared.frame.lock().unwrap().push(f);
+                                if request_key {
+                                    let request = qzoj_proto::serialize(&Control::Keyframe);
+                                    let _ = file_out.send_raw(Kind::Control, &request);
                                 }
                             }
                             Some((Kind::Bye, _)) => {
@@ -342,9 +397,9 @@ impl Viewer {
         self.shared.alive.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed)
     }
 
-    /// 取走最新一帧（没有新帧返回 None）
+    /// 取走下一块待绘制的画面。
     pub fn take_frame(&self) -> Option<Arc<Frame>> {
-        self.shared.frame.lock().ok()?.take()
+        self.shared.frame.lock().ok()?.pop()
     }
 
     pub fn take_clipboard(&self) -> Option<String> {

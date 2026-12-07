@@ -274,6 +274,7 @@ pub struct State {
     pub cancel_connect: bool,
     /// 用户点了失败卡上的「重试」
     pub retry_connect: bool,
+    pub last_target: Option<(String, String)>,
     /// 会话意外断开后的自动重连上下文
     pub session_retry: Option<SessionRetry>,
     /// 安全锁定：解锁密码输入框内容
@@ -494,6 +495,7 @@ impl Default for State {
             last_pwd: String::new(),
             cancel_connect: false,
             retry_connect: false,
+            last_target: None,
             session_retry: None,
             lock_pwd: String::new(),
             lock_confirm: String::new(),
@@ -940,16 +942,15 @@ impl eframe::App for App {
         if self.st.retry_connect {
             self.st.retry_connect = false;
             // 重试沿用上次的 ID 和密码，不再让用户重敲一遍
-            let id = self.st.remote_input.replace(' ', "");
-            let pwd = self.st.last_pwd.clone();
-            if !id.is_empty() && !pwd.is_empty() {
-                self.st.phase = None;
-                self.st.pending_request = Some((id.clone(), id, pwd));
+            if let Some((id, name)) = self.st.last_target.clone() {
+                self.st.pending_request = Some((id, name, self.st.last_pwd.clone()));
             }
         }
 
         // 用户点了"连接"：交给网络层
         if let Some((id, name, pwd)) = self.st.pending_request.take() {
+            self.st.session_retry = None;
+            self.st.last_target = Some((id.clone(), name.clone()));
             self.net.begin_connect(&mut self.st, &id, &name, pwd);
         }
 
@@ -991,51 +992,24 @@ impl eframe::App for App {
 
         // 安全锁定时不渲染任何底层内容，杜绝交互穿透
         if !st.is_locked() {
-        egui::SidePanel::left("sidebar")
-            .exact_width(SIDEBAR_W)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(pal.bg_sidebar))
-            .show(ctx, |ui| {
-                sidebar(ui, st);
-            });
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(pal.bg))
-            .show(ctx, |ui| {
-                titlebar(ui, st);
-                let pal = st.pal();
-                // 侧栏右侧 1px 分隔线：SidePanel 自带的边框太粗，这里自己画
-                ui.painter().vline(
-                    ui.max_rect().left(),
-                    ui.max_rect().y_range(),
-                    Stroke::new(1.0, pal.border),
-                );
-
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        content(ui, st);
+            if st.session.is_some() {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    titlebar(ui, st);
+                    views::session::show(ui, st, &mut self.net);
+                });
+            } else if st.phase.is_some() {
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.bg)).show(ctx, |ui| {
+                    titlebar(ui, st);
+                    ui.add_enabled_ui(st.dialog.is_none() && st.incoming.is_none() && !st.lock_guide, |ui| {
+                        views::home::outgoing_connection(ui, st);
                     });
-            });
-
-        // 会话窗口是覆盖层
-        if st.session.is_some() {
-            views::session::show(ctx, st, &mut self.net);
-        }
-
-
-        // 连接确认框
-        if st.dialog.is_some() {
-            views::dialog::show(ctx, st);
-        }
-
-        // 别人要连本机
-        if st.incoming.is_some() {
-            views::incoming::show(ctx, st);
-        }
-
-        // toast 浮在最上层
-        draw_toast(ctx, st);
+                });
+            } else {
+                main_shell(ctx, st, &pal);
+            }
+            if st.dialog.is_some() { views::dialog::show(ctx, st); }
+            if st.incoming.is_some() { views::incoming::show(ctx, st); }
+            draw_toast(ctx, st);
         } // end if !st.is_locked()
 
         // 安全锁定遮罩：盖住一切，输入密码才能解锁
@@ -1048,6 +1022,43 @@ impl eframe::App for App {
 /* ==========================================================================
    外壳：标题栏
    ========================================================================== */
+
+fn main_shell(ctx: &egui::Context, st: &mut State, pal: &Palette) {
+    egui::SidePanel::left("sidebar")
+        .exact_width(SIDEBAR_W)
+        .resizable(false)
+        .frame(egui::Frame::new().fill(pal.bg_sidebar))
+        .show(ctx, |ui| {
+            sidebar(ui, st);
+        });
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(pal.bg))
+        .show(ctx, |ui| {
+            titlebar(ui, st);
+            let pal = st.pal();
+            // 侧栏右侧 1px 分隔线：SidePanel 自带的边框太粗，这里自己画
+            ui.painter().vline(
+                ui.max_rect().left(),
+                ui.max_rect().y_range(),
+                Stroke::new(1.0, pal.border),
+            );
+
+            if st.host_wait.is_some() || st.session_retry.is_some() {
+                let inset = ((ui.available_width() - theme::CONTENT_MAX_W) / 2.0).max(16.0);
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(inset.min(127.0) as i8, 4)).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("connection-status").max_height(ui.available_height() * 0.48).show(ui, |ui| {
+                        views::home::connection_status(ui, st);
+                    });
+                });
+            }
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    content(ui, st);
+                });
+        });
+}
 
 fn titlebar(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();

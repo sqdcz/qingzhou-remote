@@ -106,9 +106,15 @@ class RemoteCanvasView(context: Context) : View(context) {
     private val frameCb = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             if (!looping) return
-            val got = pullFrame()
-            if (got) invalidate()
-            Choreographer.getInstance().postFrameCallback(this)
+            // A capture can produce up to four separate JPEG rectangles.
+            val deadline = System.nanoTime() + 4_000_000L
+            var painted = 0
+            while (painted < 4 && looping && pullFrame()) {
+                painted++
+                if (System.nanoTime() >= deadline) break
+            }
+            if (painted > 0) invalidate()
+            if (looping) Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
@@ -120,6 +126,7 @@ class RemoteCanvasView(context: Context) : View(context) {
 
     fun stopLoop() {
         looping = false
+        Choreographer.getInstance().removeFrameCallback(frameCb)
     }
 
     /** 远端分辨率，给侧边面板显示用 */

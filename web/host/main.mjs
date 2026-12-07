@@ -27,7 +27,8 @@ function render({ state, message, choosing, id, password, peer }) {
   accept.disabled = choosing;
   const awaitingConsent = ['pending', 'choosing', 'preview'].includes(state);
   stop.textContent = awaitingConsent ? '拒绝本次请求' : '立即停止共享';
-  preview.hidden = !peer || state === 'pending';
+  preview.hidden = !peer || state === 'pending' || state === 'choosing';
+  get('placeholder').hidden = !preview.hidden;
   logout.hidden = !online;
   status.dataset.state = state;
   status.textContent = message;

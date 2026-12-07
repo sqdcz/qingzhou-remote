@@ -143,7 +143,8 @@ private fun Root() {
     var peer by remember { mutableStateOf(prefs.lastPeer) }
     var pwd by remember { mutableStateOf(prefs.lastPwd) }
     val inSession by engine.inSession.collectAsStateWithLifecycle()
-    var connecting by remember { mutableStateOf<String?>(null) }
+    val progress = ConnectionProgressState
+    val activePeer by engine.peer.collectAsStateWithLifecycle()
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var showKeyboard by remember { mutableStateOf(false) }
     var secondaryOn by remember { mutableStateOf(false) }
@@ -157,7 +158,6 @@ private fun Root() {
     val starting = preparedServer != server || startedServer != server
     LaunchedEffect(server) {
         preparedServer = null
-        connecting = null
         // 接收文件落到 App 自己的外部目录，不需要存储权限，卸载时随之清理
         withContext(Dispatchers.IO) {
             val dl = File(ctx.getExternalFilesDir(null), "Downloads").apply { mkdirs() }
@@ -177,19 +177,10 @@ private fun Root() {
             when (e) {
                 is Event.Online -> notify("已连上服务器")
                 is Event.Offline -> notify("服务器断开：${e.reason}（${e.retry} 秒后重试）")
-                is Event.Connecting -> connecting = e.stage
-                is Event.Failed -> {
-                    connecting = null
-                    notify(e.reason)
-                }
-                is Event.Connected -> {
-                    connecting = null
-                    notify("已连接 · ${e.path}")
-                }
+                is Event.Failed -> if (progress.stages.isEmpty()) notify(e.reason)
                 is Event.Ended -> {
                     showKeyboard = false
                     secondaryOn = false
-                    connecting = null
                     notify(e.reason)
                 }
                 is Event.IncomingRejected -> notify("${e.from} 想连你，手机版暂不支持被控")
@@ -243,6 +234,8 @@ private fun Root() {
             if (inSession) {
                 SessionScreen(
                     snack = snack,
+                    peer = activePeer.ifBlank { peer },
+                    path = progress.path,
                     onBack = { engine.disconnect() },
                     onKeyboard = { showKeyboard = true },
                     secondaryOn = secondaryOn,
@@ -259,6 +252,10 @@ private fun Root() {
                         }
                     },
                 )
+            } else if (progress.stages.isNotEmpty()) {
+                BackHandler { progress.leave() }
+                ConnectionProgress(peer, progress.stages, progress.failure, progress.cancelling,
+                    onLeave = progress::leave, onRetry = { progress.connect(peer.trim(), pwd) })
             } else if (showSettings) {
                 SettingsScreen(
                     prefs = prefs,
@@ -288,15 +285,14 @@ private fun Root() {
                         pwd = it
                         prefs.lastPwd = it
                     },
-                    connecting = if (starting) "正在连接服务器" else connecting,
+                    connecting = if (starting) "正在连接服务器" else null,
                     onConnect = {
                         val target = peer.trim()
                         val lanDirect = target.contains(':')
                         if (target.isBlank() || (!lanDirect && server.isBlank())) {
                             scope.launch { snack.showSnackbar(if (lanDirect) "请填写局域网 IP:端口" else "请先填服务器地址") }
                         } else {
-                            connecting = "正在连接设备"
-                            engine.connect(target, pwd)
+                            progress.connect(target, pwd)
                         }
                     },
                     onOpenSettings = { showSettings = true },

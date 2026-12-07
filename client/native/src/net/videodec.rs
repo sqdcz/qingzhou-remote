@@ -13,6 +13,15 @@ use qzoj_proto::CODEC_H264;
 
 use super::jpegdec::{self, Decoded};
 
+#[inline]
+fn bt601_rgba(y: u8, cb: u8, cr: u8) -> [u8; 4] {
+    let luma = 298 * (y as i32 - 16) + 128;
+    let u = cb as i32 - 128;
+    let v = cr as i32 - 128;
+    let channel = |n: i32| ((n >> 8).clamp(0, 255)) as u8;
+    [channel(luma + 409 * v), channel(luma - 100 * u - 208 * v), channel(luma + 516 * u), 255]
+}
+
 pub struct Decoder {
     /// H.264 解码器只有协商到该编码时才创建
     h264: Option<openh264::decoder::Decoder>,
@@ -41,7 +50,17 @@ impl Decoder {
             let Some(yuv) = yuv else { return Ok(None) };
             let (w, h) = yuv.dimensions();
             let mut pixels = vec![0u8; w * h * 4];
-            yuv.write_rgba8(&mut pixels);
+            // openh264 0.6 的 read_rgb8 输出 BT.601 视频范围，write_rgba8
+            // 却按全范围转换；直接调用会把 RGB 黑白压成约 16..235。
+            let (ys, us, vs) = yuv.strides();
+            let (yp, up, vp) = (yuv.y(), yuv.u(), yuv.v());
+            for (row, out) in pixels.chunks_exact_mut(w * 4).enumerate() {
+                for (x, pixel) in out.chunks_exact_mut(4).enumerate() {
+                    pixel.copy_from_slice(&bt601_rgba(
+                        yp[row * ys + x], up[row / 2 * us + x / 2], vp[row / 2 * vs + x / 2],
+                    ));
+                }
+            }
             return Ok(Some(Decoded { width: w as u32, height: h as u32, pixels }));
         }
         jpegdec::decode(data).map(Some)

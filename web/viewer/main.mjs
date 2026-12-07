@@ -1,8 +1,10 @@
 import { installInput } from './input.mjs';
-import { trimPassword } from './protocol.mjs';
+import { WEB, trimPassword } from './protocol.mjs';
 import { endpoints, ViewerSession } from './session.mjs';
 import { JpegScreen } from './video.mjs';
 
+const workspace = document.querySelector('#workspace');
+const waiting = document.querySelector('#waiting');
 const form = document.querySelector('#connection-form');
 const device = document.querySelector('#device');
 const password = document.querySelector('#password');
@@ -54,6 +56,8 @@ form.addEventListener('submit', event => {
     disconnect.hidden = refresh.hidden = screen.hidden = hint.hidden = true;
     placeholder.hidden = false;
     monitor.classList.remove('live');
+    workspace.classList.remove('connected');
+    waiting.textContent = '等待设备连接';
     dimensions.textContent = '';
     showStatus(message, error);
     if (document.activeElement === document.body) password.focus({ preventScroll: true });
@@ -68,6 +72,10 @@ form.addEventListener('submit', event => {
         placeholder.hidden = true;
         screen.hidden = refresh.hidden = hint.hidden = false;
         monitor.classList.add('live');
+        const canControl = session.inputScreen?.platform !== WEB;
+        screen.tabIndex = canControl ? 0 : -1;
+        hint.textContent = canControl ? '点击画面控制键鼠，按 Esc 退出控制。' : '仅观看 · 对方正在共享浏览器画面。';
+        if (canControl) removeInput = installInput(screen, session, () => session.inputScreen, () => disconnect.focus());
         disconnect.textContent = '断开连接';
         showStatus('已连接设备 ' + target);
       }
@@ -81,12 +89,14 @@ form.addEventListener('submit', event => {
     device: target, password: password.value, address, status: showStatus,
     video: reader => renderer.receive(reader), ended: end,
   });
-  removeInput = installInput(screen, session, () => session.inputScreen, () => disconnect.focus());
   password.value = '';
   device.disabled = password.disabled = connect.disabled = true;
   connect.hidden = true;
   disconnect.textContent = '取消连接';
   disconnect.hidden = false;
+  waiting.textContent = '正在建立连接';
+  workspace.classList.add('connected');
+  disconnect.focus({ preventScroll: true });
   current = session;
   void session.start();
 });

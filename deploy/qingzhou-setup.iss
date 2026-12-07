@@ -1,4 +1,4 @@
-﻿; 轻舟远程 · Windows 安装包（Inno Setup 6）
+; 轻舟远程 · Windows 安装包（Inno Setup 6）
 ;
 ; 这是编译脚本，不是安装包本体。两条分发路线：
 ;   A. 绿色版：deploy\windows\qingzhou-native.exe 已交叉编译好，拷到 Windows 双击即用，无需安装。
@@ -15,7 +15,7 @@
 
 #define MyAppName "轻舟远程"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.1-beta.6"
+  #define MyAppVersion "1.0.1-beta.7"
 #endif
 #ifndef MyAppPublisher
   #define MyAppPublisher "轻舟远程开源社区"

@@ -1,4 +1,4 @@
-﻿; 轻舟远程 · Windows 安装包（NSIS 3）
+; 轻舟远程 · Windows 安装包（NSIS 3）
 ; 在 Linux 上就能编译：
 ;   makensis deploy/qingzhou-setup.nsi
 ; 自定义已编译的 exe 路径：makensis -DBIN_PATH=... deploy/qingzhou-setup.nsi
@@ -8,7 +8,7 @@
 ;   cd client/native && cargo build --release --target x86_64-pc-windows-gnu
 
 !define APP_NAME "轻舟远程"
-!define APP_VERSION "1.0.1-beta.6"
+!define APP_VERSION "1.0.1-beta.7"
 !define APP_PUBLISHER "轻舟远程开源社区"
 !define APP_EXE "qingzhou-native.exe"
 !define ICON_SOURCE "..\client\native\res\qz.ico"

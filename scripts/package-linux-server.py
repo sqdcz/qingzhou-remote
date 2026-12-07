@@ -46,7 +46,10 @@ def package(binary, output):
                 info.create_system = 3
                 executable = name in ('qzoj-server', 'install-server.sh', 'upgrade-server.py')
                 info.external_attr = (stat.S_IFREG | (0o755 if executable else 0o644)) << 16
-                bundle.writestr(info, dest.read_bytes(), compress_type=ZIP_DEFLATED)
+                content = dest.read_bytes()
+                if name in ('install-server.sh', 'upgrade-server.py'):
+                    content = content.replace(b'\r\n', b'\n')
+                bundle.writestr(info, content, compress_type=ZIP_DEFLATED)
         with ZipFile(archive) as bundle:
             if bundle.testzip() or bundle.read('qzoj-server') != binary.read_bytes():
                 raise ValueError('Release archive integrity check failed')

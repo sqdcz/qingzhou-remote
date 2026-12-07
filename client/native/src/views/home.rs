@@ -15,17 +15,6 @@ pub fn show(ui: &mut Ui, st: &mut State) {
 
     identity_card(ui, st);
     ui.add_space(10.0);
-    // 连接进行中 / 失败时，在这里插一张状态卡，否则用户不知道发生了什么
-    if st.phase.is_some() {
-        phase_card(ui, st);
-        ui.add_space(10.0);
-    }
-    // 被控端：已接受、还没真正连上（等直连 / 中继配对）时，
-    // 明确显示「谁在接入、走到哪一步了」，别看着像没事。
-    if st.host_wait.is_some() {
-        host_wait_card(ui, st);
-        ui.add_space(10.0);
-    }
     connect_card(ui, st);
     ui.add_space(10.0);
     recent_card(ui, st);
@@ -318,197 +307,115 @@ fn connect_card(ui: &mut Ui, st: &mut State) {
 
 /* ---------------- 连接状态 ---------------- */
 
-/// 连接进行中：显示阶段 + 进度条 + 取消；失败：显示原因 + 重试
-fn phase_card(ui: &mut Ui, st: &mut State) {
-    use crate::app::ConnectPhase;
+pub(crate) fn outgoing_connection(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
-    let Some(phase) = st.phase.clone() else { return };
+    if let Some(phase) = &st.phase {
+        match outgoing_page(ui, &pal, phase, st.last_target.as_ref().map(|(id, _)| id.as_str())) {
+            Some(PhaseAction::Cancel) => st.cancel_connect = true,
+            Some(PhaseAction::Retry) => st.retry_connect = true,
+            Some(PhaseAction::Password) => {
+                if let Some((id, name)) = st.last_target.clone() { crate::views::ask_connect(st, &id, &name); }
+            }
+            Some(PhaseAction::Dismiss) => st.phase = None,
+            None => {}
+        }
+    }
+}
 
-    card_ret(ui, &pal, Margin { left: 16, right: 16, top: 14, bottom: 14 }, |ui| {
-        let w = ui.available_width();
+pub(crate) fn connection_status(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
+    if let Some(retry) = &st.session_retry {
+        let remaining = retry.at.saturating_duration_since(std::time::Instant::now()).as_secs_f32().ceil() as u32;
+        let message = format!("{} · {remaining} 秒后重新连接", retry.name);
+        card_ret(ui, &pal, Margin::same(16), |ui| {
+            connection_heading(ui, &pal, "会话中断", false);
+            ui.label(message);
+            if button(ui, &pal, "取消重连", BtnKind::Ghost, vec2(84.0, 30.0)).clicked() {
+                st.session_retry = None;
+            }
+        });
+        ui.add_space(10.0);
+    }
+    if let Some(wait) = st.host_wait.clone() {
+        card_ret(ui, &pal, Margin::same(16), |ui| {
+            connection_heading(ui, &pal, if wait.failed.is_some() { "对方接入失败" } else { "正在等待对方接入" }, wait.failed.is_some());
+            ui.label(format!("{} · {}", wait.peer, wait.id));
+            if let Some(reason) = wait.failed {
+                ui.add(egui::Label::new(reason).wrap().selectable(true));
+                if button(ui, &pal, "关闭", BtnKind::Ghost, vec2(64.0, 30.0)).clicked() {
+                    st.host_wait = None;
+                }
+            } else {
+                ui.label(wait.stage);
+                ui.weak(format!("已等待 {} 秒", wait.started.elapsed().as_secs()));
+            }
+        });
+        ui.add_space(10.0);
+    }
+}
 
+#[derive(Debug, PartialEq, Eq)]
+enum PhaseAction { Cancel, Retry, Password, Dismiss }
+
+fn outgoing_page(ui: &mut Ui, pal: &Palette, phase: &crate::app::ConnectPhase, target: Option<&str>) -> Option<PhaseAction> {
+    let bounds = ui.available_rect_before_wrap();
+    let width = (bounds.width() - 32.0).clamp(1.0, 520.0);
+    let top = bounds.top() + (bounds.height() * 0.12).min(72.0);
+    let rect = Rect::from_min_max(pos2(bounds.center().x - width * 0.5, top), pos2(bounds.center().x + width * 0.5, bounds.bottom()));
+    let mut page = ui.new_child(egui::UiBuilder::new().id_salt("outgoing-workspace").max_rect(rect));
+    let mut action = None;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut page, |ui| {
+        use crate::app::ConnectPhase;
+        let failed = matches!(phase, ConnectPhase::Failed(_));
+        let tone = if failed { pal.danger } else { pal.brand };
+        let (icon, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+        if failed {
+            draw_icon(ui.painter(), icon.shrink(5.0), Icon::Info, tone, 2.0);
+        } else {
+            widgets::spinner(ui.painter(), icon.center(), 15.0, tone, ui.input(|i| i.time));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        ui.add_space(10.0);
+        ui.heading(if failed { "连接失败" } else { "正在连接" });
+        if let Some(id) = target { ui.weak(format!("目标设备 · {id}")); }
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
         match phase {
             ConnectPhase::Connecting { peer, stage, started } => {
-                let (head, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
-                let p = ui.painter();
-                text(
-                    p,
-                    pos2(head.left(), head.center().y),
-                    Align2::LEFT_CENTER,
-                    format!("正在连接 {peer}"),
-                    theme::FONT_CARD_TITLE,
-                    pal.text,
-                );
-                // 右侧取消
-                let cr = Rect::from_min_size(pos2(head.right() - 44.0, head.center().y - 11.0), vec2(44.0, 22.0));
-                let resp = ui.interact(cr, ui.id().with("phase-cancel"), Sense::click());
-                text(
-                    p,
-                    cr.center(),
-                    Align2::CENTER_CENTER,
-                    "取消",
-                    theme::FONT_SMALL,
-                    if resp.hovered() { pal.danger } else { pal.text_tertiary },
-                );
-                if resp.clicked() {
-                    st.cancel_connect = true;
-                }
-
-                ui.add_space(8.0);
-                let secs = started.elapsed().as_secs_f32();
-                let (bar, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
-                let t = ui.ctx().input(|i| i.time);
-                widgets::spinner(ui.painter(), pos2(bar.left() + 9.0, bar.center().y), 7.0, pal.brand, t);
-                text(ui.painter(), pos2(bar.left() + 24.0, bar.center().y), Align2::LEFT_CENTER,
-                     "等待远端会话就绪", theme::FONT_SMALL, pal.text_secondary);
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
-
-                ui.add_space(8.0);
-                let (line, _) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
-                let p = ui.painter();
-                text(
-                    p,
-                    pos2(line.left(), line.center().y),
-                    Align2::LEFT_CENTER,
-                    stage,
-                    theme::FONT_SMALL,
-                    pal.text_secondary,
-                );
-                text(
-                    p,
-                    pos2(line.right(), line.center().y),
-                    Align2::RIGHT_CENTER,
-                    format!("{:.0} 秒", secs),
-                    theme::FONT_SMALL,
-                    pal.text_tertiary,
-                );
+                if Some(peer.as_str()) != target { ui.strong(peer); }
+                ui.label(stage);
+                ui.weak(format!("当前阶段已用 {} 秒", started.elapsed().as_secs()));
+                ui.add_space(16.0);
+                if button(ui, pal, "取消连接", BtnKind::Ghost, vec2(92.0, 32.0)).clicked() { action = Some(PhaseAction::Cancel); }
             }
             ConnectPhase::Failed(reason) => {
-                let (head, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
-                let p = ui.painter();
-                widgets::draw_icon(
-                    p,
-                    Rect::from_min_size(pos2(head.left(), head.center().y - 8.0), Vec2::splat(16.0)),
-                    Icon::Info,
-                    pal.danger,
-                    1.5,
-                );
-                text(
-                    p,
-                    pos2(head.left() + 22.0, head.center().y),
-                    Align2::LEFT_CENTER,
-                    "连接失败",
-                    theme::FONT_CARD_TITLE,
-                    pal.text,
-                );
-
-                ui.add_space(6.0);
-                let (line, _) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
-                text(
-                    ui.painter(),
-                    pos2(line.left() + 22.0, line.center().y),
-                    Align2::LEFT_CENTER,
-                    &reason,
-                    theme::FONT_SMALL,
-                    pal.text_secondary,
-                );
-
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if button(ui, &pal, "重试", BtnKind::Primary, vec2(74.0, 28.0)).clicked() {
-                        st.retry_connect = true;
+                ui.add(egui::Label::new(reason).wrap().selectable(true));
+                ui.add_space(16.0);
+                ui.horizontal_wrapped(|ui| {
+                    if target.is_some() {
+                        if button(ui, pal, "重试", BtnKind::Primary, vec2(76.0, 32.0)).clicked() { action = Some(PhaseAction::Retry); }
+                        if button(ui, pal, "重新输入密码", BtnKind::Ghost, vec2(112.0, 32.0)).clicked() { action = Some(PhaseAction::Password); }
                     }
-                    ui.add_space(8.0);
-                    if button(ui, &pal, "知道了", BtnKind::Ghost, vec2(74.0, 28.0)).clicked() {
-                        st.phase = None;
-                    }
+                    if button(ui, pal, "返回", BtnKind::Ghost, vec2(68.0, 32.0)).clicked() { action = Some(PhaseAction::Dismiss); }
                 });
             }
         }
     });
+    action
 }
 
-/* ---------------- 被控端等待对方接入 ---------------- */
-
-/// 被控端点了「接受」、但数据通道还没建起来时显示。
-/// 告诉用户「谁在接入、现在走到哪一步、已经等了多久」，失败时显示红色原因。
-fn host_wait_card(ui: &mut Ui, st: &mut State) {
-    let pal = st.pal();
-    let Some(w) = st.host_wait.clone() else { return };
-    let failed = w.failed.clone();
-
-    card_ret(ui, &pal, Margin { left: 16, right: 16, top: 14, bottom: 14 }, |ui| {
-        let full = ui.available_width();
-
-        // 标题行：图标 + 「正在被接入」+ 用时
-        let (head, _) = ui.allocate_exact_size(vec2(full, 20.0), Sense::hover());
-        let p = ui.painter();
-        let tone = if failed.is_some() { pal.danger } else { pal.brand };
-        draw_icon(
-            p,
-            Rect::from_min_size(pos2(head.left(), head.center().y - 8.0), Vec2::splat(16.0)),
-            Icon::Monitor,
-            tone,
-            1.5,
-        );
-        let secs = w.started.elapsed().as_secs_f32();
-        text(
-            p,
-            pos2(head.left() + 24.0, head.center().y),
-            Align2::LEFT_CENTER,
-            if failed.is_some() { "接入未完成" } else { "正在被接入" },
-            theme::FONT_CARD_TITLE,
-            pal.text,
-        );
-        text(
-            p,
-            pos2(head.right(), head.center().y),
-            Align2::RIGHT_CENTER,
-            format!("{secs:.0} 秒"),
-            theme::FONT_SMALL,
-            pal.text_tertiary,
-        );
-
-        ui.add_space(6.0);
-        // 对方是谁：设备名 + ID
-        let (who, _) = ui.allocate_exact_size(vec2(full, 18.0), Sense::hover());
-        text(
-            ui.painter(),
-            pos2(who.left(), who.center().y),
-            Align2::LEFT_CENTER,
-            format!("对方：{} · ID {}", w.peer, w.id),
-            theme::FONT_SMALL,
-            pal.text_secondary,
-        );
-
-        ui.add_space(6.0);
-        // 阶段文案（失败时红色）
-        let (line, _) = ui.allocate_exact_size(vec2(full, 16.0), Sense::hover());
-        let stage = failed.clone().unwrap_or_else(|| w.stage.clone());
-        text(
-            ui.painter(),
-            pos2(line.left(), line.center().y),
-            Align2::LEFT_CENTER,
-            stage,
-            theme::FONT_SMALL,
-            if failed.is_some() { pal.danger } else { pal.text_secondary },
-        );
-
-        // 没失败时画一个进度条，让用户知道系统在动，不是卡死
-        if failed.is_none() {
-            ui.add_space(8.0);
-            let (bar, _) = ui.allocate_exact_size(vec2(full, 6.0), Sense::hover());
-            // 以 25 秒超时折算，最多 92%
-            let ratio = (secs / 25.0).min(0.92);
-            widgets::progress(ui.painter(), bar, ratio, &pal);
+fn connection_heading(ui: &mut Ui, pal: &Palette, title: &str, failed: bool) {
+    ui.horizontal(|ui| {
+        if failed {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+            draw_icon(ui.painter(), r, Icon::Info, pal.danger, 1.6);
         } else {
-            ui.add_space(8.0);
-            ui.allocate_exact_size(vec2(full, 28.0), Sense::hover());
-            if button(ui, &pal, "知道了", BtnKind::Ghost, vec2(80.0, 28.0)).clicked() {
-                st.host_wait = None;
-            }
+            ui.add(egui::Spinner::new().size(18.0).color(pal.brand));
         }
+        ui.label(egui::RichText::new(title).size(theme::FONT_CARD_TITLE).strong().color(pal.text));
     });
+    ui.add_space(4.0);
 }
 
 /* ---------------- 最近连接 ---------------- */
@@ -616,4 +523,47 @@ fn row(ui: &mut Ui, pal: &Palette, r: &crate::app::Recent) -> bool {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.clicked()
+}
+#[cfg(test)]
+mod workspace_ui_tests {
+    use super::*;
+    use crate::app::ConnectPhase;
+
+    /// Drive a real egui press and release through the visible action's painted bounds.
+    fn click_action(phase: ConnectPhase, label: &str) -> Option<PhaseAction> {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let pal = crate::theme::Theme::Light.palette();
+        let mut action = None;
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 340.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| { action = outgoing_page(ui, &pal, &phase, Some("123456789")); });
+            })
+        };
+        let output = frame(vec![]);
+        let pos = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => Some(clipped.shape.visual_bounding_rect().center()),
+            _ => None,
+        }).expect("action must be visible");
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        action
+    }
+
+    #[test]
+    fn progress_cancel_and_failure_recovery_actions_are_clickable() {
+        let connecting = ConnectPhase::Connecting { peer: "Test".into(), stage: "Waiting".into(), started: std::time::Instant::now() };
+        assert_eq!(click_action(connecting, "取消连接"), Some(PhaseAction::Cancel));
+        for (label, expected) in [("重试", PhaseAction::Retry), ("重新输入密码", PhaseAction::Password), ("返回", PhaseAction::Dismiss)] {
+            assert_eq!(click_action(ConnectPhase::Failed("Denied".into()), label), Some(expected));
+        }
+    }
 }

@@ -1,4 +1,4 @@
-//! 远程会话窗口：全屏覆盖层。
+//! 远程会话工作区。
 //!
 //! 画面来自 `net_task` 建好的纹理；本窗口只负责：
 //!
@@ -12,237 +12,95 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, Rect, Sense, Stroke, Vec2}
 
 use qzoj_proto::Control;
 
-use crate::app::{Session, State};
+use crate::app::State;
 use crate::net_task::Active;
 use crate::theme::{self, Palette};
-use crate::widgets::{self, draw_icon, text, Icon};
+use crate::widgets::{self, text};
 
-/// 工具栏高度与状态条高度
-const BAR_H: f32 = 52.0;
-const FOOT_H: f32 = 32.0;
-
-pub fn show(ctx: &egui::Context, st: &mut State, net: &mut crate::net_task::NetTask) {
+pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTask) {
     let Some(sess) = st.session.clone() else { return };
+    let ctx = ui.ctx().clone();
     let pal = st.pal();
-    let screen = ctx.screen_rect();
+    let hosting = matches!(net.active, Some(Active::Hosting { .. }));
+    let mut close = false;
+    let mut want_quality = None;
+    let mut want_keyframe = false;
+    let mut open_term = None;
     ctx.request_repaint_after(std::time::Duration::from_millis(16));
 
-    let mut close = false;
-    let mut want_quality: Option<u8> = None;
-    let mut want_keyframe = false;
-    let mut open_term: Option<bool> = None;
-
-    egui::Area::new(egui::Id::new("session-area"))
-        .order(egui::Order::Middle)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            ui.set_min_size(screen.size());
-            let p = ui.painter().clone();
-            p.rect_filled(screen, CornerRadius::ZERO, pal.bg);
-
-            // ---- 顶部工具栏 ----
-            let bar = Rect::from_min_size(screen.min, vec2(screen.width(), BAR_H));
-            p.rect_filled(bar, CornerRadius::ZERO, pal.card);
-            p.hline(bar.x_range(), bar.bottom(), Stroke::new(1.0, pal.border));
-
-            let mut x = bar.left() + 14.0;
-            let back = Rect::from_min_size(pos2(x, bar.center().y - 14.0), vec2(28.0, 28.0));
-            let bresp = ui.interact(back, ui.id().with("sess-back"), Sense::click());
-            if bresp.hovered() {
-                p.rect_filled(back, CornerRadius::same(6), pal.bg_hover);
+    let drawer_id = ui.id().with(("session-tools", sess.started));
+    let mut tools_open = ctx.data(|d| d.get_temp::<bool>(drawer_id)).unwrap_or(false);
+    egui::Frame::new().fill(pal.card).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            close = ui.button(egui::RichText::new("断开连接").color(pal.danger)).clicked();
+            if ui.selectable_label(tools_open, if tools_open { "收起工具" } else { "会话工具" }).clicked() {
+                tools_open = !tools_open;
+                ctx.data_mut(|d| d.insert_temp(drawer_id, tools_open));
             }
-            draw_icon(
-                &p,
-                Rect::from_center_size(back.center(), Vec2::splat(16.0)),
-                Icon::ChevronLeft,
-                pal.text_secondary,
-                1.6,
-            );
-            if bresp.clicked() {
-                close = true;
-            }
-            x += 36.0;
-
-            text(
-                &p,
-                pos2(x, bar.center().y),
-                Align2::LEFT_CENTER,
-                &sess.name,
-                theme::FONT_CARD_TITLE,
-                pal.text,
-            );
-            let nw = p
-                .layout_no_wrap(
-                    sess.name.clone(),
-                    egui::FontId::new(theme::FONT_CARD_TITLE, egui::FontFamily::Name(theme::CJK.into())),
-                    pal.text,
-                )
-                .size()
-                .x;
-            let (tag_col, tag_bg) = if sess.path == "中继" {
-                (pal.warning, pal.warn_subtle)
-            } else {
-                (pal.success, pal.success_subtle)
-            };
-            widgets::pill(&p, pos2(x + nw + 8.0, bar.center().y), sess.path, tag_col, tag_bg, theme::FONT_TINY);
-
-            // 右侧工具：断开 / 关键帧 / 画质
-            let quality_label = match st.quality as u8 { 0 => "流畅", 1 => "均衡", _ => "清晰" };
-            let tools: [(&str, Icon, f32, bool); 5] = [
-                ("断开", Icon::Close, 62.0, true),
-                ("副屏", Icon::Tv, 46.0, true),
-                ("终端", Icon::Term, 46.0, true),
-                ("刷新画面", Icon::Refresh, 76.0, true),
-                (quality_label, Icon::Monitor, 68.0, true),
-            ];
-            let mut tx = bar.right() - 14.0;
-            for (label, icon, w, as_text) in tools.iter() {
-                let is_disconnect = *label == "断开";
-                let is_refresh = *label == "刷新画面";
-                let is_secondary = *label == "副屏";
-                let is_term = *label == "终端";
-                let sec_on = st.secondary.is_some();
-                let picking = st.sec_picking;
-                let r = Rect::from_min_size(pos2(tx - w, bar.center().y - 14.0), vec2(*w, 28.0));
-                let resp = ui.interact(r, ui.id().with(("tool", label)), Sense::click());
-                if resp.hovered() {
-                    let c = if is_disconnect { pal.danger } else { pal.bg_hover };
-                    p.rect_filled(r, CornerRadius::same(6), c);
-                }
-                if *as_text {
-                    let col = if is_disconnect {
-                        if resp.hovered() { Color32::WHITE } else { pal.danger }
-                    } else if (is_secondary && (picking || sec_on)) || (is_term && st.term_open) {
-                        pal.brand
-                    } else {
-                        pod_text(&pal, resp.hovered())
-                    };
-                    text(
-                        &p,
-                        r.center(),
-                        Align2::CENTER_CENTER,
-                        *label,
-                        theme::FONT_SMALL,
-                        col,
-                    );
-                    // 副屏开启时加一个圆点在左上角，一眼看得出状态
-                    if (is_secondary && sec_on) || (is_term && st.term_open) {
-                        p.circle_filled(pos2(r.left() + 7.0, r.top() + 7.0), 3.0, pal.brand);
-                    }
-                } else {
-                    draw_icon(
-                        &p,
-                        Rect::from_center_size(r.center(), Vec2::splat(16.0)),
-                        *icon,
-                        if resp.hovered() { pal.brand } else { pal.text_secondary },
-                        1.5,
-                    );
-                }
-                if resp.clicked() {
-                    if is_disconnect {
-                        close = true;
-                    } else if is_refresh {
-                        want_keyframe = true;
-                    } else if is_term {
-                        open_term = Some(!st.term_open);
-                    } else if is_secondary {
-                        if st.sec_picking {
-                            // 再点一次取消框选
-                            st.sec_picking = false;
-                            st.sec_drag = None;
-                        } else if st.secondary.is_some() {
-                            // 已在副屏：点一下恢复整屏
-                            st.sec_pending = Some((-1.0, 0.0, 0.0, 0.0));
-                        } else {
-                            st.sec_picking = true;
-                            st.sec_drag = None;
-                        }
-                    } else {
-                        want_quality = Some((st.quality as u8 + 1) % 3);
-                    }
-                }
-                tx -= w + 2.0;
-            }
-
-            // ---- 画面区 ----
-            let stage = Rect::from_min_max(
-                pos2(screen.left(), bar.bottom()),
-                pos2(screen.right(), screen.bottom() - FOOT_H),
-            );
-            p.rect_filled(stage, CornerRadius::ZERO, Color32::from_rgb(0x0A, 0x0C, 0x10));
-
-            let tex = match net.active.as_ref() {
-                Some(Active::Viewing { texture, .. }) => texture.as_ref(),
-                _ => None,
-            };
-            // 被控端没有画面可看，显示"正在共享"而不是"等待画面"
-            let hosting = matches!(net.active, Some(Active::Hosting { .. }));
-            match (tex, &st.session, hosting) {
-                (_, _, true) => sharing(&p, stage, &pal, &sess, st.toggles.privacy),
-                (Some(t), Some(s), _) if s.has_image => {
-                    let size = t.size_vec2();
-                    let img = fit_inside(size, stage);
-                    p.image(t.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                    if st.sec_picking {
-                        // 框选时不转发输入，否则拖动的同时鼠标还在远端乱点
-                        secondary_picker(ui, img, st, &pal);
-                    } else {
-                        capture_input(ui, stage, img, net);
-                    }
-                }
-                _ => waiting(&p, stage, &pal),
-            }
-
-            // ---- 底部状态条 ----
-            let foot = Rect::from_min_size(pos2(screen.left(), screen.bottom() - FOOT_H), vec2(screen.width(), FOOT_H));
-            p.rect_filled(foot, CornerRadius::ZERO, pal.card);
-            p.hline(foot.x_range(), foot.top(), Stroke::new(1.0, pal.border));
-
-            let (w, h, rtt) = match net.active.as_ref() {
-                Some(Active::Viewing { viewer, .. }) => {
-                    let (cw, ch) = viewer.with_canvas(|c| (c.width, c.height)).unwrap_or((0, 0));
-                    (cw, ch, viewer.rtt_ms())
-                }
-                _ => (0, 0, 0),
-            };
-            let info = if hosting {
-                format!("{} · 正在共享本机屏幕", sess.path)
-            } else {
-                format!(
-                    "{} · {}×{} · {:.0} fps · {:.1} Mbps · {} ms · 第 {} 帧",
-                    sess.path,
-                    w,
-                    h,
-                    sess.fps,
-                    sess.kbps / 1000.0,
-                    rtt,
-                    sess.frames
-                )
-            };
-            text(
-                &p,
-                pos2(foot.left() + 14.0, foot.center().y),
-                Align2::LEFT_CENTER,
-                info,
-                theme::FONT_TINY,
-                pal.text_tertiary,
-            );
-            let right = if st.toggles.e2ee {
-                if sess.path == "中继" { "经服务器中继 · 端到端加密" } else { "点对点直连 · 端到端加密" }
-            } else if sess.path == "中继" {
-                "经服务器中继 · 未加密"
-            } else {
-                "点对点直连 · 画面不经过服务器"
-            };
-            text(
-                &p,
-                pos2(foot.right() - 14.0, foot.center().y),
-                Align2::RIGHT_CENTER,
-                right,
-                theme::FONT_TINY,
-                pal.text_tertiary,
-            );
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.strong(if hosting { "共享本机" } else { "远程桌面" });
+                ui.add(egui::Label::new(&sess.name).truncate()).on_hover_text(&sess.name);
+            });
         });
+    });
+    let (stage, drawer_rect) = session_layout(ui.available_rect_before_wrap(), tools_open);
+    let p = ui.painter().clone();
+    if let Some(rect) = drawer_rect {
+        p.rect_filled(rect, CornerRadius::ZERO, pal.bg_sidebar);
+        let mut drawer = ui.new_child(egui::UiBuilder::new().id_salt("session-drawer").max_rect(rect.shrink(10.0)));
+        egui::ScrollArea::vertical().show(&mut drawer, |ui| {
+            ui.strong("连接信息");
+            ui.label(format!("{} · {}", sess.peer, sess.path));
+            ui.small(if st.toggles.e2ee { "端到端加密" } else { "未启用端到端加密" });
+            if let Some(Active::Viewing { viewer, .. }) = net.active.as_ref() {
+                let (w, h) = viewer.with_canvas(|c| (c.width, c.height)).unwrap_or_default();
+                ui.label(format!("{w}×{h}  ·  {:.0} fps", sess.fps));
+                ui.label(format!("{:.1} Mbps  ·  {} ms  ·  第 {} 帧", sess.kbps / 1000.0, viewer.rtt_ms(), sess.frames));
+                ui.separator();
+                ui.strong("画质");
+                ui.horizontal_wrapped(|ui| {
+                    for (i, label) in ["流畅", "均衡", "清晰"].iter().enumerate() {
+                        if ui.selectable_label(i == st.quality, *label).clicked() { want_quality = Some(i as u8); }
+                    }
+                });
+                ui.separator();
+                want_keyframe = ui.button("刷新画面").clicked();
+                let label = if st.sec_picking { "取消框选" } else if st.secondary.is_some() { "恢复整屏" } else { "框选副屏" };
+                if ui.add_enabled(sess.has_image, egui::Button::new(label)).clicked() {
+                    if st.secondary.is_some() { st.sec_pending = Some((-1.0, 0.0, 0.0, 0.0)); }
+                    else { st.sec_picking = !st.sec_picking; }
+                    st.sec_drag = None;
+                }
+                if ui.button("远程终端").clicked() { open_term = Some(!st.term_open); }
+            }
+        });
+    }
+    p.rect_filled(stage, CornerRadius::ZERO, Color32::from_rgb(15, 20, 29));
+    let tex = match net.active.as_ref() {
+        Some(Active::Viewing { texture, .. }) => texture.as_ref(),
+        _ => None,
+    };
+    // 被控端没有画面可看，显示"正在共享"而不是"等待画面"
+
+    match (tex, &st.session, hosting) {
+        (_, _, true) => sharing(&p, stage, &pal, &sess, st.toggles.privacy),
+        (Some(t), Some(s), _) if s.has_image => {
+            let size = t.size_vec2();
+            let img = fit_inside(size, stage);
+            p.image(t.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            let local_dialog = st.term_open || st.dialog.is_some() || st.incoming.is_some() || st.lock_guide;
+            if !local_dialog && !ctx.memory(|m| m.any_popup_open()) {
+                if st.sec_picking {
+                    secondary_picker(ui, img, st, &pal);
+                } else {
+                    capture_input(ui, img, net);
+                }
+            }
+        }
+        _ => waiting(&p, stage, &pal, ctx.input(|i| i.time)),
+    }
+
 
     // 框选结果：归一化矩形 → 远端像素
     if let Some((nx, ny, nw, nh)) = st.sec_pending.take() {
@@ -289,17 +147,31 @@ pub fn show(ctx: &egui::Context, st: &mut State, net: &mut crate::net_task::NetT
     }
     // 终端面板要盖在画面之上，单独一层
     if st.term_open {
-        term_panel(ctx, st);
+        term_panel(&ctx, st);
     }
 
     if close {
         net.disconnect(st);
         st.toast("已断开连接");
     }
-    let _: Option<&Session> = None;
 }
 
-/// 等比缩放并居中：不拉伸、不留黑边的做法是"铺满短边，溢出裁掉"
+/// 宽窗口右侧停靠工具，窄窗口下方停靠；收起后整块空间用于远程画面。
+fn session_layout(bounds: Rect, tools_open: bool) -> (Rect, Option<Rect>) {
+    if !tools_open { return (bounds, None); }
+    let mut stage = bounds;
+    let mut drawer = bounds;
+    if bounds.width() >= 740.0 {
+        stage.max.x -= 228.0;
+        drawer.min.x = stage.max.x;
+    } else {
+        stage.max.y -= (bounds.height() * 0.45).min(204.0);
+        drawer.min.y = stage.max.y;
+    }
+    (stage, Some(drawer))
+}
+
+/// 按比例将完整的远端画面居中放入舞台。
 fn fit_inside(content: Vec2, stage: Rect) -> Rect {
     if content.x <= 0.0 || content.y <= 0.0 {
         return stage;
@@ -310,38 +182,27 @@ fn fit_inside(content: Vec2, stage: Rect) -> Rect {
 }
 
 /// 把舞台区的鼠标键盘翻译成远端坐标
-fn capture_input(ui: &egui::Ui, stage: Rect, img: Rect, net: &mut crate::net_task::NetTask) {
+fn capture_input(ui: &egui::Ui, img: Rect, net: &mut crate::net_task::NetTask) {
     let Some(Active::Viewing { viewer, .. }) = net.active.as_ref() else {
         return;
     };
 
-    let resp = ui.interact(stage, ui.id().with("stage"), Sense::click_and_drag());
-    let hover = resp.hovered() || resp.dragged();
-    if !hover {
+    let resp = ui.interact(img, ui.id().with("stage"), Sense::click_and_drag());
+    if !resp.hovered() && !resp.dragged() && !resp.drag_stopped() {
         return;
     }
-
-    // 屏幕坐标 -> 远端像素坐标
+    let Some((width, height)) = viewer.with_canvas(|c| (c.width, c.height)) else { return };
+    if width == 0 || height == 0 || !img.is_positive() { return; }
     let to_remote = |pos: egui::Pos2| -> (i32, i32) {
-        let rx = ((pos.x - img.left()) / img.width()).clamp(0.0, 1.0);
-        let ry = ((pos.y - img.top()) / img.height()).clamp(0.0, 1.0);
-        let w = viewer.with_canvas(|c| c.width).unwrap_or(1920) as f32;
-        let h = viewer.with_canvas(|c| c.height).unwrap_or(1080) as f32;
-        ((rx * w) as i32, (ry * h) as i32)
+        let x = ((pos.x - img.left()) / img.width() * width as f32).floor();
+        let y = ((pos.y - img.top()) / img.height() * height as f32).floor();
+        (x.clamp(0.0, (width - 1) as f32) as i32, y.clamp(0.0, (height - 1) as f32) as i32)
     };
-
     let pointer = ui.ctx().pointer_latest_pos();
-    let shift = ui.ctx().input(|i| i.modifiers.shift);
-
-    // 鼠标移动
-    if let Some(pos) = pointer {
-        if hover {
+    if ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+        if let Some(pos) = pointer {
             let (x, y) = to_remote(pos);
-            viewer.input(qzoj_proto::InputKind::Mouse {
-                x,
-                y,
-                action: qzoj_proto::MouseKind::Move,
-            });
+            viewer.input(qzoj_proto::InputKind::Mouse { x, y, action: qzoj_proto::MouseKind::Move });
         }
     }
 
@@ -388,8 +249,6 @@ fn capture_input(ui: &egui::Ui, stage: Rect, img: Rect, net: &mut crate::net_tas
     let events = ui.ctx().input(|i| i.events.clone());
     for ev in events {
         if let egui::Event::Text(t) = ev {
-            // Shift 在远端按住时，字符本身已经是大写/符号，直接发文本更省事
-            let _ = shift;
             if !t.is_empty() {
                 viewer.input(qzoj_proto::InputKind::Text(t));
             }
@@ -398,37 +257,10 @@ fn capture_input(ui: &egui::Ui, stage: Rect, img: Rect, net: &mut crate::net_tas
 }
 
 /// 等待首帧
-fn waiting(p: &egui::Painter, stage: Rect, pal: &Palette) {
-    let c = stage.center();
-    // 转圈：用三段圆弧，随时间转
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as f32 / 1000.0)
-        .unwrap_or(0.0);
-    let spin = (t * 2.4) % std::f32::consts::TAU;
-    for i in 0..3 {
-        let a0 = spin + i as f32 * 0.7;
-        let pts: Vec<egui::Pos2> = (0..8)
-            .map(|k| {
-                let a = a0 + k as f32 * 0.09;
-                pos2(c.x + 13.0 * a.cos(), c.y - 20.0 + 13.0 * a.sin())
-            })
-            .collect();
-        for w in pts.windows(2) {
-            p.line_segment(
-                [w[0], w[1]],
-                Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 150 - i as u8 * 40)),
-            );
-        }
-    }
-    text(
-        p,
-        pos2(c.x, c.y + 8.0),
-        Align2::CENTER_CENTER,
-        "等待对方画面…",
-        theme::FONT_BODY,
-        pal.text_secondary,
-    );
+fn waiting(p: &egui::Painter, stage: Rect, pal: &Palette, time: f64) {
+    let center = stage.center();
+    widgets::spinner(p, center - vec2(0.0, 20.0), 12.0, pal.brand, time);
+    text(p, center + vec2(0.0, 12.0), Align2::CENTER_CENTER, "已连接，正在等待首帧", theme::FONT_BODY, Color32::WHITE);
 }
 
 /// 被控端画面区：告诉用户屏幕正在被谁看着
@@ -462,7 +294,7 @@ fn sharing(p: &egui::Painter, stage: Rect, pal: &Palette, sess: &crate::app::Ses
         p,
         pos2(c.x, c.y + 42.0),
         Align2::CENTER_CENTER,
-        "你的鼠标和键盘操作会被对方看到并接管，随时可以点左上角断开",
+        "可随时在工具栏断开连接",
         theme::FONT_SMALL,
         Color32::from_white_alpha(140),
     );
@@ -563,11 +395,6 @@ fn secondary_picker(ui: &egui::Ui, img: Rect, st: &mut State, pal: &Palette) {
     );
 }
 
-/// 工具栏文字色：悬停时亮一点
-fn pod_text(pal: &Palette, hovered: bool) -> Color32 {
-    if hovered { pal.brand } else { pal.text_secondary }
-}
-
 /* ==========================================================================
    远程终端面板
    ========================================================================== */
@@ -576,126 +403,48 @@ fn pod_text(pal: &Palette, hovered: bool) -> Color32 {
 ///
 /// 面板本身只做三件事：说清楚现在什么状态、给出可复制的一行命令、
 /// 提供「拉起终端」按钮。真的终端窗口由系统程序开，体验与本机终端一致。
-fn term_panel(ctx: &egui::Context, st: &mut crate::app::State) {
+fn term_panel(ctx: &egui::Context, st: &mut State) {
     let pal = st.pal();
-    let screen = ctx.screen_rect();
-    let w = 460.0f32.min(screen.width() - 48.0);
-    let h = 236.0f32.min(screen.height() - 120.0);
-    let rect = Rect::from_center_size(screen.center(), vec2(w, h));
-
-    egui::Area::new(egui::Id::new("term-panel"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(rect.min)
-        .show(ctx, |ui| {
-            ui.set_min_size(rect.size());
-            let p = ui.painter().clone();
-            p.rect_filled(rect, CornerRadius::same(10), pal.card);
-            p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
-
-            let mut y = rect.top() + 16.0;
-            text(
-                &p,
-                pos2(rect.left() + 18.0, y + 8.0),
-                Align2::LEFT_CENTER,
-                "远程终端",
-                theme::FONT_CARD_TITLE,
-                pal.text,
-            );
-            // 关闭
-            let xr = Rect::from_min_size(pos2(rect.right() - 36.0, y - 2.0), vec2(24.0, 24.0));
-            let rresp = ui.interact(xr, ui.id().with("term-x"), Sense::click());
-            if rresp.hovered() {
-                p.rect_filled(xr, CornerRadius::same(6), pal.bg_hover);
-            }
-            draw_icon(
-                &p,
-                Rect::from_center_size(xr.center(), Vec2::splat(14.0)),
-                Icon::Close,
-                if rresp.hovered() { pal.text } else { pal.text_secondary },
-                1.6,
-            );
-            if rresp.clicked() {
-                st.term_open = false;
-            }
-            y += 34.0;
-
-            let state = if st.term_state.is_empty() { "正在准备…".to_string() } else { st.term_state.clone() };
-            text(
-                &p,
-                pos2(rect.left() + 18.0, y),
-                Align2::LEFT_CENTER,
-                &state,
-                theme::FONT_SMALL,
-                if st.term_live { pal.success } else { pal.text_secondary },
-            );
-            y += 28.0;
-
-            // 可复制的连接信息
-            if st.term_port > 0 {
-                let line = format!("telnet 127.0.0.1 {}", st.term_port);
-                let boxr = Rect::from_min_size(pos2(rect.left() + 18.0, y - 12.0), vec2(w - 36.0, 32.0));
-                p.rect_filled(boxr, CornerRadius::same(6), pal.bg);
-                text(
-                    &p,
-                    pos2(boxr.left() + 10.0, boxr.center().y),
-                    Align2::LEFT_CENTER,
-                    &line,
-                    theme::FONT_SMALL,
-                    pal.text_secondary,
-                );
-                let cr = Rect::from_min_size(pos2(boxr.right() - 56.0, boxr.center().y - 11.0), vec2(48.0, 22.0));
-                let cresp = ui.interact(cr, ui.id().with("term-copy"), Sense::click());
-                if cresp.hovered() {
-                    p.rect_filled(cr, CornerRadius::same(5), pal.bg_hover);
-                }
-                text(
-                    &p,
-                    cr.center(),
-                    Align2::CENTER_CENTER,
-                    "复制",
-                    theme::FONT_TINY,
-                    if cresp.hovered() { pal.brand } else { pal.text_tertiary },
-                );
-                if cresp.clicked() {
-                    ui.ctx().copy_text(line.clone());
-                    st.toast("命令已复制");
-                }
-                y += 36.0;
-            }
-
-            // 两个按钮：拉起终端 / 结束
-            y += 8.0;
-            let b1 = Rect::from_min_size(pos2(rect.left() + 18.0, y), vec2(132.0, 32.0));
-            let b1r = ui.interact(b1, ui.id().with("term-open"), Sense::click());
-            p.rect_filled(b1, CornerRadius::same(6), if b1r.hovered() { pal.brand_hover } else { pal.brand });
-            text(&p, b1.center(), Align2::CENTER_CENTER, "打开终端窗口", theme::FONT_SMALL, Color32::WHITE);
-            if b1r.clicked() && st.term_port > 0 {
+    let response = egui::Modal::new(egui::Id::new("session-terminal")).show(ctx, |ui| {
+        ui.set_width((ctx.screen_rect().width() - 48.0).clamp(1.0, 420.0));
+        ui.heading("远程终端");
+        ui.label(if st.term_state.is_empty() { "正在准备终端…" } else { &st.term_state });
+        ui.add_space(8.0);
+        if st.term_port > 0 {
+            let line = format!("telnet 127.0.0.1 {}", st.term_port);
+            ui.horizontal_wrapped(|ui| {
+                ui.monospace(&line);
+                if ui.button("复制命令").clicked() { ctx.copy_text(line); }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(st.term_port > 0, egui::Button::new("打开终端窗口")).clicked() {
                 st.term_launch = true;
             }
-
-            let b2 = Rect::from_min_size(pos2(rect.left() + 158.0, y), vec2(88.0, 32.0));
-            let b2r = ui.interact(b2, ui.id().with("term-stop"), Sense::click());
-            p.rect_filled(b2, CornerRadius::same(6), if b2r.hovered() { pal.bg_hover } else { pal.bg });
-            text(
-                &p,
-                b2.center(),
-                Align2::CENTER_CENTER,
-                "结束终端",
-                theme::FONT_SMALL,
-                if b2r.hovered() { pal.danger } else { pal.text_secondary },
-            );
-            if b2r.clicked() {
-                st.term_close = true;
-            }
-
-            let note = "终端跑在对方机器上，你在这边敲的每个键都会到对方系统里。";
-            text(
-                &p,
-                pos2(rect.left() + 18.0, rect.bottom() - 18.0),
-                Align2::LEFT_CENTER,
-                note,
-                theme::FONT_TINY,
-                pal.text_tertiary,
-            );
+            if ui.button("收起").clicked() { st.term_open = false; }
+            if ui.button(egui::RichText::new("结束终端").color(pal.danger)).clicked() { st.term_close = true; }
         });
+    });
+    if response.should_close() { st.term_open = false; }
+}
+#[cfg(test)]
+mod workspace_ui_tests {
+    use super::*;
+
+    #[test]
+    fn tools_release_the_entire_canvas_when_collapsed() {
+        for (width, height) in [(1280.0, 720.0), (580.0, 400.0)] {
+            let bounds = Rect::from_min_size(pos2(4.0, 52.0), vec2(width, height));
+            assert_eq!(session_layout(bounds, false), (bounds, None));
+            let (stage, drawer) = session_layout(bounds, true);
+            let drawer = drawer.unwrap();
+            assert!(bounds.contains_rect(stage) && bounds.contains_rect(drawer));
+            assert_eq!(stage.area() + drawer.area(), bounds.area());
+            if width >= 740.0 { assert_eq!(stage.right(), drawer.left()); }
+            else { assert_eq!(stage.bottom(), drawer.top()); }
+            let image = fit_inside(vec2(1920.0, 1080.0), stage);
+            assert!(stage.expand(0.01).contains_rect(image));
+            assert!((image.aspect_ratio() - 16.0 / 9.0).abs() < 0.0001);
+        }
+    }
 }

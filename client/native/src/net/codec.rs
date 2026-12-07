@@ -1,18 +1,6 @@
-//! 编码：找变化区域 -> JPEG 压缩。
-//!
-//! 屏幕内容绝大部分时间是静止的，整屏 JPEG 每帧发一遍是纯浪费。
-//! 这里做最简单的**脏矩形**：
-//!
-//! 1. 把新帧和上一帧按 16×16 的块比较，标出有变化的块
-//! 2. 把这些块合成一个外接矩形（不切分多个区域，省协议复杂度）
-//! 3. 只对这个矩形做 JPEG，贴回主控端的画布上
-//!
-//! 外接矩形在"两头各动一下"时会退化成整屏，所以再加一条兜底策略：
-//! 变化面积超过 55% 就直接发整屏关键帧，省得算。
-//!
-//! JPEG 自己手写（标准库 + 无依赖）：屏幕内容是有大块纯色的合成图，
-//! 4:2:0 色度下采样 + 标准量化表 α 调到 0.35，1080p 整屏约 60–120 KB，
-//! 肉眼看不出差别。
+//! JPEG 比较连续采集的 RGBA 帧，将变化的 16×16 块合并为至多四个矩形。
+//! 变化分布过散或面积超过 55% 时发送整幅图像。清晰档 JPEG 使用 4:4:4，
+//! 流畅、均衡档使用 4:2:0。H.264 由 OpenH264 对整屏进行帧间编码。
 
 use qzoj_proto::{VideoFrame, CODEC_H264, CODEC_JPEG};
 
@@ -260,13 +248,42 @@ fn dirty_rects(a: &[u8], b: &[u8], w: u32, h: u32) -> Option<Vec<(u32, u32, u32,
 }
 
 /// 按最大宽度等比降采样，宽高补齐到偶数（H.264 色度采样要求）。
-/// 用双线性插值：比最近邻清楚，比完整盒式滤波省一半乘法。
+/// 缩小超过两倍时按面积加权，较小的缩放沿用双线性采样。
 fn downscale_rgba(src: RawFrame, max_w: u32) -> RawFrame {
     let sw = src.width as usize;
     let sh = src.height as usize;
     let dw = (max_w as usize).max(2) & !1;
     let dh = ((sh as f64 * dw as f64 / sw as f64).round() as usize).max(2) & !1;
     let mut out = vec![0u8; dw * dh * 4];
+    // At reductions beyond 2:1, a bilinear sample skips whole rows/columns.
+    // Integrate each source pixel's overlap with the destination footprint.
+    if sw > 2 * dw || sh > 2 * dh {
+        let spans = |src: usize, dst: usize| -> Vec<Vec<(usize, u64)>> {
+            (0..dst).map(|i| {
+                let (a, b) = (i * src, (i + 1) * src);
+                (a / dst..b.div_ceil(dst)).map(|j| {
+                    (j, (b.min((j + 1) * dst) - a.max(j * dst)) as u64)
+                }).collect()
+            }).collect()
+        };
+        let columns = spans(sw, dw);
+        let rows = spans(sh, dh);
+        let area = (sw * sh) as u64;
+        for (y, ys) in rows.iter().enumerate() {
+            for (x, xs) in columns.iter().enumerate() {
+                let mut sum = [0u64; 4];
+                for &(sy, wy) in ys {
+                    for &(sx, wx) in xs {
+                        let i = (sy * sw + sx) * 4;
+                        for c in 0..4 { sum[c] += src.pixels[i + c] as u64 * wx * wy; }
+                    }
+                }
+                let d = (y * dw + x) * 4;
+                for c in 0..4 { out[d + c] = ((sum[c] + area / 2) / area) as u8; }
+            }
+        }
+        return RawFrame { width: dw as u32, height: dh as u32, pixels: out };
+    }
     // 每一行使用相同的水平采样位置和权重。
     let columns: Vec<_> = (0..dw)
         .map(|x| {
@@ -358,22 +375,14 @@ impl H264Enc {
     fn push(&mut self, rgba: &[u8], sw: usize, sh: usize, keyframe: bool) -> Result<Vec<u8>, String> {
         use openh264::formats::RgbSliceU8;
 
-        // RGBA → RGB。宽高被补齐到偶数时，多出来的那条边填黑
+        // 复制边缘像素填充偶数尺寸，避免色度采样将黑色混进最后一列。
         for y in 0..self.h {
             let src_row = y.min(sh.saturating_sub(1)) * sw;
             let dst_row = y * self.w;
             for x in 0..self.w {
                 let d = (dst_row + x) * 3;
-                if x < sw {
-                    let s = (src_row + x) * 4;
-                    self.rgb[d] = rgba[s];
-                    self.rgb[d + 1] = rgba[s + 1];
-                    self.rgb[d + 2] = rgba[s + 2];
-                } else {
-                    self.rgb[d] = 0;
-                    self.rgb[d + 1] = 0;
-                    self.rgb[d + 2] = 0;
-                }
+                let s = (src_row + x.min(sw - 1)) * 4;
+                self.rgb[d..d + 3].copy_from_slice(&rgba[s..s + 3]);
             }
         }
 
@@ -387,25 +396,14 @@ impl H264Enc {
     }
 }
 
-/// 抽点比较：每块只看 4 个像素就够判断"变了没有"
+/// 整行相等时走切片快速比较；仅透明度变化不会影响 JPEG。
 fn block_differs(a: &[u8], b: &[u8], stride: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
-    let mx = (x0 + x1) / 2;
-    let my = (y0 + y1) / 2;
-    let pts = [(x0, y0), (x1 - 1, y0), (x0, y1 - 1), (mx, my)];
-    for (x, y) in pts {
-        let i = ((y * stride + x) * 4) as usize;
-        if i + 3 >= a.len() || i + 3 >= b.len() {
-            return true;
-        }
-        // 允许 ±2 的抗锯齿抖动，避免光标闪烁把整屏都标脏
-        for c in 0..3 {
-            let d = (a[i + c] as i32 - b[i + c] as i32).abs();
-            if d > 2 {
-                return true;
-            }
-        }
-    }
-    false
+    (y0..y1).any(|y| {
+        let start = (y as usize * stride as usize + x0 as usize) * 4;
+        let end = start + (x1 - x0) as usize * 4;
+        let (old, new) = (&a[start..end], &b[start..end]);
+        old != new && old.chunks_exact(4).zip(new.chunks_exact(4)).any(|(p, q)| p[..3] != q[..3])
+    })
 }
 
 /* ==========================================================================
@@ -640,8 +638,9 @@ pub fn encode_jpeg(f: &RawFrame, rx: u32, ry: u32, rw: u32, rh: u32, quality: u8
     write_u16(&mut out, rh.max(1) as u16);
     write_u16(&mut out, rw.max(1) as u16);
     out.push(3);
-    // Y: 2x2 采样，Cb/Cr 1x1 —— 4:2:0
-    out.extend_from_slice(&[1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    // 清晰档保留单像素彩色文字的色度；其余档按 2×2 面积平均色度。
+    let sampling = if quality == 2 { 1 } else { 2 };
+    out.extend_from_slice(&[1, (sampling * 0x11) as u8, 0, 2, 0x11, 1, 3, 0x11, 1]);
 
     // ---- DHT ----
     for (class, id, bits, vals) in [
@@ -668,38 +667,35 @@ pub fn encode_jpeg(f: &RawFrame, rx: u32, ry: u32, rw: u32, rh: u32, quality: u8
     let mut bits = BitWriter::new();
     let mut pred = [0i32; 3];
 
-    let mcu_w = rw.div_ceil(16);
-    let mcu_h = rh.div_ceil(16);
-
-    // 复用缓冲：一个 MCU 里的 6 个 8×8 块
-    let mut blocks = [[0f32; 64]; 6];
-
-    for my in 0..mcu_h {
-        for mx in 0..mcu_w {
-            // 采样：4 个 Y 块 + 1 个 Cb + 1 个 Cr
-            for by in 0..2u32 {
-                for bx in 0..2u32 {
-                    let bi = (by * 2 + bx) as usize;
-                    fill_block(
-                        &mut blocks[bi],
-                        f,
-                        rx + mx * 16 + bx * 8,
-                        ry + my * 16 + by * 8,
-                        0,
-                    );
+    let mcu = 8 * sampling;
+    for my in 0..rh.div_ceil(mcu) {
+        for mx in 0..rw.div_ceil(mcu) {
+            let mut cb = [0f32; 64];
+            let mut cr = [0f32; 64];
+            for by in 0..sampling {
+                for bx in 0..sampling {
+                    let mut luma = [0f32; 64];
+                    for y in 0..8 {
+                        for x in 0..8 {
+                            let (dx, dy) = (bx * 8 + x, by * 8 + y);
+                            let sx = rx + (mx * mcu + dx).min(rw - 1);
+                            let sy = ry + (my * mcu + dy).min(rh - 1);
+                            let i = (sy as usize * f.width as usize + sx as usize) * 4;
+                            let r = f.pixels[i] as f32;
+                            let g = f.pixels[i + 1] as f32;
+                            let b = f.pixels[i + 2] as f32;
+                            luma[(y * 8 + x) as usize] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
+                            let ci = (dy / sampling * 8 + dx / sampling) as usize;
+                            cb[ci] += -0.168736 * r - 0.331264 * g + 0.5 * b;
+                            cr[ci] += 0.5 * r - 0.418688 * g - 0.081312 * b;
+                        }
+                    }
+                    encode_block(&mut luma, &lq, &dc_l, &ac_l, &mut pred[0], &mut bits);
                 }
             }
-            fill_block(&mut blocks[4], f, rx + mx * 16, ry + my * 16, 1);
-            fill_block(&mut blocks[5], f, rx + mx * 16, ry + my * 16, 2);
-
-            for (i, blk) in blocks.iter_mut().enumerate() {
-                let (dc_tbl, ac_tbl, q) = if i < 4 {
-                    (&dc_l, &ac_l, &lq)
-                } else {
-                    (&dc_c, &ac_c, &cq)
-                };
-                let comp = if i < 4 { 0 } else { i - 3 };
-                encode_block(blk, q, dc_tbl, ac_tbl, &mut pred[comp], &mut bits);
+            for (plane, predictor) in [&mut cb, &mut cr].into_iter().zip(&mut pred[1..]) {
+                for value in plane.iter_mut() { *value /= (sampling * sampling) as f32; }
+                encode_block(plane, &cq, &dc_c, &ac_c, predictor, &mut bits);
             }
         }
     }
@@ -707,29 +703,6 @@ pub fn encode_jpeg(f: &RawFrame, rx: u32, ry: u32, rw: u32, rh: u32, quality: u8
     out.extend_from_slice(&bits.out);
     write_marker(&mut out, 0xD9);
     out
-}
-
-/// 把一个 8×8 区域填进块里。`plane` 0=Y 1=Cb 2=Cr
-fn fill_block(out: &mut [f32; 64], f: &RawFrame, x0: u32, y0: u32, plane: usize) {
-    let sw = f.width;
-    let sh = f.height;
-    for y in 0..8u32 {
-        for x in 0..8u32 {
-            let sx = (x0 + x).min(sw.saturating_sub(1));
-            let sy = (y0 + y).min(sh.saturating_sub(1));
-            let i = ((sy * sw + sx) * 4) as usize;
-            let r = f.pixels[i] as f32;
-            let g = f.pixels[i + 1] as f32;
-            let b = f.pixels[i + 2] as f32;
-            let v = match plane {
-                0 => 0.299 * r + 0.587 * g + 0.114 * b,
-                1 => -0.168_736 * r - 0.331_264 * g + 0.5 * b + 128.0,
-                _ => 0.5 * r - 0.418_688 * g - 0.081_312 * b + 128.0,
-            };
-            // 超出区域时夹到最近像素，边缘不会出现黑边
-            out[(y * 8 + x) as usize] = v - 128.0;
-        }
-    }
 }
 
 fn encode_block(
@@ -820,6 +793,65 @@ mod tests {
             }
         }
         RawFrame { width: w, height: h, pixels: px }
+    }
+
+    #[test]
+    fn fine_lines_survive_three_to_one_reduction() {
+        let mut f = gradient(60, 30);
+        for (i, px) in f.pixels.chunks_exact_mut(4).enumerate() {
+            let level = if i % 3 == 1 { 255 } else { 0 };
+            px.copy_from_slice(&[level, level, level, 255]);
+        }
+        let scaled = downscale_rgba(f, 20);
+        assert!(scaled.pixels.chunks_exact(4).all(|p| p == [85, 85, 85, 255]));
+    }
+
+    #[test]
+    fn all_chroma_quadrants_and_single_pixel_color_edges_survive() {
+        for quality in [0, 1, 2] {
+            let mut f = gradient(16, 16);
+            for (i, px) in f.pixels.chunks_exact_mut(4).enumerate() {
+                let (x, y) = (i % 16, i / 16);
+                let alternate = if quality == 2 { x % 2 != 0 } else { (x >= 8) != (y >= 8) };
+                px.copy_from_slice(if alternate { &[20, 20, 200, 255] } else { &[200, 20, 20, 255] });
+            }
+            let jpeg = encode_jpeg(&f, 0, 0, 16, 16, quality);
+            let image = crate::net::jpegdec::decode(&jpeg).unwrap();
+            let worst = f.pixels.iter().zip(image.pixels).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+            eprintln!("JPEG preset {quality}: max channel error {worst}");
+            let tolerance = if quality == 0 { 32 } else { 18 };
+            assert!(worst <= tolerance, "quality {quality}, worst channel error {worst}");
+        }
+    }
+
+    #[test]
+    fn moving_small_marks_repaint_old_and_new_positions() {
+        let (w, h) = (97, 35);
+        let mut enc = Encoder::with_codec(CODEC_JPEG, 2);
+        let mut canvas = vec![0; (w * h * 4) as usize];
+        for x in [5, 53, 96] {
+            let mut f = gradient(w, h);
+            let i = ((3 * w + x) * 4) as usize;
+            f.pixels[i..i + 4].copy_from_slice(&[255; 4]);
+            let whole = crate::net::jpegdec::decode(&encode_jpeg(&f, 0, 0, w, h, 2)).unwrap();
+            for part in enc.encode(f, false) {
+                let tile = crate::net::jpegdec::decode(&part.data).unwrap();
+                for (y, row) in tile.pixels.chunks_exact(part.w as usize * 4).enumerate() {
+                    let start = ((part.y as usize + y) * w as usize + part.x as usize) * 4;
+                    canvas[start..start + row.len()].copy_from_slice(row);
+                }
+            }
+            assert_eq!(canvas, whole.pixels, "cursor x={x}");
+        }
+    }
+
+    #[test]
+    fn single_level_changes_are_dirty() {
+        let mut f = gradient(32, 32);
+        let mut enc = Encoder::with_codec(CODEC_JPEG, 1);
+        enc.encode(gradient(32, 32), true);
+        f.pixels[(3 * 32 + 4) * 4] += 1;
+        assert_eq!(enc.encode(f, false).len(), 1);
     }
 
     #[test]
@@ -1007,6 +1039,23 @@ mod h264_tests {
             .map(|i| (px[i * 4], px[i * 4 + 1], px[i * 4 + 2]))
             .collect::<std::collections::HashSet<_>>();
         assert!(distinct.len() > 8, "解出来的画面像纯色，可能解码失败：{} 种颜色", distinct.len());
+    }
+
+    #[test]
+    fn h264_preserves_black_white_and_primary_colors() {
+        let palette = [[0, 0, 0], [255, 255, 255], [255, 0, 0], [0, 255, 0], [0, 0, 255]];
+        let mut f = gradient(160, 32);
+        for (i, px) in f.pixels.chunks_exact_mut(4).enumerate() {
+            px[..3].copy_from_slice(&palette[i % 160 / 32]);
+        }
+        let encoded = Encoder::with_codec(CODEC_H264, 2).encode(f, true);
+        let img = crate::net::videodec::Decoder::new(CODEC_H264).decode(&encoded[0].data).unwrap().unwrap();
+        for (bar, expected) in palette.iter().enumerate() {
+            let i = (160 * 16 + bar * 32 + 16) * 4;
+            for c in 0..3 {
+                assert!(expected[c].abs_diff(img.pixels[i + c]) <= 8, "bar {bar}: {:?}", &img.pixels[i..i+3]);
+            }
+        }
     }
 
     /// 完全没变的帧不该产生流量（H.264 下靠内存比对，不靠 P 帧）

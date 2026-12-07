@@ -42,7 +42,7 @@ class H264SurfaceView(context: Context) : ViewGroup(context) {
     private val frameCb = object : Choreographer.FrameCallback {
         override fun doFrame(t: Long) {
             if (!looping) return
-            val got = pullFrame()
+            val got = sessions.hasCapacity() && pullFrame()
             if (got) invalidate()
             Choreographer.getInstance().postFrameCallback(this)
         }

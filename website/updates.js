@@ -100,6 +100,44 @@ async function configureDeviceDownload() {
 
 showRelease().finally(() => configureDeviceDownload());
 
+const webActions = document.getElementById('web-actions');
+const webStatus = document.getElementById('web-status');
+let webExpiry;
+let webRequest = 0;
+
+function closeWebEntry() {
+  clearTimeout(webExpiry);
+  webActions.hidden = true;
+  document.getElementById('web-viewer').removeAttribute('href');
+  document.getElementById('web-host').removeAttribute('href');
+  webStatus.textContent = '暂未获取到可用的公网入口，页面将自动重试。';
+}
+
+async function refreshWebEntry() {
+  const request = ++webRequest;
+  try {
+    const response = await fetch('web-entry.json', { cache: 'no-store' });
+    if (!response.ok) throw new Error();
+    const entry = await response.json();
+    const origin = new URL(entry.origin);
+    const remaining = Date.parse(entry.expiresAt) - Date.now();
+    if (origin.protocol !== 'https:' || origin.origin !== entry.origin ||
+        !(remaining > 0 && remaining <= 600000)) throw new Error();
+    if (request !== webRequest) return;
+    clearTimeout(webExpiry);
+    webExpiry = setTimeout(closeWebEntry, remaining);
+    document.getElementById('web-viewer').href = new URL('/viewer', origin).href;
+    document.getElementById('web-host').href = new URL('/web', origin).href;
+    webActions.hidden = false;
+    webStatus.textContent = '公网预览在线';
+  } catch {
+    if (request === webRequest) closeWebEntry();
+  }
+}
+refreshWebEntry();
+setInterval(refreshWebEntry, 60000);
+window.addEventListener('pageshow', event => { if (event.persisted) refreshWebEntry(); });
+
 // Open the timeline when navigating directly to its contents.
 function revealTimeline() {
   if (location.hash === '#timeline') {

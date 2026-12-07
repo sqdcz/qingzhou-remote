@@ -105,8 +105,15 @@ class AndroidRenderCheck {
             expect(events, "close 1280x720", "open 1280x720", "frame 3");
             sessions.detach(() -> { events.add("release surface"); return Unit.INSTANCE; });
             sessions.submit(new byte[]{0, 0, 1, 0x65, 4}); // queued before surface recreation
+            for (int i = 5; i < 20; i++) {
+                require(sessions.hasCapacity());
+                sessions.submit(new byte[]{0, 0, 1, 0x41, (byte)i});
+            }
+            require(!sessions.hasCapacity());
             sessions.attach(decoder);
-            expect(events, "close 1280x720", "release surface", "open 1280x720", "frame 4");
+            expect(events, "close 1280x720", "release surface", "open 1280x720");
+            for (int i = 4; i < 20; i++) expect(events, "frame " + i);
+            require(sessions.hasCapacity());
         } finally {
             resumeOld.countDown();
             sessions.stop();

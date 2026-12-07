@@ -12,12 +12,9 @@ internal class DecoderSessions {
             internal set
         private val frames = ArrayBlockingQueue<ByteArray>(16)
 
-        internal fun offer(frame: ByteArray) {
-            if (!frames.offer(frame)) {
-                frames.poll()
-                frames.offer(frame)
-            }
-        }
+        internal fun hasCapacity() = frames.remainingCapacity() > 0
+
+        internal fun offer(frame: ByteArray) { frames.add(frame) }
 
         fun nextFrame(): ByteArray? = frames.poll(16, TimeUnit.MILLISECONDS)
     }
@@ -38,6 +35,8 @@ internal class DecoderSessions {
         run = next
         schedule(next)
     }
+
+    fun hasCapacity() = run?.hasCapacity() == true
 
     fun submit(frame: ByteArray) { run?.offer(frame) }
 

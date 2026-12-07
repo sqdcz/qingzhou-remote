@@ -1,47 +1,53 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
   <title>轻舟远程 · 网页画面共享</title>
+  <link rel="stylesheet" href="/viewer/viewer.css">
   <link rel="stylesheet" href="/host/host.css">
   <script type="module" src="/host/main.mjs"></script>
 </head>
 <body>
+  <header class="masthead">
+    <div class="brand"><span class="sail" aria-hidden="true"></span>轻舟远程</div>
+    <nav aria-label="工作模式">
+      <a href="/viewer">连接设备</a>
+      <a href="/web" aria-current="page">共享屏幕</a>
+    </nav>
+  </header>
   <main>
-    <h1>网页画面共享</h1>
-    <p class="intro">通过浏览器向对方分享你选择的标签页、窗口或屏幕。可选范围由浏览器和系统决定。</p>
-
-    <div class="panel">
-      <p class="status" id="status" role="status">正在检查屏幕共享是否可用…</p>
+    <h1>屏幕共享</h1>
+    <div class="workspace">
+      <section class="settings card" aria-labelledby="host-title">
+        <h2 id="host-title">本机共享</h2>
+        <div id="offline"><p>上线后即可接收观看请求。每次共享都需要你选择画面并确认发送。</p><button id="start" class="primary" type="button" disabled>上线接收请求</button></div>
+        <div id="credentials" hidden>
+          <p>将以下凭据发给你信任的观看方。</p>
+          <dl class="credentials"><dt>设备 ID</dt><dd><code id="device"></code></dd><dt>临时密码</dt><dd><code id="password"></code></dd></dl>
+        </div>
+        <div id="request" hidden>
+          <dl><dt>请求方</dt><dd id="peer"></dd></dl>
+          <div class="request-actions">
+            <button id="choose" class="primary" type="button" hidden>选择共享画面</button>
+            <button id="accept" class="primary" type="button" hidden>确认并发送画面</button>
+            <button id="stop" class="stop" type="button">拒绝本次请求</button>
+          </div>
+        </div>
+        <button id="logout" type="button" hidden>下线</button>
+        <aside><h3>共享权限</h3><p>对方仅可观看所选画面。声音、键鼠、剪贴板和文件操作均已关闭。</p></aside>
+      </section>
+      <section class="stage card" aria-labelledby="stage-title">
+        <div class="bar"><h2 id="stage-title">共享预览</h2></div>
+        <div class="monitor">
+          <div class="empty" id="placeholder"><span class="display-icon" aria-hidden="true"></span><span>尚未选择共享画面</span></div>
+          <video id="preview" aria-label="所选共享画面" muted playsinline disablepictureinpicture hidden></video>
+        </div>
+        <div class="footer"><p id="status" role="status">正在检查屏幕共享是否可用…</p></div>
+      </section>
     </div>
-
-    <div class="panel" id="offline">
-      <p>上线后可接收观看请求。每次请求都需要你选择画面并确认发送。</p>
-      <button id="start" type="button" disabled>上线</button>
-      <noscript><p>网页画面共享需要启用 JavaScript。</p></noscript>
-    </div>
-
-    <div class="panel" id="credentials" hidden>
-      <p>将设备 ID 和临时密码发给你信任的观看方。</p>
-      <dl>
-        <div><dt>设备 ID</dt><dd><code id="device"></code></dd></div>
-        <div><dt>临时密码</dt><dd><code id="password"></code></dd></div>
-      </dl>
-    </div>
-
-    <div class="panel" id="request" hidden>
-      <dl><div><dt>请求方</dt><dd id="peer"></dd></div></dl>
-      <div class="actions">
-        <button id="choose" type="button" hidden>选择要共享的画面</button>
-        <button id="accept" type="button" hidden>确认并发送画面</button>
-        <button id="stop" class="stop" type="button">拒绝本次请求</button>
-      </div>
-      <video id="preview" aria-label="待共享画面预览" muted playsinline disablepictureinpicture hidden></video>
-    </div>
-
-    <p class="intro">对方只能观看共享画面。浏览器端不发送声音，也不接收鼠标、键盘、剪贴板或文件操作。你可以随时在本页或浏览器的共享提示中停止。</p>
-    <button id="logout" class="secondary" type="button" hidden>下线</button>
+    <noscript>网页画面共享需要启用 JavaScript。</noscript>
   </main>
 </body>
 </html>
