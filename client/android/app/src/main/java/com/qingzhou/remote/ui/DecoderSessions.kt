@@ -17,8 +17,6 @@ internal class DecoderSessions {
         internal fun offer(frame: ByteArray) { frames.add(frame) }
 
         fun nextFrame(): ByteArray? = frames.poll(16, TimeUnit.MILLISECONDS)
-
-        fun hasQueuedInput() = frames.isNotEmpty()
     }
 
     // Teardown, surface release and subsequent opens execute in submission order.

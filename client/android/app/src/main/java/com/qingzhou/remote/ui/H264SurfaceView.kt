@@ -209,14 +209,9 @@ class H264SurfaceView @JvmOverloads constructor(context: Context, private val bi
                             c.queueInputBuffer(inIdx, 0, data.size - 34, frameNumber(data), 0)
                         }
                     }
-                    // The final input often completes just after queueInputBuffer.
-                    // Give it a short output wait before parking for another input.
+                    // Only block for codec output when input buffers are backpressured.
                     drainDecoderOutput(
-                        when {
-                            pending != null -> 5_000L
-                            data != null && !run.hasQueuedInput() -> 4_000L
-                            else -> 0L
-                        },
+                        if (pending != null) 5_000L else 0L,
                         { timeout -> c.dequeueOutputBuffer(info, timeout) },
                         { index, render -> c.releaseOutputBuffer(index, render) },
                     )
