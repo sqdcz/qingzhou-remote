@@ -44,8 +44,8 @@ try {
   if (checkQuality) {
     await host.locator('#quality summary').click();
     const form = host.locator('#quality form');
-    await form.locator('[name=mode]').selectOption('custom');
-    await form.locator('[name=bitrate]').fill('500');
+    await form.locator('[name=rate]').selectOption('custom');
+    await form.locator('[name=mbps]').fill('0.5');
     await form.locator('[name=fps]').fill('10');
     await form.locator('button[type=submit]').click();
     await host.locator('#quality summary').click();
@@ -60,6 +60,11 @@ try {
   const password = (await host.locator('#password').textContent()).trim();
   await viewer.goto(url + '/viewer');
   await viewer.locator('#device').fill(device);
+  await viewer.locator('#password').fill('wrong-fixture-password');
+  await viewer.locator('#connect').click();
+  await viewer.getByText('连接资料或临时密码不正确。').waitFor();
+  assert.equal(await host.locator('#choose').isVisible(), false);
+  console.log('Wrong password rejected. Retrying on same page.');
   await viewer.locator('#password').fill(password);
   await viewer.locator('#connect').click();
   await host.locator('#choose').waitFor();
@@ -85,15 +90,19 @@ try {
     for (const [page, edge, height] of [[viewer, 640, 360], [host, 800, 450]]) {
       await page.locator('#quality summary').click();
       const form = page.locator('#quality form');
-      await form.locator('[name=mode]').selectOption('custom');
+      const previousRate = await form.locator('[name=rate]').inputValue();
       for (const preset of ['3840', '7680']) {
         await form.locator('[name=resolution]').selectOption(preset);
         assert.equal(await form.locator('[name=maxEdge]').inputValue(), preset);
       }
+      assert.equal(await form.locator('[name=rate]').inputValue(), previousRate);
+      await form.locator('[name=resolution]').selectOption('custom');
       await form.locator('[name=maxEdge]').fill(String(edge));
-      assert.equal(await form.locator('[name=resolution]').inputValue(), 'other');
-      await form.locator('[name=bitrate]').fill('1500');
-      assert.equal(await form.locator('[name=slider]').inputValue(), '1500');
+      assert.equal(await form.locator('[name=resolution]').inputValue(), 'custom');
+      await form.locator('[name=rate]').selectOption('custom');
+      await form.locator('[name=mbps]').fill('1.5');
+      assert.equal(await form.locator('[name=maxEdge]').inputValue(), String(edge));
+      assert.equal(await form.locator('[name=slider]').inputValue(), '1.5');
       await form.locator('[name=fps]').fill('12');
       await form.locator('button[type=submit]').click();
       await viewer.waitForFunction(([width, height]) => {
