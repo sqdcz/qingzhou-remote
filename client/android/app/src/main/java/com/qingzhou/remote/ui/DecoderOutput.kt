@@ -17,12 +17,18 @@ internal inline fun drainDecoderOutput(
     dequeue: (Long) -> Int,
     release: (Int, Boolean) -> Unit,
 ) {
+    var presented = false
     var newest = -1
     var waitUs = initialWaitUs
     while (true) {
         val index = dequeue(waitUs)
         waitUs = 0
         when {
+            index >= 0 && !presented -> {
+                // Submit the first picture immediately, including isolated final frames.
+                release(index, true)
+                presented = true
+            }
             index >= 0 -> {
                 if (newest >= 0) release(newest, false)
                 newest = index

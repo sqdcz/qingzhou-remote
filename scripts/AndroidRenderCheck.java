@@ -39,7 +39,7 @@ class AndroidRenderCheck {
         System.out.printf("60Hz modeled, eight queued frames: caught up in %d vsyncs; 2.5ms pull allowed %d frame%n", ticks, slow);
         var waits = new ArrayList<Long>();
         var rendered = new ArrayList<Integer>();
-        var replies = List.of(FORMAT_CHANGED, BUFFERS_CHANGED, 9, 3, TRY_AGAIN).iterator();
+        var replies = List.of(FORMAT_CHANGED, BUFFERS_CHANGED, 9, 7, 3, TRY_AGAIN).iterator();
         DecoderOutputKt.drainDecoderOutput(5000, timeout -> {
             waits.add(timeout);
             return replies.next();
@@ -47,8 +47,8 @@ class AndroidRenderCheck {
             rendered.add(show ? index : -index);
             return Unit.INSTANCE;
         });
-        require(waits.equals(List.of(5000L, 0L, 0L, 0L, 0L)));
-        require(rendered.equals(List.of(-9, 3)));
+        require(waits.equals(List.of(5000L, 0L, 0L, 0L, 0L, 0L)));
+        require(rendered.equals(List.of(9, -7, 3)));
 
         // Deterministic comparison. One ready output per input, then every empty
         // dequeue consumes its full requested timeout. No hardware or network time.
