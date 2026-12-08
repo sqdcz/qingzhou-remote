@@ -330,9 +330,9 @@ tbody tr:hover { background: var(--bg-hover); }
       <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3.2 2"/></svg>
       会话记录
     </button>
-    <button class="nav-item" data-view="orders">
+    <button class="nav-item" data-view="donation">
       <svg class="icon" viewBox="0 0 24 24"><path d="M4 8h13l-3.5-3.5"/><path d="M20 16H7l3.5 3.5"/></svg>
-      订单
+      自愿捐赠
     </button>
     <button class="nav-item" data-view="events">
       <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.8v.2"/></svg>
@@ -417,10 +417,6 @@ function fmtDur(a, b) {
   return Math.floor(s / 3600) + " 时 " + Math.floor((s % 3600) / 60) + " 分";
 }
 
-function money(cents) {
-  return "¥" + (cents / 100).toLocaleString("zh-CN", { minimumFractionDigits: 0, maximumFractionDigits: 2 });
-}
-
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
@@ -485,36 +481,19 @@ async function renderOverview() {
           <div class="delta">${s.p2p_sessions_today} 直连 / ${s.relay_sessions_today} 中继</div>
         </div>
         <div class="stat">
-          <div class="label">今日计费流量</div>
+          <div class="label">今日中继用量</div>
           <div class="value">${(s.relay_bytes_today / 1e9).toFixed(2)}<small>GB</small></div>
-          <div class="delta">累计收入 ${money(s.revenue_cents)}</div>
         </div>
       </div>
 
       <div class="card" style="margin-bottom:10px">
-        <div class="card-head">近 24 小时中继流量<span class="hint">只统计计费流量（> 2 Mbps）</span></div>
+        <div class="card-head">近 24 小时中继流量<span class="hint">统计纳入配额的流量（> 2 Mbps）</span></div>
         <div class="card-body">
           <div class="chart">${bars}</div>
           <div class="chart-x"><span>24 小时前</span><span>12 小时前</span><span>现在</span></div>
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-head">套餐与定价</div>
-        <table>
-          <thead><tr><th>名称</th><th>价格</th><th>有效期</th><th>含流量</th><th>说明</th></tr></thead>
-          <tbody>
-            ${d.plans.map((p) => `
-              <tr>
-                <td class="strong">${esc(p.name)}</td>
-                <td class="mono">${p.price_cents === 0 ? "免费" : money(p.price_cents)}</td>
-                <td class="muted">${p.months === 0 ? "永久" : p.months + " 个月"}</td>
-                <td class="mono">${p.quota_gb === 0 ? "—" : p.quota_gb + " GB"}</td>
-                <td class="muted">${esc(p.note)}</td>
-              </tr>`).join("")}
-          </tbody>
-        </table>
-      </div>
     </div>`;
 }
 
@@ -639,9 +618,8 @@ async function openDeviceDetail(id) {
         <div class="k">最后在线</div><div>${fmtTime(d.last_seen)}</div>
         <div class="k">会话数</div><div>${d.sessions}</div>
         <div class="k">中继流量</div><div>${fmtBytes(d.relayed_bytes)}</div>
-        <div class="k">累计付费</div><div>${money(d.spent_cents)}</div>
         <div class="k">体验流量</div><div>已用 ${fmtBytes(q.trial_used)} / 共 ${fmtBytes(q.trial_total)}，剩 <b>${fmtBytes(q.trial_left)}</b></div>
-        <div class="k">付费余额</div><div>${fmtBytes(q.paid_left)}</div>
+        <div class="k">额外流量配额</div><div>${fmtBytes(q.paid_left)}</div>
       </div>
 
       <div class="field">
@@ -650,19 +628,19 @@ async function openDeviceDetail(id) {
         <span class="muted">GB</span>
       </div>
       <div class="field">
-        <label>付费余额</label>
+        <label>额外流量配额</label>
         <input type="number" id="qdPaid" min="0" step="1" value="${(q.paid_left / 1e9).toFixed(0)}" />
         <span class="muted">GB</span>
       </div>
       <div class="field">
-        <label>免计费</label>
+        <label>不限流量</label>
         <input type="checkbox" id="qdUnl" ${q.unlimited ? "checked" : ""} />
         <span class="muted">该设备不扣流量（内网/自用）</span>
       </div>
 
       <div class="hint">
         「剩余体验流量」填多少，改完就剩多少（可超过默认赠送量）。
-        「付费余额」是直接设定。免计费打开后中继流量照常统计，但不再从配额里扣。
+        「额外流量配额」是直接设定。不限流量打开后中继流量照常统计，但不再从配额里扣。
         ${q.global_unlimited ? '<br><b>注意：服务器已开启「无限流量」，本设备本来就不计费。</b>' : ''}
       </div>
 
@@ -711,8 +689,8 @@ async function renderPolicyCard() {
           <div class="strong">流量策略</div>
           <div class="muted" style="font-size:12px;margin-top:4px">
             ${c.unlimited
-              ? "当前：<b>无限流量</b>，所有设备都不计费、不判超额。适合自建和局域网部署。"
-              : `当前：按配额计费（新设备赠送 ${c.trial_gb} GB 体验流量）。`}
+              ? "当前：<b>无限流量</b>，所有设备都不限额。适合自建和局域网部署。"
+              : `当前：按配额管理（新设备赠送 ${c.trial_gb} GB 体验流量）。`}
           </div>
         </div>
         <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
@@ -781,51 +759,8 @@ async function renderSessions() {
   });
 }
 
-/* ---------------- 订单 ---------------- */
-async function renderOrders() {
-  const d = await api("/api/orders");
-  const paid = d.rows.filter((r) => r.status === "paid").reduce((a, r) => a + r.amount_cents, 0);
-  $("#view").innerHTML = `
-    <div class="inner">
-      <div class="view-head">
-        <h1>订单</h1>
-        <p class="sub">累计实收 ${money(paid)}。退款只改状态，资金退回需在支付渠道操作。</p>
-      </div>
-      <div class="card">
-        ${d.rows.length === 0 ? `
-          <div class="empty">
-            <svg class="icon" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
-            <div>还没有订单</div>
-            <p>接入支付后，购买记录会出现在这里</p>
-          </div>` : `
-        <table>
-          <thead><tr><th>#</th><th>设备</th><th>套餐</th><th>金额</th><th>状态</th><th>时间</th><th></th></tr></thead>
-          <tbody>
-            ${d.rows.map((r) => `
-              <tr>
-                <td class="mono muted">${r.id}</td>
-                <td>${esc(r.device_name || r.device_id)}</td>
-                <td>${esc(r.plan_name)}</td>
-                <td class="mono">${money(r.amount_cents)}</td>
-                <td>${r.status === "paid" ? '<span class="badge on">已支付</span>'
-                  : r.status === "refunded" ? '<span class="badge off">已退款</span>'
-                  : `<span class="badge">${esc(r.status)}</span>`}</td>
-                <td class="muted">${fmtTime(r.created_at)}</td>
-                <td style="text-align:right">
-                  ${r.status === "paid" ? `<button class="btn sm danger" data-refund="${r.id}">退款</button>` : ""}
-                </td>
-              </tr>`).join("")}
-          </tbody>
-        </table>`}
-      </div>
-    </div>`;
-  document.querySelectorAll("[data-refund]").forEach((b) => {
-    b.addEventListener("click", async () => {
-      if (!confirm("确认退款？状态会改为已退款。")) return;
-      await api(`/api/orders/${b.dataset.refund}/refund`, { method: "POST" });
-      renderOrders();
-    });
-  });
+function renderDonation() {
+  $("#view").innerHTML = `<div class="inner"><div class="view-head"><h1>自愿捐赠</h1><p class="sub">如愿支持轻舟远程的开发与维护，可使用微信扫码。</p></div><img src="/donation.png" width="240" height="240" alt="轻舟远程微信捐赠收款码"></div>`;
 }
 
 /* ---------------- 事件 ---------------- */
@@ -862,7 +797,7 @@ const VIEWS = {
   overview: renderOverview,
   devices: renderDevices,
   sessions: renderSessions,
-  orders: renderOrders,
+  donation: renderDonation,
   events: renderEvents,
 };
 

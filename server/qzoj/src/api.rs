@@ -6,6 +6,9 @@
 //! 认证：所有 `/api/*` 需要 `Authorization: Bearer <admin_token>`。
 //! 后台页面本身是公开的静态文件，数据全靠带令牌的 fetch 拿。
 
+#[path = "crossdesk.rs"]
+mod crossdesk;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -120,6 +123,12 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
     let (path, query) = split_query(target);
 
     if method == "GET" {
+        if path == "/donation.png" {
+            return respond(&mut sock, 200, "image/png", include_bytes!("../../../website/donation.png")).await;
+        }
+        if let Some((media_type, bytes)) = crossdesk::asset(&path) {
+            return respond_with_headers(&mut sock, 200, media_type, bytes, crossdesk::HEADERS).await;
+        }
         if let Some((media_type, bytes)) = viewer_asset(&path) {
             return respond_with_headers(&mut sock, 200, media_type, bytes, VIEWER_HEADERS).await;
         }
@@ -200,6 +209,9 @@ const VIEWER_HEADERS: &str = concat!(
 fn viewer_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     const JS: &str = "text/javascript; charset=utf-8";
     Some(match path {
+        "/providers/nodes/" | "/providers/nodes/index.html" => ("text/html; charset=utf-8", include_bytes!("../../../web/providers/nodes/index.html")),
+        "/providers/nodes/nodes.mjs" => (JS, include_bytes!("../../../web/providers/nodes/nodes.mjs")),
+        "/providers/nodes/nodes.css" => ("text/css; charset=utf-8", include_bytes!("../../../web/providers/nodes/nodes.css")),
         "/web" | "/web/" | "/web/index.html" => ("text/html; charset=utf-8", include_bytes!("../../../web/index.html")),
         "/host/main.mjs" => (JS, include_bytes!("../../../web/host/main.mjs")),
         "/host/session.mjs" => (JS, include_bytes!("../../../web/host/session.mjs")),

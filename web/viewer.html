@@ -29,9 +29,10 @@
           <input id="password" type="password" maxlength="256" autocomplete="off" required>
           <button id="connect" class="primary" type="submit" disabled>请求连接</button>
         </form>
+        <a class="alternate" href="/providers/nodes/index.html#crossdesk">连接 CrossDesk 设备</a>
         <a class="alternate" href="https://rustdesk.com/web/" target="_blank" rel="noopener noreferrer">使用 RustDesk 设备 ID ↗</a>
         <details class="external-client"><summary>使用 Osmium 设备</summary>
-          <a href="https://web.osmiumremote.org/" target="_blank" rel="noopener noreferrer">打开 Osmium 官方网页主控 ↗</a>
+          <a href="/providers/nodes/index.html#osmium">选择 Osmium 服务部署</a>
           <a href="https://www.osmiumremote.org/" target="_blank" rel="noopener noreferrer">下载安装 Osmium ↗</a>
         </details>
       </section>
@@ -46,8 +47,10 @@
           <div id="screen-layer" hidden>
             <canvas id="screen" width="1" height="1" role="img" aria-label="远端桌面画面" aria-describedby="control-hint" tabindex="0" hidden></canvas>
             <canvas id="remote-pointer" aria-hidden="true" hidden></canvas>
+            <canvas id="remote-pointer-inverse" class="inverse-pointer" aria-hidden="true" hidden></canvas>
             <span id="remote-buttons" aria-hidden="true" hidden></span>
-            <span id="touch-pointer" aria-hidden="true" hidden></span>
+            <canvas id="touch-pointer" aria-hidden="true" hidden></canvas>
+            <canvas id="touch-pointer-inverse" class="inverse-pointer" aria-hidden="true" hidden></canvas>
           </div>
           <div class="empty" id="placeholder"><span class="display-icon" aria-hidden="true"></span><span id="waiting">等待设备连接</span></div>
         </div>

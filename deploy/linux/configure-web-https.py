@@ -31,7 +31,7 @@ def render(host, port, upstream, cert, key):
         proxy_read_timeout 1h;
         proxy_send_timeout 1h;
     }}
-    location ~ ^/(viewer/?|viewer[.]html|viewer/vendor/LICENSE|web/?|web/index[.]html|(?:viewer|host)/(?:vendor/)?[a-zA-Z0-9_.-]+[.](?:mjs|css))$ {{
+    location ~ ^/(viewer/?|viewer[.]html|viewer/vendor/LICENSE|providers/(?:nodes|crossdesk)/(?:icons/)?[a-zA-Z0-9_.-]+|web/?|web/index[.]html|(?:viewer|host)/(?:vendor/)?[a-zA-Z0-9_.-]+[.](?:mjs|css))$ {{
         proxy_pass http://127.0.0.1:{upstream};
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-Proto https;
@@ -60,8 +60,8 @@ def main():
     web = Path(__file__).resolve().parents[2] / 'web'
     for uri, file in [('/viewer', 'viewer.html'), ('/web', 'index.html')] + [
         ('/' + p.relative_to(web).as_posix(), p.relative_to(web))
-        for category in ('host', 'viewer') for p in sorted((web / category).rglob('*'))
-        if p.suffix in ('.mjs', '.css') and not p.name.endswith('.test.mjs')]:
+        for category in ('host', 'viewer', 'providers') for p in sorted((web / category).rglob('*'))
+        if p.suffix in ('.html', '.mjs', '.js', '.css', '.png') and not p.name.endswith('.test.mjs')]:
         with urlopen(f'http://127.0.0.1:{args.api_port}{uri}', timeout=5) as response:
             if hashlib.sha256(response.read()).digest() != hashlib.sha256((web / file).read_bytes()).digest():
                 raise SystemExit(f'Running API has different embedded content for {uri}. Deploy the matching API binary first.')
