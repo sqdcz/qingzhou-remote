@@ -15,7 +15,7 @@
 
 #define MyAppName "轻舟远程"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.1-beta.9"
+  #define MyAppVersion "1.0.1-beta.10"
 #endif
 #ifndef MyAppPublisher
   #define MyAppPublisher "轻舟远程开源社区"

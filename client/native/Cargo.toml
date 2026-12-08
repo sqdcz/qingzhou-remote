@@ -1,6 +1,6 @@
 [package]
 name = "qingzhou-native"
-version = "1.0.1-beta.9"
+version = "1.0.1-beta.10"
 edition = "2021"
 rust-version = "1.80"
 # 把图标 + 版本信息嵌进 Windows exe（见 build.rs），否则资源管理器里是白纸图标
