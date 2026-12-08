@@ -34,6 +34,7 @@ mod viewer;
 use files::Files;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -41,6 +42,7 @@ use std::time::{Duration, Instant};
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
+use qzoj_proto::directory::background::{self as directory, DirectoryRefresh};
 use qzoj_proto::*;
 
 use signal::{SignalClient, SignalEvent};
@@ -91,6 +93,7 @@ enum Phase {
     Idle,
     /// 已发出 Connect，等 AnswerBack
     WaitAnswer,
+    /// 正在查询目标所在的信令节点
     Routing,
     /// 后台线程在试直连
     Direct,
@@ -126,18 +129,36 @@ impl CurrentViewer {
 }
 
 struct RegistrationAttempt {
-    cancel: Arc<std::sync::atomic::AtomicBool>,
+    remote_hint: Option<std::net::SocketAddr>,
+    cancel: Arc<AtomicBool>,
     rx: Receiver<Result<SignalClient, String>>,
-    session: Option<SessionId>,
 }
 
 impl Drop for RegistrationAttempt {
-    fn drop(&mut self) { self.cancel.store(true, std::sync::atomic::Ordering::Release); }
+    fn drop(&mut self) { self.cancel.store(true, Ordering::Release); }
 }
+
+struct RouteAttempt {
+    cancel: Arc<AtomicBool>,
+    waiting_for_current: Option<Instant>,
+    pending: Option<nodes::NodeConfig>,
+    rx: Option<Receiver<Result<SignalClient, String>>>,
+    error: Option<String>,
+}
+
+impl Drop for RouteAttempt {
+    fn drop(&mut self) { self.cancel.store(true, Ordering::Release); }
+}
+
+const OFFICIAL_SERVER: &str = "120.220.76.234:29964";
 
 pub struct Core {
     server: String,
     registration_attempt: Option<RegistrationAttempt>,
+    route_attempt: Option<RouteAttempt>,
+    official_directory: bool,
+    directory: Option<DirectoryRefresh>,
+    directory_opening: Option<Receiver<Result<Option<DirectoryRefresh>, String>>>,
     device_id: String,
     device_name: String,
 
@@ -198,6 +219,10 @@ impl Core {
         Self {
             server: String::new(),
             registration_attempt: None,
+            route_attempt: None,
+            official_directory: false,
+            directory: None,
+            directory_opening: None,
             device_id: String::new(),
             device_name: String::new(),
             signal: None,
@@ -257,21 +282,44 @@ impl Core {
         } else { nodes::NodeConfig::single(self.server.clone()).validated() }
     }
 
+    fn trusted_directory(&self) -> Option<&DirectoryRefresh> {
+        self.directory.as_ref().filter(|directory| self.official_directory || directory.is_local())
+    }
+
+    fn hello(&self) -> Hello {
+        Hello { id: self.device_id.clone(), name: self.device_name.clone(), platform: Platform::Android,
+            version: env!("CARGO_PKG_VERSION").to_string() }
+    }
+
     fn connect_signal(&mut self) {
-        if self.signal.is_some() || self.registration_attempt.is_some() { return; }
-        let hello = Hello { id: self.device_id.clone(), name: self.device_name.clone(), platform: Platform::Android,
-            version: env!("CARGO_PKG_VERSION").to_string() };
-        let config = self.node_config();
-        let session = (self.phase == Phase::Routing).then_some(self.session);
-        let peer = session.map(|_| self.peer_id.clone());
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if self.signal.is_some() || self.registration_attempt.is_some() || self.route_attempt.is_some() {
+            return;
+        }
+        let hello = self.hello();
+        let config = self.node_config().map(|cfg| nodes::NodeConfig::single(cfg.nodes[0].clone()));
+        let remote_hint = config.as_ref().ok().and_then(|cfg| cfg.nodes[0].parse().ok());
+        let cancel = Arc::new(AtomicBool::new(false));
         let token = cancel.clone();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let result = config.and_then(|cfg| SignalClient::connect(&cfg, hello, &token, peer.as_deref()));
+        let _ = std::thread::Builder::new().name("qz-a-register".into()).spawn(move || {
+            let result = config.and_then(|cfg| SignalClient::connect(&cfg, hello, &token));
             let _ = tx.send(result);
         });
-        self.registration_attempt = Some(RegistrationAttempt { cancel, rx, session });
+        self.registration_attempt = Some(RegistrationAttempt { remote_hint, cancel, rx });
+    }
+
+    fn report_offline(&mut self, reason: &str) {
+        self.fail_count = self.fail_count.saturating_add(1);
+        let secs = (6u64 << (self.fail_count.min(4) - 1)).min(60);
+        self.retry_at = Some(Instant::now() + Duration::from_secs(secs));
+        self.ev("offline", &format!("\"reason\":{},\"retry\":{secs}", jstr(reason)));
+    }
+
+    fn install_signal(&mut self, signal: SignalClient) {
+        self.ev("online", &format!("\"server\":{}", jstr(&signal.addr)));
+        self.signal = Some(signal);
+        self.fail_count = 0;
+        self.retry_at = None;
     }
 
     fn pump_registration(&mut self) {
@@ -281,36 +329,93 @@ impl Core {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("信令线程已退出".into()),
         };
-        let routing = attempt.session.is_some();
         self.registration_attempt = None;
         match result {
-            Ok(c) => {
-                let addr = c.addr.clone();
-                self.signal = Some(c);
-                self.fail_count = 0;
-                self.retry_at = None;
-                if routing { self.request_peer(); }
-                self.ev("online", &format!("\"server\":{}", jstr(&addr)));
+            Ok(signal) => {
+                if let Some(route) = &mut self.route_attempt {
+                    signal.send(Msg::Query(Query { id: self.peer_id.clone() }));
+                    route.waiting_for_current = Some(Instant::now() + Duration::from_secs(3));
+                }
+                self.install_signal(signal);
             }
-            Err(e) => {
-                if routing { self.fail(&e); }
-                self.fail_count = self.fail_count.saturating_add(1);
-                let secs = (6u64 << (self.fail_count.min(4) - 1)).min(60);
-                self.retry_at = Some(Instant::now() + Duration::from_secs(secs));
-                self.ev(
-                    "offline",
-                    &format!("\"reason\":{},\"retry\":{secs}", jstr(&e)),
-                );
+            Err(reason) => {
+                if let Some(route) = &mut self.route_attempt {
+                    route.waiting_for_current = None;
+                    route.error = Some(reason.clone());
+                }
+                self.report_offline(&reason);
             }
         }
     }
 
     fn drop_signal(&mut self) {
         self.registration_attempt = None;
-        if let Some(s) = self.signal.take() {
-            s.close();
-        }
         self.signal = None;
+    }
+
+    fn start_route(&mut self, mut config: nodes::NodeConfig) {
+        let waiting_for_current = if let Some(signal) = &self.signal {
+            config.nodes.retain(|addr| addr != &signal.addr);
+            signal.send(Msg::Query(Query { id: self.peer_id.clone() }));
+            Some(Instant::now() + Duration::from_secs(3))
+        } else if self.registration_attempt.is_some() {
+            // 继续使用已开始的默认注册，避免同一 ID 的重复 Hello 踢掉彼此。
+            config.nodes.remove(0);
+            Some(Instant::now() + Duration::from_secs(8))
+        } else {
+            None
+        };
+        self.phase = Phase::Routing;
+        self.ev("connecting", &format!("\"stage\":{}", jstr("正在查找对方所在节点")));
+        // 串行模式先查当前节点。并行模式立刻查其余候选。
+        self.route_attempt = Some(RouteAttempt {
+            cancel: Arc::new(AtomicBool::new(false)),
+            waiting_for_current,
+            pending: Some(config),
+            rx: None,
+            error: None,
+        });
+        self.pump_route();
+    }
+
+    fn pump_route(&mut self) {
+        let Some(mut route) = self.route_attempt.take() else { return };
+        if route.waiting_for_current.is_some_and(|deadline| Instant::now() >= deadline) {
+            route.waiting_for_current = None;
+            // 查询没有请求序号，关闭超时连接，避免旧答复被之后的同一目标误用。
+            self.drop_signal();
+            self.report_offline("查询对方在线状态超时");
+        }
+        if route.pending.as_ref().is_some_and(|cfg| cfg.parallel || route.waiting_for_current.is_none()) {
+            let current = self.signal.as_ref().map(|signal| signal.remote)
+                .or_else(|| self.registration_attempt.as_ref().and_then(|attempt| attempt.remote_hint));
+            route.rx = route.pending.take().map(|cfg| SignalClient::search(
+                cfg, self.hello(), self.peer_id.clone(), current, route.cancel.clone(),
+            ));
+        }
+        if let Some(rx) = &route.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(Ok(signal)) => {
+                        self.registration_attempt = None;
+                        self.install_signal(signal);
+                        self.request_peer();
+                        return;
+                    }
+                    Ok(Err(reason)) => route.error = Some(reason),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        route.rx = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if route.waiting_for_current.is_none() && route.pending.is_none() && route.rx.is_none() {
+            self.fail(route.error.as_deref().unwrap_or("对方未在可信信令节点上线"));
+        } else {
+            self.route_attempt = Some(route);
+        }
     }
 
     /* ---- 连接流程 ---- */
@@ -326,22 +431,25 @@ impl Core {
             self.begin_lan_connect(peer, pwd);
             return;
         }
-        let config = match self.node_config() {
+        let mut config = match self.node_config() {
             Ok(cfg) => cfg,
             Err(reason) => { self.fail(&reason); return; }
         };
+        if let Some(manifest) = self.trusted_directory().and_then(DirectoryRefresh::cached) {
+            let auto_parallel = config.nodes.len() == 1;
+            for addr in manifest.signals {
+                if config.nodes.len() >= qzoj_proto::directory::MAX_SIGNALS { break; }
+                if !config.nodes.contains(&addr) { config.nodes.push(addr); }
+            }
+            if auto_parallel { config.parallel = config.nodes.len() > 1; }
+        }
         let route = config.nodes.len() > 1 || self.signal.is_none();
         self.session = new_session_id();
         self.peer_id = peer.to_string();
         self.peer_name = peer.to_string();
         self.pwd = pwd.to_string();
         self.lan_mode = false;
-        if route {
-            self.drop_signal();
-            self.phase = Phase::Routing;
-            self.ev("connecting", &format!("\"stage\":{}", jstr("正在查找对方所在节点")));
-            self.connect_signal();
-        } else { self.request_peer(); }
+        if route { self.start_route(config); } else { self.request_peer(); }
     }
 
     fn request_peer(&mut self) {
@@ -501,7 +609,15 @@ impl Core {
     }
 
     fn reset_attempt(&mut self) {
-        if self.registration_attempt.as_ref().is_some_and(|a| a.session.is_some()) { self.registration_attempt = None; }
+        if self.route_attempt.take().is_some_and(|route| route.waiting_for_current.is_some()) {
+            self.signal = None;
+        }
+        if let Some(signal) = &self.signal {
+            signal.clear_session();
+            if self.node_config().is_ok_and(|cfg| cfg.nodes[0] != signal.addr) {
+                self.signal = None;
+            }
+        }
         self.session = 0;
         self.peer_data_addr = None;
         self.pwd.clear();
@@ -530,8 +646,24 @@ impl Core {
 
     fn tick(&mut self) {
         self.pump_registration();
+        if let Some(opening) = &self.directory_opening {
+            match opening.try_recv() {
+                Ok(result) => {
+                    self.directory_opening = None;
+                    match result {
+                        Ok(directory) => self.directory = directory,
+                        Err(reason) => warn(&format!("无法加载信令节点清单：{reason}")),
+                    }
+                }
+                Err(TryRecvError::Disconnected) => self.directory_opening = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if self.want_online {
+            if let Some(directory) = self.trusted_directory() { directory.refresh(); }
+        }
         // 1) 该连服务器就（重）连
-        if self.want_online && self.signal.is_none() {
+        if self.want_online && self.signal.is_none() && (self.phase == Phase::Idle || self.lan_mode) {
             if self.retry_at.map(|t| Instant::now() >= t).unwrap_or(true) {
                 self.connect_signal();
             }
@@ -620,22 +752,27 @@ impl Core {
                         &format!("\"from\":{}", jstr(&inc.from_name)),
                     );
                 }
-                SignalEvent::Online(_) => {}
+                SignalEvent::Online(ack) => {
+                    if let Some(route) = self.route_attempt.as_mut() {
+                        if ack.id == self.peer_id && route.waiting_for_current.take().is_some() && ack.online {
+                            self.route_attempt = None;
+                            self.request_peer();
+                        }
+                    }
+                }
                 SignalEvent::Lost(reason) => {
                     self.signal = None;
-                    self.fail_count = self.fail_count.saturating_add(1);
-                    let secs = (6u64 << (self.fail_count.min(4) - 1)).min(60);
-                    self.retry_at = Some(Instant::now() + Duration::from_secs(secs));
-                    self.ev(
-                        "offline",
-                        &format!("\"reason\":{},\"retry\":{secs}", jstr(&reason)),
-                    );
-                    if !self.lan_mode && self.phase != Phase::Idle && self.phase != Phase::Viewing {
+                    self.report_offline(&reason);
+                    if let Some(route) = self.route_attempt.as_mut() {
+                        route.waiting_for_current = None;
+                    } else if !self.lan_mode && self.phase != Phase::Idle && self.phase != Phase::Viewing {
                         self.fail(&reason);
                     }
                 }
             }
         }
+
+        self.pump_route();
 
         // 2.5) Viewing：第一帧真正到了才报 connected。
         // 之前 Viewer::start 一返回就报，画面还没来，用户看到"连接成功"却是黑屏。
@@ -968,6 +1105,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStart<'l
     server: JString<'l>,
     id: JString<'l>,
     name: JString<'l>,
+    files_dir: JString<'l>,
 ) -> jboolean {
     let Some(mut c) = core(h) else { return 0 };
     c.server = env.get_string(&server).map(|s| s.into()).unwrap_or_default();
@@ -977,6 +1115,18 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStart<'l
     c.want_online = !c.server.is_empty();
     c.fail_count = 0;
     c.retry_at = None;
+    c.official_directory = c.node_config().is_ok_and(|cfg| cfg.nodes == [OFFICIAL_SERVER]);
+    if c.want_online && c.directory.is_none() && c.directory_opening.is_none() {
+        let files_dir: String = env.get_string(&files_dir).map(|s| s.into()).unwrap_or_default();
+        if !files_dir.is_empty() {
+            let path = std::path::PathBuf::from(files_dir).join("signal-directory.json");
+            let (tx, rx) = mpsc::channel();
+            let _ = std::thread::Builder::new().name("qz-a-directory".into()).spawn(move || {
+                let _ = tx.send(directory::configured(path));
+            });
+            c.directory_opening = Some(rx);
+        }
+    }
     if c.want_online {
         c.connect_signal();
     } else {
@@ -993,6 +1143,7 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStop<'l>
 ) {
     let Some(mut c) = core(h) else { return };
     c.want_online = false;
+    c.official_directory = false;
     c.reset_attempt();
     c.events.clear();
     c.lan = None;
@@ -1344,35 +1495,79 @@ mod tests {
         use std::{net::TcpListener, thread};
         let timeout = Duration::from_secs(5);
         for parallel in [false, true] {
+            let (accepted_tx, accepted_rx) = mpsc::channel();
+            let (queried_tx, queried_rx) = mpsc::channel();
+            let (answered_tx, answered_rx) = mpsc::channel();
             let mut nodes = Vec::new();
             let mut servers = Vec::new();
-            for online in [parallel, true] {
+            let mut reply = Vec::new();
+            for (index, online) in [parallel, true].into_iter().enumerate() {
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                 nodes.push(listener.local_addr().unwrap().to_string());
+                let accepted = accepted_tx.clone();
+                let queried = queried_tx.clone();
+                let answered = answered_tx.clone();
+                let (reply_tx, reply_rx) = mpsc::channel();
+                reply.push(reply_tx);
                 servers.push(thread::spawn(move || {
                     let (socket, _) = listener.accept().unwrap();
+                    accepted.send(index).unwrap();
                     let conn = Conn::adopt(socket, transport::Path::Unknown);
                     let mut messages = Vec::new();
+                    let mut data_query = false;
+                    let mut probe_report = false;
+                    let mut session = 0;
                     while let Ok((kind, bytes)) = conn.recv_timeout(timeout) {
+                        if kind == Kind::Heartbeat { continue; }
                         messages.push(kind);
                         match kind {
-                            Kind::Hello => conn.send(&Msg::HelloAck(HelloAck { ok: true, reason: String::new(),
-                                server_time: 0, observed: None })).unwrap(),
+                            Kind::Hello => {
+                                let hello = decode::<Hello>(&bytes).unwrap();
+                                assert!(hello_supports_relay_probe(&hello, &bytes));
+                                conn.send(&Msg::HelloAck(HelloAck { ok: true, reason: String::new(),
+                                    server_time: 0, observed: None })).unwrap();
+                            }
                             Kind::Query => {
                                 let query = decode::<Query>(&bytes).unwrap();
                                 assert_eq!(query.id, "123456789");
+                                if parallel {
+                                    queried.send(index).unwrap();
+                                    reply_rx.recv_timeout(timeout).unwrap();
+                                }
                                 conn.send(&Msg::QueryAck(QueryAck { id: query.id, online,
-                                    name: String::new(), platform: Platform::Android })).unwrap();
+                                    name: String::new(), platform: Platform::Windows })).unwrap();
+                                answered.send(index).unwrap();
                             }
                             Kind::Connect => {
                                 assert!(online);
+                                assert_eq!(session, 0);
                                 let req = decode::<ConnectReq>(&bytes).unwrap();
                                 assert_eq!(req.target, "123456789");
                                 assert_eq!(req.pwd, "only-after-selection");
-                                break;
+                                session = req.session;
+                                for offer_session in [session ^ 1, session] {
+                                    conn.send(&Msg::RelayProbeOffer(RelayProbeOffer {
+                                        session: offer_session, candidates: vec![],
+                                    })).unwrap();
+                                }
+                                conn.send(&Msg::AnswerBack(AnswerBack { session, accept: true,
+                                    reason: String::new(), peer_name: "Host".into(),
+                                    peer_platform: Platform::Windows, candidates: vec![] })).unwrap();
+                            }
+                            Kind::DataPortQuery => {
+                                assert_ne!(session, 0);
+                                assert_eq!(decode::<DataPortQuery>(&bytes).unwrap().id, "123456789");
+                                data_query = true;
+                            }
+                            Kind::RelayProbeReport => {
+                                let report = decode::<RelayProbeReport>(&bytes).unwrap();
+                                assert_eq!(report.session, session);
+                                assert!(report.results.is_empty());
+                                probe_report = true;
                             }
                             _ => panic!("unexpected packet {kind:?}"),
                         }
+                        if data_query && probe_report { break; }
                     }
                     messages
                 }));
@@ -1380,24 +1575,76 @@ mod tests {
             let mut core = Core::new();
             core.lan_started = true;
             core.server = serde_json::to_string(&nodes::NodeConfig { nodes, parallel }).unwrap();
+            core.device_id = "987654321".into();
+            core.connect_signal();
+            assert_eq!(accepted_rx.recv_timeout(timeout).unwrap(), 0);
+            if parallel {
+                let deadline = Instant::now() + timeout;
+                while core.signal.is_none() {
+                    assert!(Instant::now() < deadline, "default node did not register");
+                    core.tick();
+                    thread::sleep(Duration::from_millis(2));
+                }
+            } else {
+                assert!(core.registration_attempt.is_some());
+            }
+            assert!(accepted_rx.try_recv().is_err(), "another node was registered while idle");
             core.begin_connect("123456789", "only-after-selection");
+            if parallel {
+                let mut queried = [queried_rx.recv_timeout(timeout).unwrap(), queried_rx.recv_timeout(timeout).unwrap()];
+                queried.sort_unstable();
+                assert_eq!(queried, [0, 1]);
+                for tx in reply { tx.send(()).unwrap(); }
+                answered_rx.recv_timeout(timeout).unwrap();
+                answered_rx.recv_timeout(timeout).unwrap();
+            }
             let deadline = Instant::now() + timeout;
-            while core.phase == Phase::Routing {
-                assert!(Instant::now() < deadline);
+            while core.phase != Phase::Direct {
+                assert!(Instant::now() < deadline, "selected node did not drive the direct handshake");
                 core.tick();
                 thread::sleep(Duration::from_millis(2));
             }
-            assert!(core.phase == Phase::WaitAnswer);
             let packets: Vec<_> = servers.into_iter().map(|s| s.join().unwrap()).collect();
-            let winner = vec![Kind::Hello, Kind::Query, Kind::Connect];
-            if parallel {
-                assert!(packets.iter().any(|p| p == &winner));
-                assert!(packets.iter().any(Vec::is_empty));
-            } else {
-                assert_eq!(packets, vec![vec![Kind::Hello, Kind::Query], winner]);
-            }
+            assert!(packets.iter().all(|p| p.starts_with(&[Kind::Hello, Kind::Query])));
+            let winners: Vec<_> = packets.iter().filter(|p| p.contains(&Kind::Connect)).collect();
+            assert_eq!(winners.len(), 1);
+            assert!(winners[0].contains(&Kind::DataPortQuery));
+            assert!(winners[0].contains(&Kind::RelayProbeReport));
+            if !parallel { assert_eq!(packets[0], [Kind::Hello, Kind::Query]); }
         }
     }
+
+    #[test]
+    fn cancelled_route_ignores_late_online_response() {
+        use std::{net::TcpListener, thread};
+        let timeout = Duration::from_secs(4);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut core = Core::new();
+        core.lan_started = true;
+        core.server = listener.local_addr().unwrap().to_string();
+        core.device_id = "987654321".into();
+        core.begin_connect("123456789", "unused");
+        let (socket, _) = listener.accept().unwrap();
+        let conn = Conn::adopt(socket, transport::Path::Unknown);
+        assert_eq!(conn.recv_timeout(timeout).unwrap().0, Kind::Hello);
+        conn.send(&Msg::HelloAck(HelloAck { ok: true, reason: String::new(), server_time: 0, observed: None })).unwrap();
+        assert_eq!(conn.recv_timeout(timeout).unwrap().0, Kind::Query);
+        core.end_session("cancelled");
+        let _ = conn.send(&Msg::QueryAck(QueryAck { id: "123456789".into(), online: true,
+            name: String::new(), platform: Platform::Windows }));
+        let deadline = Instant::now() + timeout;
+        while conn.alive() {
+            assert!(Instant::now() < deadline, "cancelled query connection remained open");
+            if let Ok((kind, _)) = conn.recv_timeout(Duration::from_millis(20)) {
+                assert_ne!(kind, Kind::Connect);
+            }
+            core.tick();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(core.phase == Phase::Idle);
+        assert!(core.signal.is_none());
+    }
+
 
     #[test]
     fn rejected_handshake_then_reconnect_delivers_click_and_drag() {

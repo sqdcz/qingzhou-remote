@@ -277,10 +277,12 @@ try {
   images = Object.fromEntries(Object.entries(jpegData).map(([name, data]) => [name, Buffer.from(data, 'base64')]));
   await page.goto('http://127.0.0.1:' + server.address().port + '/viewer.html');
 
-  const osmium = page.getByRole('link', {name: '打开 Osmium 官方网页主控 ↗', includeHidden: true});
   await page.getByText('使用 Osmium 设备', {exact: true}).click();
-  assert.equal(await osmium.getAttribute('href'), 'https://web.osmiumremote.org/');
-  assert.equal(await osmium.getAttribute('rel'), 'noopener noreferrer');
+  const deployment = page.getByRole('link', {name: '选择 Osmium 服务部署'});
+  assert.equal(await deployment.getAttribute('href'), '/providers/nodes/index.html#osmium');
+  const osmiumDownload = page.getByRole('link', {name: '下载安装 Osmium ↗'});
+  assert.equal(await osmiumDownload.getAttribute('href'), 'https://www.osmiumremote.org/');
+  assert.equal(await osmiumDownload.getAttribute('rel'), 'noopener noreferrer');
   await page.getByText('使用 Osmium 设备', {exact: true}).click();
 
   const mosaic = await page.evaluate(async () => {

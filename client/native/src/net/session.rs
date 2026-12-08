@@ -1205,65 +1205,30 @@ pub fn handshake_host_auth(
     Ok((codec, auth))
 }
 
-/// 尝试直连的候选地址，按顺序试，全部失败返回 `None`。
-///
-/// 每个候选都在 `dial` 之后**必须**做一次握手：TCP 通只说明有人在那监听，
-/// 不说明对面是轻舟。握手失败立刻关掉换下一个，绝不能当成功返回。
+/// Establish direct TCP candidates, then authenticate one at a time until a path succeeds.
 pub fn try_direct(
     candidates: &[String],
     session: SessionId,
     pwd: &str,
     viewer_name: &str,
 ) -> Option<(Conn, (u32, u32), u8, Instant)> {
-    for addr in candidates {
-        let a = addr.trim();
-        // 只连真正的 IP:port。`设备ID:21118` 这种会被 DNS 解析卡住十几秒，
-        // 而 DNS 不受 connect_timeout 约束，是"一直转圈"的主要成因之一。
-        if !super::transport::is_ip_port(a) {
-            continue;
-        }
-        let t0 = Instant::now();
-        if let Ok(stream) = super::transport::dial(a, Duration::from_millis(1200)) {
-            let path = if is_private(a) {
-                super::transport::Path::Lan
-            } else {
-                super::transport::Path::P2p
-            };
-            let mut conn = Conn::adopt(stream, path);
-            match handshake_viewer(&mut conn, session, pwd, viewer_name, qzoj_proto::CODEC_ALL, Duration::from_millis(1500)) {
-                Ok((w, h, codec)) => return Some((conn, (w, h), codec, t0)),
-                Err(e) => {
-                    crate::app::log_line(&format!("{a} 握手未通过（{e}），丢弃这条候选"));
-                    conn.close();
-                }
+    for (stream, started) in qzoj_proto::endpoint::direct_connections(candidates) {
+        let Ok(peer) = stream.peer_addr() else { continue };
+        let mut conn = Conn::adopt(stream, super::transport::Path::direct(peer.ip()));
+        match handshake_viewer(&mut conn, session, pwd, viewer_name, qzoj_proto::CODEC_ALL, Duration::from_millis(1500)) {
+            Ok((w, h, codec)) => return Some((conn, (w, h), codec, started)),
+            Err(e) => {
+                crate::app::log_line(&format!("{peer} 握手未通过（{e}），丢弃这条候选"));
+                conn.close();
             }
         }
     }
     None
 }
 
-/// 粗判一个地址是不是内网。只用于给链路贴标签，不参与逻辑
 pub fn is_private(addr: &str) -> bool {
-    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
-    let host = host.trim_matches(['[', ']']);
-    if host == "localhost" {
-        return true;
-    }
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() != 4 {
-        return false;
-    }
-    let oct = |i: usize| parts[i].parse::<u16>().unwrap_or(999);
-    if oct(0) == 10 || oct(0) == 127 {
-        return true;
-    }
-    if oct(0) == 192 && oct(1) == 168 {
-        return true;
-    }
-    if oct(0) == 172 && (16..=31).contains(&oct(1)) {
-        return true;
-    }
-    false
+    use qzoj_proto::endpoint::{direct_network, DirectNetwork};
+    addr.parse::<std::net::SocketAddr>().is_ok_and(|addr| direct_network(addr.ip()) == DirectNetwork::Lan)
 }
 
 

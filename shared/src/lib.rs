@@ -34,6 +34,7 @@ pub mod lan;
 /// 用户输入的信令地址和手动直连地址。
 pub mod endpoint;
 pub mod nodes;
+pub mod directory;
 
 /// 帧头长度：4 字节长度 + 1 字节类型
 pub const HEADER_LEN: usize = 5;
@@ -101,6 +102,13 @@ pub enum Kind {
     /// 直连端口回应
     #[qzoj(index = 16)]
     DataPortAck = 16,
+    #[qzoj(index = 17)]
+    RelayProbeOffer = 17,
+    #[qzoj(index = 18)]
+    RelayProbeReport = 18,
+    /// 探测端发送随机 u64，relay 原样回显后关闭连接。
+    #[qzoj(index = 19)]
+    RelayProbe = 19,
 
     /* ---- 数据通道（两端之间，或经中继转发） ---- */
     /// 鉴权：带上密码摘要
@@ -162,6 +170,9 @@ impl Kind {
             14 => RelayAuth,
             15 => DataPortQuery,
             16 => DataPortAck,
+            17 => RelayProbeOffer,
+            18 => RelayProbeReport,
+            19 => RelayProbe,
             20 => Auth,
             21 => AuthAck,
             22 => Video,
@@ -262,6 +273,59 @@ pub struct Hello {
     pub platform: Platform,
     /// 客户端版本，服务端据此判断兼容性
     pub version: String,
+}
+
+pub const MAX_RELAY_PROBE_CANDIDATES: usize = 16;
+const RELAY_PROBE_HELLO_SUFFIX: &[u8] = b"\0qzoj-relay-probe-v1";
+
+/// 在旧 Hello 负载后附加能力标志。旧信令的 bincode 解码允许尾部数据。
+pub fn encode_probe_hello(hello: &Hello) -> Vec<u8> {
+    let mut payload = serialize(hello);
+    payload.extend_from_slice(RELAY_PROBE_HELLO_SUFFIX);
+    encode(Kind::Hello, &payload)
+}
+
+pub fn hello_supports_relay_probe(hello: &Hello, payload: &[u8]) -> bool {
+    payload.strip_suffix(RELAY_PROBE_HELLO_SUFFIX)
+        .is_some_and(|legacy| legacy == serialize(hello).as_slice())
+}
+
+#[cfg(test)]
+#[test]
+fn probe_capability_uses_a_legacy_compatible_hello() {
+    let hello = Hello { id: "123456".into(), name: "fixture".into(), platform: Platform::Windows, version: "1".into() };
+    let frame = encode_probe_hello(&hello);
+    let (kind, payload, used) = take_frame(&frame).unwrap().unwrap();
+    assert_eq!(kind, Kind::Hello);
+    assert_eq!(used, frame.len());
+    let legacy: Hello = decode(payload).unwrap();
+    assert_eq!(serialize(&legacy), serialize(&hello));
+    assert!(hello_supports_relay_probe(&legacy, payload));
+    assert!(!hello_supports_relay_probe(&legacy, &serialize(&hello)));
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayProbeCandidate {
+    pub id: String,
+    pub addr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayProbeOffer {
+    pub session: SessionId,
+    pub candidates: Vec<RelayProbeCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayProbeResult {
+    pub id: String,
+    pub rtt_ms: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayProbeReport {
+    pub session: SessionId,
+    pub results: Vec<RelayProbeResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -867,6 +931,9 @@ pub enum Msg {
     RelayAuthAck(RelayAuthAck),
     DataPortQuery(DataPortQuery),
     DataPortAck(DataPortAck),
+    RelayProbeOffer(RelayProbeOffer),
+    RelayProbeReport(RelayProbeReport),
+    RelayProbe(u64),
     Auth(Auth),
     AuthAck(AuthAck),
     Video(VideoFrame),
@@ -900,6 +967,9 @@ impl Msg {
             Msg::RelayAuthAck(_) => Kind::RelayAuth,
             Msg::DataPortQuery(_) => Kind::DataPortQuery,
             Msg::DataPortAck(_) => Kind::DataPortAck,
+            Msg::RelayProbeOffer(_) => Kind::RelayProbeOffer,
+            Msg::RelayProbeReport(_) => Kind::RelayProbeReport,
+            Msg::RelayProbe(_) => Kind::RelayProbe,
             Msg::Auth(_) => Kind::Auth,
             Msg::AuthAck(_) => Kind::AuthAck,
             Msg::Video(_) => Kind::Video,
@@ -934,6 +1004,9 @@ impl Msg {
             RelayAuthAck(m) => serialize(m),
             DataPortQuery(m) => serialize(m),
             DataPortAck(m) => serialize(m),
+            RelayProbeOffer(m) => serialize(m),
+            RelayProbeReport(m) => serialize(m),
+            RelayProbe(nonce) => serialize(nonce),
             Auth(m) => serialize(m),
             AuthAck(m) => serialize(m),
             Video(m) => serialize(m),
@@ -969,6 +1042,9 @@ impl Msg {
             RelayAuthAck(m) => encode_msg(Kind::RelayAuth, m),
             DataPortQuery(m) => encode_msg(Kind::DataPortQuery, m),
             DataPortAck(m) => encode_msg(Kind::DataPortAck, m),
+            RelayProbeOffer(m) => encode_msg(Kind::RelayProbeOffer, m),
+            RelayProbeReport(m) => encode_msg(Kind::RelayProbeReport, m),
+            RelayProbe(nonce) => encode_msg(Kind::RelayProbe, nonce),
             Auth(m) => encode_msg(Kind::Auth, m),
             AuthAck(m) => encode_msg(Kind::AuthAck, m),
             Video(m) => encode_msg(Kind::Video, m),
@@ -1011,6 +1087,9 @@ impl Msg {
         d!(RelayAuth, RelayAuthAck, RelayAuthAck);
         d!(DataPortQuery, DataPortQuery, DataPortQuery);
         d!(DataPortAck, DataPortAck, DataPortAck);
+        d!(RelayProbeOffer, RelayProbeOffer, RelayProbeOffer);
+        d!(RelayProbeReport, RelayProbeReport, RelayProbeReport);
+        d!(RelayProbe, u64, RelayProbe);
         d!(Auth, Auth, Auth);
         d!(AuthAck, AuthAck, AuthAck);
         d!(Video, VideoFrame, Video);
@@ -1050,6 +1129,9 @@ pub fn register_all() {
         register::<RelayAuthReq>(Kind::RelayAuth.enum_code());
         register::<DataPortQuery>(Kind::DataPortQuery.enum_code());
         register::<DataPortAck>(Kind::DataPortAck.enum_code());
+        register::<RelayProbeOffer>(Kind::RelayProbeOffer.enum_code());
+        register::<RelayProbeReport>(Kind::RelayProbeReport.enum_code());
+        register::<u64>(Kind::RelayProbe.enum_code());
         register::<Auth>(Kind::Auth.enum_code());
         register::<AuthAck>(Kind::AuthAck.enum_code());
         register::<VideoFrame>(Kind::Video.enum_code());

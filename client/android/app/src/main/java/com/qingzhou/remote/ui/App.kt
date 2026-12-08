@@ -180,7 +180,7 @@ private fun Root() {
             engine.setDownloadDir(dl.absolutePath)
         }
         engine.codecPreference = prefs.codecPref
-        engine.start(server, prefs.deviceId, prefs.deviceName)
+        engine.start(server, prefs.deviceId, prefs.deviceName, ctx.filesDir.absolutePath)
         preparedServer = server
     }
 

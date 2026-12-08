@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::{net::IpAddr, path::PathBuf, process::{Command, Stdio}, sync::mpsc, time::{Duration, Instant}};
+use std::{net::IpAddr, path::PathBuf, process::{Command, Stdio}, sync::{mpsc, Mutex}, time::{Duration, Instant}};
 
 #[derive(Default)]
 pub struct Tailscale {
@@ -17,6 +17,7 @@ struct Status {
     state: String,
     auth_url: Option<String>,
     peers: Vec<(String, IpAddr)>,
+    local_ips: Vec<IpAddr>,
 }
 
 fn parse_status(bytes: &[u8]) -> Result<Status, String> {
@@ -25,7 +26,11 @@ fn parse_status(bytes: &[u8]) -> Result<Status, String> {
     let auth_url = json["AuthURL"].as_str().filter(|s| s.starts_with("https://login.tailscale.com/"))
         .map(str::to_owned);
     let mut peers = Vec::new();
+    let mut local_ips = Vec::new();
     if state == "Running" {
+        local_ips.extend(json["Self"]["TailscaleIPs"].as_array().into_iter().flatten()
+            .filter_map(|value| value.as_str()?.parse::<IpAddr>().ok())
+            .filter(|ip| qzoj_proto::endpoint::direct_network(*ip) == qzoj_proto::endpoint::DirectNetwork::Tailscale));
         for peer in json["Peer"].as_object().into_iter().flat_map(|peers| peers.values()) {
             if peer["Online"].as_bool() != Some(true) { continue; }
             let Some(ip) = peer["TailscaleIPs"].as_array().into_iter().flatten()
@@ -36,7 +41,7 @@ fn parse_status(bytes: &[u8]) -> Result<Status, String> {
         }
     }
     peers.sort();
-    Ok(Status { state, auth_url, peers })
+    Ok(Status { state, auth_url, peers, local_ips })
 }
 
 fn cli() -> Result<Command, String> {
@@ -63,6 +68,32 @@ fn cli() -> Result<Command, String> {
 fn status() -> Result<Status, String> {
     let out = cli()?.args(["status", "--json"]).output().map_err(|e| e.to_string())?;
     parse_status(&out.stdout).map_err(|_| "无法读取 Tailscale 状态，请确认本机 Tailscale 服务正在运行".into())
+}
+
+struct AddressCache {
+    ips: Vec<IpAddr>,
+    updated: Option<Instant>,
+    running: bool,
+}
+
+static ADDRESSES: Mutex<AddressCache> = Mutex::new(AddressCache {
+    ips: Vec::new(), updated: None, running: false,
+});
+
+/// The connection advertisement runs on the UI thread, so refresh the CLI cache in the background.
+pub fn local_ips() -> Vec<IpAddr> {
+    let mut cache = ADDRESSES.lock().unwrap();
+    let stale = cache.updated.map_or(true, |t| t.elapsed() >= Duration::from_secs(30));
+    if stale && !cache.running {
+        cache.running = std::thread::Builder::new().name("qz-tailscale-addresses".into()).spawn(|| {
+            let ips = status().map(|status| status.local_ips).unwrap_or_default();
+            let mut cache = ADDRESSES.lock().unwrap();
+            cache.ips = ips;
+            cache.updated = Some(Instant::now());
+            cache.running = false;
+        }).is_ok();
+    }
+    cache.ips.clone()
 }
 
 fn run(login: bool, events: &mpsc::Sender<Event>, ctx: &egui::Context) -> Result<Status, String> {
@@ -124,6 +155,10 @@ impl Tailscale {
                 self.peers.clear();
                 self.message = match result {
                     Ok(s) if s.state == "Running" => {
+                        let mut cache = ADDRESSES.lock().unwrap();
+                        cache.ips = s.local_ips;
+                        cache.updated = Some(Instant::now());
+                        drop(cache);
                         self.peers = s.peers;
                         if login {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -155,7 +190,7 @@ mod tests {
         assert!(output.platform_output.commands.iter().any(|cmd| matches!(cmd, egui::OutputCommand::OpenUrl(url)
             if url.url == "https://login.tailscale.com/a/test")));
         let peer = ("desk".to_owned(), "100.64.0.7".parse().unwrap());
-        tx.send(Event::Done(Ok(Status { state: "Running".into(), auth_url: None, peers: vec![peer.clone()] }), true)).unwrap();
+        tx.send(Event::Done(Ok(Status { state: "Running".into(), auth_url: None, peers: vec![peer.clone()], local_ips: Vec::new() }), true)).unwrap();
         let output = ctx.run(Default::default(), |ctx| tailscale.poll(ctx));
         assert!(output.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Focus))));
         assert_eq!(tailscale.peers, [peer]);
@@ -164,8 +199,9 @@ mod tests {
 
     #[test]
     fn discovers_only_online_tailnet_peers_and_official_login_urls() {
-        let status = parse_status(br#"{"BackendState":"Running","Peer":{"a":{"Online":true,"HostName":"office","TailscaleIPs":["100.64.12.8"]},"b":{"Online":false,"TailscaleIPs":["100.64.12.9"]}}}"#).unwrap();
+        let status = parse_status(br#"{"BackendState":"Running","Self":{"TailscaleIPs":["100.64.12.1","fd7a:115c:a1e0::1","127.0.0.1"]},"Peer":{"a":{"Online":true,"HostName":"office","TailscaleIPs":["100.64.12.8"]},"b":{"Online":false,"TailscaleIPs":["100.64.12.9"]}}}"#).unwrap();
         assert_eq!(status.peers, vec![("office".into(), "100.64.12.8".parse().unwrap())]);
+        assert_eq!(status.local_ips, ["100.64.12.1".parse::<IpAddr>().unwrap(), "fd7a:115c:a1e0::1".parse().unwrap()]);
         let pending = parse_status(br#"{"BackendState":"NeedsLogin","AuthURL":"https://login.tailscale.com/a/test"}"#).unwrap();
         assert!(pending.auth_url.is_some());
         assert!(parse_status(br#"{"BackendState":"NeedsLogin","AuthURL":"https://login.tailscale.com.example.org/a"}"#).unwrap().auth_url.is_none());

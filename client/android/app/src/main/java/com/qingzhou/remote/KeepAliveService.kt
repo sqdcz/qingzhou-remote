@@ -29,7 +29,7 @@ class KeepAliveService : Service() {
         val prefs = Prefs(this)
         val server = prefs.nodePlan.registration()
         if (server.isNotBlank()) {
-            Engine.instance.start(server, prefs.deviceId, prefs.deviceName)
+            Engine.instance.start(server, prefs.deviceId, prefs.deviceName, filesDir.absolutePath)
         }
     }
 

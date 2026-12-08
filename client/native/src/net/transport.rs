@@ -17,9 +17,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use qzoj_proto::crypto::Cipher;
+use qzoj_proto::endpoint::{direct_network, DirectNetwork, PARALLEL_DIRECT};
 use qzoj_proto::{encode, take_frame, Kind, Msg, SessionId};
 
 /// 是否需要端到端加密（kind 保持明文，中继据此计费）
@@ -39,6 +40,8 @@ pub enum Path {
     Lan,
     /// 公网直连（打洞成功）
     P2p,
+    /// Tailscale 地址直连
+    Tailscale,
     /// 服务器中继
     Relay,
     /// 还没定
@@ -46,10 +49,19 @@ pub enum Path {
 }
 
 impl Path {
+    pub fn direct(ip: std::net::IpAddr) -> Self {
+        match direct_network(ip) {
+            DirectNetwork::Lan => Self::Lan,
+            DirectNetwork::Wan => Self::P2p,
+            DirectNetwork::Tailscale => Self::Tailscale,
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Path::Lan => "局域网",
             Path::P2p => "P2P",
+            Path::Tailscale => "Tailscale",
             Path::Relay => "中继",
             Path::Unknown => "—",
         }
@@ -354,11 +366,6 @@ impl Conn {
     }
 }
 
-/// 带超时的 TCP 连接，用于"试一下能不能直连"
-/// 判断是不是 `IP:port` 字面量（不查 DNS）
-pub fn is_ip_port(s: &str) -> bool {
-    s.parse::<SocketAddr>().is_ok()
-}
 
 /// 本机出口网卡的 IPv4 地址。
 ///
@@ -381,13 +388,8 @@ pub fn local_ipv4() -> Option<String> {
     None
 }
 
-/// 把本机可用的直连地址拼成一串，用逗号分隔交给对端。
-///
-/// 顺序就是"对方该按什么顺序拨"：
-/// 1. 内网地址——同网段一次就中，最快
-/// 2. IPv6 全局地址——有公网 v6 时跨网也能直接连上，不需要穿透
-/// 3. UPnP 映射出来的公网地址——真的可达（不是服务端猜的那个）
-/// 4. 服务端观察到的公网地址——NAT 后通常不可达，只作兜底
+/// 通告内网、公网 IPv6、UPnP、公网观测和 Tailscale 直连地址。
+/// 旧版对端按地址顺序尝试。支持竞速的对端同时拨号。
 pub fn data_addr_list(
     port: u16,
     public_ip: Option<&str>,
@@ -411,6 +413,12 @@ pub fn data_addr_list(
     }
     if let Some(ip) = public_ip.and_then(|ip| ip.trim().parse().ok()) {
         push(SocketAddr::new(ip, port).to_string());
+    }
+    for ip in crate::tailscale::local_ips() {
+        push(SocketAddr::new(ip, port).to_string());
+    }
+    if port != 0 && !v.is_empty() {
+        v.push(PARALLEL_DIRECT.to_owned());
     }
     v.join(",")
 }
@@ -525,36 +533,66 @@ impl Listener {
             }
         }
 
-        for l in &socks {
-            l.set_nonblocking(true).ok();
+        socks.retain(|listener| listener.set_nonblocking(true).is_ok());
+        if socks.is_empty() {
+            return Err("无法将数据监听套接字设为非阻塞".into());
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
-
-        for l in socks {
-            let tx = tx.clone();
-            let s2 = stop.clone();
-            thread::Builder::new()
-                .name("qz-listen".into())
-                .spawn(move || {
-                    while !s2.load(Ordering::Relaxed) {
-                        match l.accept() {
-                            Ok((s, _addr)) => {
-                                s.set_nonblocking(false).ok();
-                                if tx.send(s).is_err() {
-                                    break;
-                                }
+        let (tx, rx) = mpsc::sync_channel(16);
+        let stopping = stop.clone();
+        thread::Builder::new()
+            .name("qz-listen".into())
+            .spawn(move || {
+                const MAX_PENDING: usize = 64;
+                const FIRST_PACKET_TIMEOUT: Duration = Duration::from_secs(15);
+                // A TCP candidate may be idle while the viewer attempts Auth on another.
+                // Keep these sockets here so the application's single authorization slot stays free.
+                let mut pending = Vec::new();
+                let mut header = [0; qzoj_proto::HEADER_LEN];
+                while !stopping.load(Ordering::Relaxed) {
+                    for listener in &socks {
+                        while pending.len() < MAX_PENDING {
+                            let Ok((socket, _)) = listener.accept() else { break };
+                            if socket.set_nonblocking(true).is_ok() {
+                                pending.push((socket, Instant::now()));
                             }
-                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(80));
-                            }
-                            Err(_) => thread::sleep(Duration::from_millis(200)),
                         }
                     }
-                })
-                .ok();
-        }
-
+                    let mut i = 0;
+                    while i < pending.len() {
+                        let (socket, accepted) = &pending[i];
+                        let ready = match socket.peek(&mut header) {
+                            Ok(n) if n == header.len() => {
+                                let len = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+                                if header[4] != Kind::Auth as u8 || !(2..=qzoj_proto::MAX_FRAME_LEN).contains(&len) {
+                                    pending.swap_remove(i);
+                                    continue;
+                                }
+                                true
+                            }
+                            Ok(0) => { pending.swap_remove(i); continue; }
+                            Ok(_) => false,
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => false,
+                            Err(_) => { pending.swap_remove(i); continue; }
+                        };
+                        if ready {
+                            let (socket, _) = pending.swap_remove(i);
+                            if socket.set_nonblocking(false).is_ok() {
+                                if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(socket) {
+                                    return;
+                                }
+                            }
+                        } else if accepted.elapsed() >= FIRST_PACKET_TIMEOUT {
+                            pending.swap_remove(i);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            })
+            .map_err(|e| format!("启动数据监听失败：{e}"))?;
+        let _ = crate::tailscale::local_ips();
         Ok(Self { stop, port: actual, rx })
     }
 
@@ -566,5 +604,33 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+
+    #[test]
+    fn idle_parallel_candidate_does_not_take_the_auth_slot() {
+        let listener = Listener::bind(0).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], listener.port));
+        let _idle = TcpStream::connect(addr).unwrap();
+        let mut viewer = TcpStream::connect(addr).unwrap();
+        let auth = Msg::Auth(qzoj_proto::Auth {
+            session: 7,
+            digest: [0; 32],
+            viewer_name: "test viewer".into(),
+            viewer_platform: qzoj_proto::Platform::current(),
+            codecs: qzoj_proto::CODEC_JPEG,
+        }).encode().unwrap();
+        viewer.write_all(&auth).unwrap();
+        let mut chosen = listener.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(chosen.peer_addr().unwrap().port(), viewer.local_addr().unwrap().port());
+        chosen.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut forwarded = vec![0; auth.len()];
+        chosen.read_exact(&mut forwarded).unwrap();
+        assert_eq!(forwarded, auth);
+        assert!(listener.accept().is_none());
     }
 }

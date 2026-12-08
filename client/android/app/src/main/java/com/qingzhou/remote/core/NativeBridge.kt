@@ -19,7 +19,7 @@ object NativeBridge {
     external fun nativeDestroy(h: Long)
 
     /** 连接服务器并保持在线。返回 false 表示参数不合法 */
-    external fun nativeStart(h: Long, server: String, id: String, name: String): Boolean
+    external fun nativeStart(h: Long, server: String, id: String, name: String, filesDir: String): Boolean
 
     external fun nativeStop(h: Long)
 

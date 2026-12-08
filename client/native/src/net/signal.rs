@@ -11,7 +11,7 @@
 //! 心跳也在这里发：每条心跳顺带记录一次往返时间，
 //! 那就是界面上"已连接 · 18 ms"的来源。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -29,34 +29,30 @@ pub enum SignalEvent {
     Incoming(Incoming),
     AnswerBack(AnswerBack),
     RelayGrant(RelayGrant),
-    DataPortQuery(DataPortQuery),
+    DataPortQuery(DataPortQuery, String),
+    RouteLost(String),
     DataPortAck(DataPortAck),
     /// 连接断了（不会再自动重连，由 UI 决定何时重连）
     Lost(String),
 }
 
-pub struct SignalClient {
+pub struct SignalLink {
     out: Sender<Msg>,
     ev: Receiver<SignalEvent>,
     stop: Arc<AtomicBool>,
     rtt: Arc<AtomicU32>,
+    session: Arc<AtomicU64>,
     pub addr: String,
-    pub id: String,
+    pub peer_addr: std::net::SocketAddr,
 }
 
-impl SignalClient {
-    /// 后台注册；拨号和等待回应共享本次尝试的截止时间。
-    /// `ctx` 用于在异步事件到达时主动唤醒界面，避免靠高频轮询。
-    pub fn connect(config: &nodes::NodeConfig, hello: Hello, ctx: egui::Context, cancelled: &AtomicBool, peer: Option<&str>) -> Result<Self, String> {
-        config.select(cancelled, |addr, stream| Self::register(addr, stream, hello.clone(), ctx.clone(), cancelled, peer))
-    }
-
-    fn register(addr: &str, stream: std::net::TcpStream, hello: Hello, ctx: egui::Context, cancelled: &AtomicBool, peer: Option<&str>) -> Result<Self, String> {
+impl SignalLink {
+    pub(super) fn register(addr: &str, stream: std::net::TcpStream, hello: Hello, ctx: egui::Context, cancelled: &AtomicBool, peer: Option<&str>) -> Result<Self, String> {
         if cancelled.load(Ordering::Acquire) { return Err("已取消".into()); }
         let t0 = Instant::now();
+        let peer_addr = stream.peer_addr().map_err(|err| err.to_string())?;
         let mut conn = Conn::adopt(stream, Path::Unknown);
-        let id = hello.id.clone();
-        conn.send(&Msg::Hello(hello))?;
+        conn.send_raw(Kind::Hello, &encode_probe_hello(&hello))?;
 
         // 等 HelloAck。第一个包就是往返测量的样本
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -102,11 +98,12 @@ impl SignalClient {
         let (ev_tx, ev_rx) = mpsc::channel::<SignalEvent>();
         let stop = Arc::new(AtomicBool::new(false));
         let rtt = Arc::new(AtomicU32::new(rtt_ms));
+        let session = Arc::new(AtomicU64::new(0));
 
         ev_tx
             .send(SignalEvent::Ready {
                 rtt_ms,
-                observed: ack.observed.unwrap_or_default(),
+                observed: ack.observed.clone().unwrap_or_default(),
             })
             .ok();
 
@@ -140,6 +137,9 @@ impl SignalClient {
             let mut r = conn;
             let ev_tx = ev_tx.clone();
             let rtt = rtt.clone();
+            let probing = Arc::new(AtomicBool::new(false));
+            let probe_session = session.clone();
+            let observed = ack.observed.unwrap_or_default();
             thread::Builder::new()
                 .name("qz-sig-recv".into())
                 .spawn(move || {
@@ -170,11 +170,26 @@ impl SignalClient {
                             rtt.store((old * 3 + ms) / 4, Ordering::Relaxed);
                         }
                         let ev = match kind {
+                            Kind::RelayProbeOffer => {
+                                if let Ok(offer) = decode::<RelayProbeOffer>(&payload) {
+                                    if offer.session != 0 && probe_session.load(Ordering::Acquire) == offer.session
+                                        && !probing.swap(true, Ordering::AcqRel) {
+                                        let busy = probing.clone();
+                                        let out = beat_out.clone();
+                                        if thread::Builder::new().name("qz-relay-probe".into()).spawn(move || {
+                                            let report = endpoint::probe_relays(offer, peer_addr.ip());
+                                            let _ = out.send(&Msg::RelayProbeReport(report));
+                                            busy.store(false, Ordering::Release);
+                                        }).is_err() { probing.store(false, Ordering::Release); }
+                                    }
+                                }
+                                continue;
+                            }
                             Kind::QueryAck => decode::<QueryAck>(&payload).ok().map(SignalEvent::Online),
                             Kind::Incoming => decode::<Incoming>(&payload).ok().map(SignalEvent::Incoming),
                             Kind::AnswerBack => decode::<AnswerBack>(&payload).ok().map(SignalEvent::AnswerBack),
                             Kind::RelayGrant => decode::<RelayGrant>(&payload).ok().map(SignalEvent::RelayGrant),
-                            Kind::DataPortQuery => decode::<DataPortQuery>(&payload).ok().map(SignalEvent::DataPortQuery),
+                            Kind::DataPortQuery => decode::<DataPortQuery>(&payload).ok().map(|q| SignalEvent::DataPortQuery(q, observed.clone())),
                             Kind::DataPortAck => decode::<DataPortAck>(&payload).ok().map(SignalEvent::DataPortAck),
                             Kind::Bye => {
                                 let _ = ev_tx.send(SignalEvent::Lost("服务器主动断开".into()));
@@ -201,13 +216,24 @@ impl SignalClient {
             ev: ev_rx,
             stop,
             rtt,
+            session,
             addr: addr.to_string(),
-            id,
+            peer_addr,
         })
     }
 
     pub fn send(&self, msg: Msg) {
+        let session = match &msg {
+            Msg::Connect(request) => Some(request.session),
+            Msg::Answer(answer) if answer.accept => Some(answer.session),
+            _ => None,
+        };
+        if let Some(session) = session { self.session.store(session, Ordering::Release); }
         let _ = self.out.send(msg);
+    }
+
+    pub fn forget(&self, session: SessionId) {
+        let _ = self.session.compare_exchange(session, 0, Ordering::AcqRel, Ordering::Relaxed);
     }
 
     /// 非阻塞取事件
@@ -225,7 +251,7 @@ impl SignalClient {
     }
 }
 
-impl Drop for SignalClient {
+impl Drop for SignalLink {
     fn drop(&mut self) {
         self.close();
     }

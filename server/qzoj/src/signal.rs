@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ use tokio::sync::mpsc;
 
 use qzoj_proto::*;
 
-use crate::log;
+use crate::{community, log};
 use crate::db::{self, Db};
 use crate::model::DeviceHello;
 use crate::net::Framed;
@@ -21,6 +22,9 @@ use crate::Config;
 
 /// 心跳超时：客户端每秒发一次，超过这个时间判离线
 const RELAY_GRANT_WINDOW: Duration = Duration::from_secs(120);
+const RELAY_PROBE_WINDOW: Duration = Duration::from_millis(1500);
+const RELAY_ADMISSION_WINDOW: Duration = Duration::from_secs(1);
+const RELAY_ADMISSION_TIMEOUT: Duration = Duration::from_millis(500);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(35);
 // 在线路由保存在 peers；管理页面的最后在线时间最多每 30 秒刷盘一次。
 const PERSIST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -29,6 +33,7 @@ pub struct Peer {
     pub tx: mpsc::UnboundedSender<Vec<u8>>,
     pub public: String,
     relay: String,
+    supports_relay_probe: bool,
     pub name: String,
     pub platform: Platform,
     pub last_seen: Mutex<Instant>,
@@ -39,6 +44,8 @@ pub struct Signal {
     peers: Mutex<HashMap<String, Arc<Peer>>>,
     db: Db,
     cfg: Config,
+    community_relays: Vec<community::Candidate>,
+    next_community_relay: AtomicUsize,
     presence: Option<std::sync::mpsc::SyncSender<Presence>>,
     /// 分配出去的会话。字段留全了但暂时只用来占位，
     /// 后续做"单账号最多 3 路并发"时要用到
@@ -53,6 +60,80 @@ struct LiveSession {
     to: String,
     transport: String,
     started: Instant,
+    survey: Option<Arc<RelaySurvey>>,
+}
+
+struct RelaySurvey {
+    peers: [Arc<Peer>; 2],
+    offered: Vec<usize>,
+    deadline: tokio::time::Instant,
+    progress: Mutex<SurveyProgress>,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct SurveyProgress {
+    results: [Option<HashMap<String, u32>>; 2],
+    routing: bool,
+}
+
+impl RelaySurvey {
+    fn new(initiator: Arc<Peer>, host: Arc<Peer>, offered: Vec<usize>) -> Self {
+        Self {
+            peers: [initiator, host],
+            offered,
+            deadline: tokio::time::Instant::now() + RELAY_PROBE_WINDOW,
+            progress: Mutex::new(SurveyProgress::default()),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn report(&self, peer: &Arc<Peer>, report: RelayProbeReport, candidates: &[community::Candidate]) {
+        if tokio::time::Instant::now() >= self.deadline || report.results.len() > MAX_RELAY_PROBE_CANDIDATES {
+            return;
+        }
+        let Some(index) = self.peers.iter().position(|p| Arc::ptr_eq(p, peer)) else { return; };
+        let mut progress = self.progress.lock().unwrap();
+        if progress.results[index].is_some() { return; }
+        let mut usable = HashMap::new();
+        for result in report.results {
+            if result.rtt_ms <= RELAY_PROBE_WINDOW.as_millis() as u32
+                && self.offered.iter().any(|&index| candidates[index].offer.id == result.id) {
+                usable.entry(result.id).or_insert(result.rtt_ms);
+            }
+        }
+        progress.results[index] = Some(usable);
+        self.changed.notify_one();
+    }
+
+    fn start_routing(&self) -> bool {
+        let mut progress = self.progress.lock().unwrap();
+        !std::mem::replace(&mut progress.routing, true)
+    }
+
+    async fn ranked<'a>(&self, relays: &'a [community::Candidate]) -> Vec<&'a community::Candidate> {
+        loop {
+            {
+                let progress = self.progress.lock().unwrap();
+                match &progress.results {
+                    [Some(initiator), Some(host)] => {
+                        let mut ranked: Vec<_> = self.offered.iter().map(|&index| &relays[index]).filter_map(|relay| {
+                            let a = *initiator.get(&relay.offer.id)?;
+                            let b = *host.get(&relay.offer.id)?;
+                            Some((a.max(b), a + b, relay))
+                        }).collect();
+                        ranked.sort_by(|a, b| (a.0, a.1, &a.2.offer.id).cmp(&(b.0, b.1, &b.2.offer.id)));
+                        return ranked.into_iter().map(|(_, _, relay)| relay).collect();
+                    }
+                    [Some(results), None] | [None, Some(results)] if results.is_empty() => return Vec::new(),
+                    _ => {}
+                }
+            }
+            if tokio::time::timeout_at(self.deadline, self.changed.notified()).await.is_err() {
+                return Vec::new();
+            }
+        }
+    }
 }
 
 enum Presence {
@@ -63,6 +144,12 @@ enum Presence {
 
 impl Signal {
     pub fn new(db: Db, cfg: Config, background_presence: bool) -> Arc<Self> {
+        Self::with_community_relays(db, cfg, background_presence, Vec::new())
+    }
+
+    pub(crate) fn with_community_relays(
+        db: Db, cfg: Config, background_presence: bool, community_relays: Vec<community::Candidate>,
+    ) -> Arc<Self> {
         let presence = if background_presence {
             let (tx, rx) = std::sync::mpsc::sync_channel(1024);
             let database = db.clone();
@@ -85,6 +172,8 @@ impl Signal {
             peers: Mutex::new(HashMap::new()),
             db,
             cfg,
+            community_relays,
+            next_community_relay: AtomicUsize::new(0),
             presence,
             live: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
@@ -188,6 +277,8 @@ impl Signal {
             tx,
             public: public.clone(),
             relay,
+            supports_relay_probe: hello.platform != Platform::Web
+                && !self.community_relays.is_empty() && hello_supports_relay_probe(&hello, &payload),
             name: hello.name.clone(),
             platform: hello.platform,
             last_seen: Mutex::new(Instant::now()),
@@ -244,7 +335,7 @@ impl Signal {
         let result = tokio::select! {
             biased;
             _ = peer.superseded.notified() => Ok(()),
-            result = this.clone().read_loop(&mut rd, &id2) => result,
+            result = this.clone().read_loop(&mut rd, &id2, &peer) => result,
         };
 
         // A superseded connection must not mark its replacement offline.
@@ -272,6 +363,7 @@ impl Signal {
         self: Arc<Self>,
         rd: &mut tokio::net::tcp::OwnedReadHalf,
         id: &str,
+        peer: &Arc<Peer>,
     ) -> Result<(), String> {
         use tokio::io::AsyncReadExt;
         let mut buf: Vec<u8> = Vec::with_capacity(8192);
@@ -322,14 +414,14 @@ impl Signal {
                 }
                 last_beat = Instant::now();
 
-                if let Err(e) = self.on_message(id, kind, payload).await {
+                if let Err(e) = self.on_message(id, peer, kind, payload).await {
                     log::warn(&format!("处理 {id} 的 {kind:?} 失败：{e}"));
                 }
             }
         }
     }
 
-    async fn on_message(&self, from: &str, kind: Kind, payload: Vec<u8>) -> Result<(), String> {
+    async fn on_message(self: &Arc<Self>, from: &str, peer: &Arc<Peer>, kind: Kind, payload: Vec<u8>) -> Result<(), String> {
         match kind {
             Kind::Query => {
                 let q: Query = decode(&payload)?;
@@ -363,7 +455,15 @@ impl Signal {
 
             Kind::RelayRequest => {
                 let req: RelayRequest = decode(&payload)?;
-                self.grant_relay(from, req)?;
+                self.grant_relay(from, peer, req);
+            }
+
+            Kind::RelayProbeReport if payload.len() <= 2048 && peer.supports_relay_probe => {
+                let report: RelayProbeReport = decode(&payload)?;
+                let survey = self.live.lock().unwrap().get(&report.session).and_then(|s| s.survey.clone());
+                if let Some(survey) = survey {
+                    survey.report(peer, report, &self.community_relays);
+                }
             }
 
             Kind::DataPortQuery => {
@@ -475,7 +575,7 @@ impl Signal {
             return Err(format!("会话 {} 的应答方不符", ans.session));
         }
 
-        let (peer, from_name, from_platform, public) = {
+        let (peer, host, from_name, from_platform, public) = {
             let peers = self.peers.lock().unwrap();
             let Some(init) = peers.get(&initiator) else {
                 log::warn(&format!("会话 {} 的发起方 {initiator} 已离线", ans.session));
@@ -484,6 +584,7 @@ impl Signal {
             let callee_peer = peers.get(from);
             (
                 init.clone(),
+                callee_peer.cloned(),
                 callee_peer.map(|p| p.name.clone()).unwrap_or_default(),
                 callee_peer.map(|p| p.platform).unwrap_or(Platform::Unknown),
                 callee_peer.map(|p| p.public.clone()),
@@ -514,6 +615,8 @@ impl Signal {
             peer_platform: from_platform,
             candidates: if accept { candidates } else { Vec::new() },
         };
+        let survey = host.filter(|host| accept && host.supports_relay_probe && peer.supports_relay_probe)
+            .map(|host| Arc::new(RelaySurvey::new(peer.clone(), host, self.relay_probe_sample())));
         if accept {
             let mut live = self.live.lock().unwrap();
             live.retain(|_, session| session.started.elapsed() < RELAY_GRANT_WINDOW);
@@ -524,6 +627,7 @@ impl Signal {
                     to: from.to_string(),
                     transport: "pending".into(),
                     started: Instant::now(),
+                    survey: survey.clone(),
                 },
             );
             drop(live);
@@ -535,39 +639,101 @@ impl Signal {
             log::warn(&format!("会话 {} 密码不正确，已通知发起方", ans.session));
         }
         let _ = peer.tx.send(qzoj_proto::encode_msg(Kind::AnswerBack, &back));
-        Ok(())
-    }
-
-    fn grant_relay(&self, from: &str, req: RelayRequest) -> Result<(), String> {
-        let allowed = self.live.lock().unwrap().get(&req.session).is_some_and(|session| {
-            session.from == from && session.to == req.target && session.started.elapsed() < RELAY_GRANT_WINDOW
-        });
-        if !allowed {
-            let rejected = RelayGrant { session: req.session, ok: false,
-                reason: "中继请求缺少有效的已同意会话，请重新连接".into(),
-                relay: String::new(), token: String::new(), as_host: false };
-            self.send_to(from, Kind::RelayGrant, &rejected);
-            return Ok(());
-        }
-        let token = crate::make_relay_token(&self.cfg.secret, req.session);
-        let peers = self.peers.lock().unwrap();
-        for (id, as_host) in [(from, false), (req.target.as_str(), true)] {
-            if let Some(peer) = peers.get(id) {
-                let grant = RelayGrant {
-                    session: req.session, ok: true, reason: String::new(),
-                    relay: peer.relay.clone(), token: token.clone(), as_host,
-                };
-                let _ = peer.tx.send(qzoj_proto::encode_msg(Kind::RelayGrant, &grant));
+        if let Some(survey) = survey {
+            let candidates = survey.offered.iter().map(|&index| self.community_relays[index].offer.clone()).collect();
+            let offer = encode_msg(Kind::RelayProbeOffer, &RelayProbeOffer { session: ans.session, candidates });
+            for peer in &survey.peers {
+                let _ = peer.tx.send(offer.clone());
             }
         }
-        drop(peers);
-        log::info(&format!(
-            "为会话 {} 分配中继：主控 {from} + 被控 {}",
-            req.session, req.target
-        ));
         Ok(())
     }
 
+    fn relay_probe_sample(&self) -> Vec<usize> {
+        let count = self.community_relays.len();
+        if count <= MAX_RELAY_PROBE_CANDIDATES {
+            return (0..count).collect();
+        }
+        let start = self.next_community_relay.fetch_add(MAX_RELAY_PROBE_CANDIDATES, Ordering::Relaxed) % count;
+        (start..start + MAX_RELAY_PROBE_CANDIDATES).map(|index| index % count).collect()
+    }
+
+    fn grant_relay(self: &Arc<Self>, from: &str, peer: &Arc<Peer>, req: RelayRequest) {
+        let survey = {
+            let live = self.live.lock().unwrap();
+            live.get(&req.session).filter(|session| {
+                session.from == from && session.to == req.target && session.started.elapsed() < RELAY_GRANT_WINDOW
+            }).map(|session| session.survey.clone())
+        };
+        match survey {
+            Some(Some(survey)) if Arc::ptr_eq(peer, &survey.peers[0]) => {
+                if survey.start_routing() {
+                    let signal = self.clone();
+                    let from = from.to_owned();
+                    tokio::spawn(async move { signal.route_relay(from, req, survey).await });
+                }
+            }
+            Some(None) => {
+                let peers = self.peers.lock().unwrap();
+                let token = crate::make_relay_token(&self.cfg.secret, req.session);
+                for (id, host) in [(from, false), (req.target.as_str(), true)] {
+                    if let Some(peer) = peers.get(id) {
+                        Self::send_relay_grant(peer, req.session, &peer.relay, token.clone(), host);
+                    }
+                }
+                log::info(&format!("为会话 {} 分配原中继", req.session));
+            }
+            _ => Self::reject_relay(peer, req.session),
+        }
+    }
+
+    async fn route_relay(&self, from: String, req: RelayRequest, survey: Arc<RelaySurvey>) {
+        let ranked = survey.ranked(&self.community_relays).await;
+        let deadline = tokio::time::Instant::now() + RELAY_ADMISSION_WINDOW;
+        let mut chosen = None;
+        for candidate in ranked {
+            let now = tokio::time::Instant::now();
+            if now >= deadline { break; }
+            let attempt_deadline = (now + RELAY_ADMISSION_TIMEOUT).min(deadline);
+            if let Ok(Some(tokens)) = tokio::time::timeout_at(attempt_deadline, candidate.reserve(req.session)).await {
+                chosen = Some((candidate, tokens));
+                break;
+            }
+        }
+
+        let peers = self.peers.lock().unwrap();
+        let [initiator, host] = &survey.peers;
+        if !peers.get(&from).is_some_and(|peer| Arc::ptr_eq(peer, initiator))
+            || !peers.get(&req.target).is_some_and(|peer| Arc::ptr_eq(peer, host)) {
+            Self::reject_relay(initiator, req.session);
+            return;
+        }
+        if let Some((relay, [caller_token, host_token])) = chosen {
+            Self::send_relay_grant(initiator, req.session, &relay.offer.addr, caller_token, false);
+            Self::send_relay_grant(host, req.session, &relay.offer.addr, host_token, true);
+            log::info(&format!("为会话 {} 分配社区中继 {}", req.session, relay.offer.id));
+        } else {
+            let token = crate::make_relay_token(&self.cfg.secret, req.session);
+            Self::send_relay_grant(initiator, req.session, &initiator.relay, token.clone(), false);
+            Self::send_relay_grant(host, req.session, &host.relay, token, true);
+            log::info(&format!("为会话 {} 分配原中继", req.session));
+        }
+    }
+
+    fn send_relay_grant(peer: &Peer, session: SessionId, addr: &str, token: String, as_host: bool) {
+        let grant = RelayGrant {
+            session, ok: true, reason: String::new(), relay: addr.to_owned(), token, as_host,
+        };
+        let _ = peer.tx.send(encode_msg(Kind::RelayGrant, &grant));
+    }
+
+    fn reject_relay(peer: &Peer, session: SessionId) {
+        let rejected = RelayGrant {
+            session, ok: false, reason: "中继请求缺少有效的已同意会话，请重新连接".into(),
+            relay: String::new(), token: String::new(), as_host: false,
+        };
+        let _ = peer.tx.send(encode_msg(Kind::RelayGrant, &rejected));
+    }
     fn send_to<T: serde::Serialize>(&self, id: &str, kind: Kind, msg: &T) {
         if let Some(p) = self.peers.lock().unwrap().get(id) {
             let _ = p.tx.send(qzoj_proto::encode_msg(kind, msg));
@@ -577,8 +743,67 @@ impl Signal {
 }
 
 #[cfg(test)]
+#[path = "signal_relay_tests.rs"]
+mod community_route_tests;
+
+#[cfg(test)]
 mod reconnect_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn probes_rank_common_paths_and_ignore_stale_or_duplicate_reports() {
+        let candidate_file = serde_json::to_vec(&[
+            serde_json::json!({ "id": "fast-both", "addr": "127.0.0.1:35001", "key": hex::encode([1; 32]) }),
+            serde_json::json!({ "id": "fast-one", "addr": "127.0.0.1:35002", "key": hex::encode([2; 32]) }),
+            serde_json::json!({ "id": "only-one", "addr": "127.0.0.1:35003", "key": hex::encode([3; 32]) }),
+        ]).unwrap();
+        let candidates = community::parse_candidates(&candidate_file).unwrap();
+        let peer = || Arc::new(Peer {
+            tx: mpsc::unbounded_channel().0,
+            public: String::new(),
+            relay: String::new(),
+            supports_relay_probe: true,
+            name: String::new(),
+            platform: Platform::Windows,
+            last_seen: Mutex::new(Instant::now()),
+            superseded: tokio::sync::Notify::new(),
+        });
+        let initiator = peer();
+        let host = peer();
+        let survey = RelaySurvey::new(initiator.clone(), host.clone(), vec![0, 1]);
+        let report = |results: &[(&str, u32)]| RelayProbeReport {
+            session: 10,
+            results: results.iter().map(|(id, rtt_ms)| RelayProbeResult { id: (*id).to_owned(), rtt_ms: *rtt_ms }).collect(),
+        };
+        survey.report(&peer(), report(&[("fast-one", 1)]), &candidates);
+        survey.report(&initiator, report(&[("fast-one", 3), ("fast-both", 24), ("only-one", 1)]), &candidates);
+        survey.report(&initiator, report(&[("fast-one", 1)]), &candidates);
+        survey.report(&host, report(&[("fast-one", 66), ("fast-both", 25), ("only-one", 1), ("unknown", 1)]), &candidates);
+        let ranked = survey.ranked(&candidates).await.into_iter().map(|relay| relay.offer.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ranked, ["fast-both", "fast-one"]);
+        assert!(survey.start_routing());
+        assert!(!survey.start_routing());
+
+        let mut stale = RelaySurvey::new(initiator.clone(), host.clone(), vec![0, 1, 2]);
+        stale.deadline = tokio::time::Instant::now();
+        stale.report(&initiator, report(&[("fast-both", 2)]), &candidates);
+        stale.report(&host, report(&[("fast-both", 2)]), &candidates);
+        assert!(stale.ranked(&candidates).await.is_empty());
+    }
+
+    #[test]
+    fn relay_probe_samples_rotate_across_configured_candidates() {
+        let config: Vec<_> = (1..=256).map(|index| serde_json::json!({
+            "id": format!("worker-{index}"), "addr": format!("127.0.0.1:{}", 39000 + index),
+            "key": format!("{index:064x}"),
+        })).collect();
+        let candidates = community::parse_candidates(&serde_json::to_vec(&config).unwrap()).unwrap();
+        let db = db::open(std::path::Path::new(":memory:"), false).unwrap();
+        let signal = Signal::with_community_relays(db, Config::from_env(), false, candidates);
+        for start in (0..256).step_by(MAX_RELAY_PROBE_CANDIDATES).chain([0]) {
+            assert_eq!(signal.relay_probe_sample(), (start..start + MAX_RELAY_PROBE_CANDIDATES).collect::<Vec<_>>());
+        }
+    }
 
     #[tokio::test]
     async fn reconnect_supersedes_old_reader_and_keeps_replacement_online() {

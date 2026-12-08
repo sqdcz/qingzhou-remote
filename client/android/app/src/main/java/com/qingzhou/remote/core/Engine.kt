@@ -65,7 +65,7 @@ class Engine private constructor() {
     private val _sessionId = MutableStateFlow(0L)
     val sessionId: StateFlow<Long> = _sessionId
 
-    private data class Registration(val server: String, val id: String, val name: String)
+    private data class Registration(val server: String, val id: String, val name: String, val filesDir: String)
     private val worker = Handler(HandlerThread("qz-engine").apply { start() }.looper)
     // Only the worker changes the native registration or polls it.
     // Posted events are delivered only for the same registration generation.
@@ -84,9 +84,9 @@ class Engine private constructor() {
     }
 
     // Both callers (Activity and foreground service) request registration on main.
-    fun start(server: String, id: String, name: String) {
+    fun start(server: String, id: String, name: String, filesDir: String) {
         NativeBridge.nativeSetCodecPref(handle(), codecPreference)
-        val requested = Registration(server, id, name)
+        val requested = Registration(server, id, name, filesDir)
         if (desired == requested) return
         desired = requested
         _startedServer.value = null
@@ -98,7 +98,7 @@ class Engine private constructor() {
         val requested = desired ?: return@Runnable
         if (registration != requested) {
             if (registration != null) stopRegistration()
-            NativeBridge.nativeStart(handle(), requested.server, requested.id, requested.name)
+            NativeBridge.nativeStart(handle(), requested.server, requested.id, requested.name, requested.filesDir)
             registration = requested
             poll.run()
         }

@@ -14,6 +14,7 @@
 
 pub mod access;
 pub mod api;
+mod community;
 pub mod db;
 pub mod log;
 pub mod model;
@@ -98,12 +99,25 @@ pub fn run(role_arg: &str) -> Result<(), String> {
               QZOJ_LOG          日志文件路径（可选）\n\
               QZOJ_UNLIMITED    首次启动是否不限流量，默认 0（按配额计费）\n\
               QZOJ_SPEED_KBPS   首次启动的会话限速（kbps），默认 0（不限）\n\
-              QZOJ_ADMIN_WHITELIST 首次启动的后台白名单（IP/CIDR，逗号分隔），默认空（不限）"
+              QZOJ_ADMIN_WHITELIST 首次启动的后台白名单（IP/CIDR，逗号分隔），默认空（不限）\n\
+              QZOJ_COMMUNITY_RELAYS 信令的可信社区中继 JSON 文件（可选）\n\
+              QZOJ_RELAY_ID / QZOJ_RELAY_KEY 独立社区中继的 ID / 专用密钥\n\
+              QZOJ_RELAY_MAX_SESSIONS 独立中继的同时会话上限，默认 64\n\
+              QZOJ_RELAY_MAX_KBPS 独立中继的双向总带宽上限，默认 100000"
         );
         return Ok(());
     }
 
     let cfg = Config::from_env();
+    let worker = community::Settings::from_env()?;
+    if worker.is_some() && role != "relay" {
+        return Err("独立社区中继必须使用 relay 角色".into());
+    }
+    let candidates = if role == "relay" || role == "api" {
+        Vec::new()
+    } else {
+        community::configured_candidates()?
+    };
     log::init(cfg.log_path.as_deref());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -116,6 +130,9 @@ pub fn run(role_arg: &str) -> Result<(), String> {
         let signal_wal_normal = role == "signal"
             && std::env::var("QZOJ_SIGNAL_WAL_NORMAL").as_deref() == Ok("1");
         let db = db::open(&cfg.db_path, signal_wal_normal)?;
+        if let Some(settings) = worker {
+            return community::run(cfg, db, settings).await;
+        }
         if signal_wal_normal {
             log::info("信令 SQLite WAL 使用 NORMAL 同步模式");
         }
@@ -161,7 +178,7 @@ pub fn run(role_arg: &str) -> Result<(), String> {
 
         match role.as_str() {
             "signal" => {
-                let s = signal::Signal::new(db, cfg, signal_wal_normal);
+                let s = signal::Signal::with_community_relays(db, cfg, signal_wal_normal, candidates);
                 s.run().await
             }
             "relay" => {
@@ -176,7 +193,7 @@ pub fn run(role_arg: &str) -> Result<(), String> {
                 // 单机部署：三个服务并发跑，任意一个退出就整体退出
                 let c2 = cfg.clone();
                 let c3 = cfg.clone();
-                let s = signal::Signal::new(db.clone(), cfg, false);
+                let s = signal::Signal::with_community_relays(db.clone(), cfg, false, candidates);
                 let r = relay::Relay::new(c2, db.clone());
                 let db3 = db;
                 let a = tokio::spawn(async move {

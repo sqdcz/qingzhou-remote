@@ -18,6 +18,7 @@ pub mod nat;
 pub mod remote_tools;
 pub mod session;
 pub mod signal;
+pub mod signal_pool;
 pub mod transport;
 pub mod videodec;
 

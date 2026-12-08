@@ -59,7 +59,10 @@ impl Relay {
             .await
             .map_err(|e| format!("中继端口 {addr} 绑定失败：{e}"))?;
         log::info(&format!("中继服务监听 {addr}"));
+        self.serve(listener).await
+    }
 
+    pub(crate) async fn serve(self: Arc<Self>, listener: TcpListener) -> Result<(), String> {
         // 定期清掉超时挂起的连接
         let this = self.clone();
         tokio::spawn(async move {

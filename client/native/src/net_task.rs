@@ -17,7 +17,8 @@ use qzoj_proto::*;
 
 use crate::app::{ConnectPhase, Session, State};
 use crate::net::session::{Host, Viewer};
-use crate::net::signal::{SignalClient, SignalEvent};
+use crate::net::signal::SignalEvent;
+use crate::net::signal_pool::SignalClient;
 use crate::net::transport::{self, Conn};
 
 pub const CONSENT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -573,6 +574,9 @@ impl NetTask {
                 break;
             }
         }
+        if let Some(address) = sig.active_address() {
+            st.status.addr = address;
+        }
         for ev in events {
             match ev {
                 SignalEvent::Ready { observed, .. } => {
@@ -592,7 +596,8 @@ impl NetTask {
                     // 被控端自己核对密码：比对首页那串一次性密码，以及设置里的固定密码。
                     // 服务端只负责把密码原样转过来，无法冒充任何一方。
                     let ok = pwd_matches(st, &inc.pwd);
-                    let busy = self.active.is_some() || matches!(st.phase, Some(ConnectPhase::Connecting { .. }));
+                    let busy = self.active.is_some() || st.incoming.is_some() || st.host_wait.is_some()
+                        || matches!(st.phase, Some(ConnectPhase::Connecting { .. }));
                     if !ok || busy {
                         // 不弹框打扰用户，直接回绝；原因写清楚，别让对方以为是点了拒绝
                         if let Some(sig) = self.signal.as_ref() {
@@ -641,14 +646,14 @@ impl NetTask {
                     crate::tray::show_consent_request();
                     ctx.request_repaint();
                 }
-                SignalEvent::DataPortQuery(q) => {
+                SignalEvent::DataPortQuery(q, observed) => {
                     // 对方想直连我：把本机的可用地址告他。
                     // 内网地址排前面（同网段直接命中），公网地址兜底。
                     // 旧实现只回 "公网IP:端口"，NAT 后面这个地址根本不可达，
                     // 对方拨过去只会连到别人家的设备上，这就是"假直连"的来源。
                     let addr = transport::data_addr_list(
                         self.listener.as_ref().map(|l| l.port).unwrap_or(crate::net::DATA_PORT),
-                        self.public_ip.as_deref(),
+                        if observed.is_empty() { self.public_ip.as_deref() } else { Some(&observed) },
                         self.nat_mapped.as_deref(),
                         self.nat_v6.as_deref(),
                     );
@@ -661,6 +666,12 @@ impl NetTask {
                 }
                 SignalEvent::AnswerBack(ab) => self.on_answer_back(st, ab),
                 SignalEvent::RelayGrant(g) => self.on_relay_grant(st, g),
+                SignalEvent::RouteLost(reason) => {
+                    if !self.connect_lan && matches!(st.phase, Some(ConnectPhase::Connecting { .. })) {
+                        self.clear_dial(st);
+                        st.phase = Some(ConnectPhase::Failed(reason));
+                    }
+                }
                 SignalEvent::Lost(reason) => {
                     st.status.online = false;
                     st.status.err = reason.clone();
@@ -705,7 +716,8 @@ impl NetTask {
         std::thread::Builder::new()
             .name("qz-hs-host".into())
             .spawn(move || {
-                let mut conn = Conn::adopt(stream, transport::Path::Lan);
+                let path = stream.local_addr().map(|addr| transport::Path::direct(addr.ip())).unwrap_or(transport::Path::Lan);
+        let mut conn = Conn::adopt(stream, path);
                 // 抓屏器在握手线程里建：只在真正要开屏时才付这份开销，
                 // 而且握手应答里要带真实屏幕尺寸
                 let mut cap = crate::platform::capturer();
@@ -919,6 +931,9 @@ impl NetTask {
             st.session = None;
             st.phase = None;
             st.host_wait = None;
+            if !switch_relay {
+                if let Some(signal) = &self.signal { signal.cancel_pending(st.pending_session); }
+            }
             // 主控端：记住对端，安排指数退避自动重连；被控端不重连（等对方再来）
             if switch_relay && !self.connect_lan && self.signal.is_some() {
                 // 直连是假的：同一个会话号立刻申请中继重新配对，不走"重连"那条路——
@@ -971,7 +986,7 @@ impl NetTask {
             self.begin_lan_connect(st, id, name, pwd);
             return;
         }
-        let route = crate::store::load_node_config().nodes.len() > 1 || self.signal.is_none();
+        let route = self.signal.is_none();
         let session_id = new_session_id();
         st.phase = Some(ConnectPhase::Connecting {
             peer: name.to_string(),
@@ -1006,13 +1021,16 @@ impl NetTask {
     fn clear_host_offer(&mut self) {
         self.host_hs_rx = None;
         self.relay_host_rx = None;
-        self.host_session = None;
+        if let (Some(session), Some(signal)) = (self.host_session.take(), &self.signal) {
+            signal.cancel_pending(session);
+        }
         self.host_peer = None;
         self.offer_pwd.clear();
         self.pwd_ok = false;
     }
 
     fn clear_dial(&mut self, st: &mut State) {
+        if let Some(signal) = &self.signal { signal.cancel_pending(st.pending_session); }
         if self.signal_attempt.as_ref().is_some_and(|a| a.route.is_some()) {
             self.signal_attempt = None;
             st.status.auto_retry_at = Some(Instant::now());

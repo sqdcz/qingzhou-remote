@@ -107,6 +107,10 @@ impl Framed {
 
     /// 读一帧。返回 `None` 表示对端正常关闭。
     pub async fn read(&mut self) -> Result<Option<(Kind, Vec<u8>)>, String> {
+        self.read_limited(MAX_FRAME_LEN).await
+    }
+
+    pub(crate) async fn read_limited(&mut self, max_frame_len: usize) -> Result<Option<(Kind, Vec<u8>)>, String> {
         loop {
             // 先尝试从已有缓冲里切一帧
             if let Some((kind, payload, used)) = take_frame(&self.buf)? {
@@ -126,7 +130,7 @@ impl Framed {
                 4 - self.buf.len()
             } else {
                 let length = u32::from_be_bytes(self.buf[..4].try_into().unwrap()) as usize;
-                if !(1..=MAX_FRAME_LEN).contains(&length) { return Err("帧长度无效".into()); }
+                if !(1..=max_frame_len).contains(&length) { return Err("帧长度无效".into()); }
                 4 + length - self.buf.len()
             };
             let limit = chunk.len().min(remaining);

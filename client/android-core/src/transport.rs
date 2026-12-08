@@ -20,6 +20,7 @@ use std::thread;
 use std::time::Duration;
 
 use qzoj_proto::crypto::Cipher;
+use qzoj_proto::endpoint::{direct_network, DirectNetwork};
 use qzoj_proto::{encode, take_frame, Kind, Msg, SessionId};
 
 /// 是否需要端到端加密（kind 保持明文，中继据此计费）。
@@ -37,6 +38,8 @@ pub enum Path {
     Lan,
     /// 公网直连（打洞成功）
     P2p,
+    /// Tailscale 地址直连
+    Tailscale,
     /// 服务器中继
     Relay,
     /// 还没定
@@ -48,6 +51,7 @@ impl Path {
         match self {
             Path::Lan => "局域网",
             Path::P2p => "P2P",
+            Path::Tailscale => "Tailscale",
             Path::Relay => "中继",
             Path::Unknown => "—",
         }
@@ -526,10 +530,7 @@ pub fn handshake_viewer_with_codecs(
     }
 }
 
-/// 尝试直连的候选地址，按顺序试，全部失败返回 `None`。
-///
-/// 每个候选拨通后都要握手，握手不过立刻丢弃换下一个——
-/// 这正是"假直连"的判据，不能只看 TCP 连没连上。
+/// Direct transports share the caller's authorization and authenticate one socket at a time.
 pub fn try_direct(
     candidates: &[String],
     session: SessionId,
@@ -546,52 +547,24 @@ pub fn try_direct_with_codecs(
     viewer_name: &str,
     codecs: u8,
 ) -> Option<(Conn, (u32, u32), u8, std::time::Instant)> {
-    for addr in candidates {
-        let a = addr.trim();
-        // 只认真实的 IP:port。
-        //
-        // 这里踩过一个坑：候选列表里塞了 `设备ID:21118` 这种"看起来像地址"的东西，
-        // 而 `to_socket_addrs()` 会拿它去做 DNS 解析。DNS 解析**不受** connect_timeout
-        // 约束，能卡十几秒——结果就是手机端还在转圈，电脑端已经建好会话在等人。
-        // 设备 ID 不是主机名，连它没有意义，直接跳过。
-        if !is_ip_port(a) {
-            continue;
-        }
-        let t0 = std::time::Instant::now();
-        if let Ok(stream) = dial(a, Duration::from_millis(1200)) {
-            let path = if is_private(a) { Path::Lan } else { Path::P2p };
-            let mut conn = Conn::adopt(stream, path);
-            match handshake_viewer_with_codecs(&mut conn, session, pwd, viewer_name, codecs, Duration::from_millis(1500)) {
-                Ok((w, h, codec)) => return Some((conn, (w, h), codec, t0)),
-                Err(_) => conn.close(),
-            }
+    for (stream, started) in qzoj_proto::endpoint::direct_connections(candidates) {
+        let Ok(peer) = stream.peer_addr() else { continue };
+        let path = match direct_network(peer.ip()) {
+            DirectNetwork::Lan => Path::Lan,
+            DirectNetwork::Wan => Path::P2p,
+            DirectNetwork::Tailscale => Path::Tailscale,
+        };
+        let mut conn = Conn::adopt(stream, path);
+        match handshake_viewer_with_codecs(&mut conn, session, pwd, viewer_name, codecs, Duration::from_millis(1500)) {
+            Ok((w, h, codec)) => return Some((conn, (w, h), codec, started)),
+            Err(_) => conn.close(),
         }
     }
     None
 }
 
-/// 判断是不是 `IP:port`（IPv4 / [IPv6]:port）。
-///
-/// 只做字面量判断，不查 DNS——我们要的就是"能不能立刻连"。
-pub fn is_ip_port(s: &str) -> bool {
-    s.parse::<std::net::SocketAddr>().is_ok()
-}
-
-/// 粗判内网地址，只用于给链路贴标签，不参与逻辑
 pub fn is_private(addr: &str) -> bool {
-    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
-    let host = host.trim_matches(['[', ']']);
-    if host == "localhost" {
-        return true;
-    }
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() != 4 {
-        return false;
-    }
-    let oct = |i: usize| parts[i].parse::<u16>().unwrap_or(999);
-    oct(0) == 10 || oct(0) == 127
-        || (oct(0) == 192 && oct(1) == 168)
-        || (oct(0) == 172 && (16..=31).contains(&oct(1)))
+    addr.parse::<SocketAddr>().is_ok_and(|addr| direct_network(addr.ip()) == DirectNetwork::Lan)
 }
 
 #[cfg(test)]
