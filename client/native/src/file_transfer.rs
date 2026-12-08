@@ -154,8 +154,8 @@ pub fn send_file(out: Outbox, pm: ProgressMap, path: PathBuf, id: u64) -> Result
         .spawn(move || {
             let mut buf = vec![0u8; CHUNK];
             let mut sent = 0;
-            let mut failed = false;
-            while sent < size {
+            let mut failed = !ack.wait_for(0, Duration::from_secs(15));
+            while !failed && sent < size {
                 let chunk_size = (size - sent).min(CHUNK as u64) as usize;
                 if file.read_exact(&mut buf[..chunk_size]).is_err() {
                     failed = true;
@@ -511,6 +511,9 @@ mod transfer_e2e {
         let (peer, _) = listener.accept().unwrap();
         let mut sender_conn = Conn::adopt(stream, Path::Lan);
         let mut receiver_conn = Conn::adopt(peer, Path::Lan);
+        let key = qzoj_proto::crypto::random_secret();
+        sender_conn.enable_e2ee(&key, true);
+        receiver_conn.enable_e2ee(&key, false);
         let send_progress = ProgressMap::default();
         let receive_progress = ProgressMap::default();
         let mut sender = Receiver::with_dir(send_progress.clone(), source_dir);

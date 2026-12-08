@@ -43,6 +43,8 @@ impl Services {
         let mut entries = Vec::<Entry>::new();
         for row in metadata.as_array().into_iter().flatten() {
             let Some(raw) = row["key"].as_str() else { continue };
+            // Older versions added the official endpoint to metadata even when never selected.
+            if raw == crate::net::DEFAULT_SIGNAL && row["enabled"] != true && !active.iter().any(|a| a == raw) { continue; }
             let (key, enabled) = if EXTERNAL.contains(&raw) {
                 (raw.to_owned(), row["enabled"] == true)
             } else if let Some(addr) = normalized(raw) {
@@ -54,7 +56,7 @@ impl Services {
             }
         }
         for key in active.iter().cloned().chain(previous.as_deref().and_then(normalized))
-            .chain(std::iter::once(crate::net::DEFAULT_SIGNAL.into())).chain(EXTERNAL.iter().map(|s| s.to_string())) {
+            .chain(EXTERNAL.iter().map(|s| s.to_string())) {
             if !entries.iter().any(|e| e.key == key) {
                 let enabled = active.contains(&key) || EXTERNAL.contains(&key.as_str());
                 entries.push(Entry { key, enabled, open: false });
@@ -79,13 +81,16 @@ impl Services {
     }
 
     fn save(&mut self) -> Result<(), String> {
-        let config = self.config().validated()?;
+        let config = self.config();
+        if !config.nodes.is_empty() { config.validated()?; }
         let dir = crate::store::data_dir();
         let rows: Vec<_> = self.entries.iter().map(|e| json!({ "key": e.key, "enabled": e.enabled, "open": e.open })).collect();
         let changed = config != crate::store::load_node_config();
         std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("service_list.json"), json!(rows).to_string()))
             .map_err(|e| e.to_string())?;
-        crate::store::save_node_config(&config).map_err(|e| e.to_string())?;
+        if config.nodes.is_empty() {
+            if changed { crate::store::remove_active_profile()?; }
+        } else { crate::store::save_node_config(&config).map_err(|e| e.to_string())?; }
         self.reconnect |= changed;
         Ok(())
     }
@@ -115,7 +120,7 @@ pub fn show(ui: &mut Ui, st: &mut State) {
         let mut remove = None;
         for index in 0..st.services.entries.len() {
             let key = st.services.entries[index].key.clone();
-            let title = if key == crate::net::DEFAULT_SIGNAL { format!("轻舟官方 · {key}") } else { key.clone() };
+            let title = &key;
             let dragging = st.services.drag.as_ref().is_some_and(|drag| drag.key == key);
             let layer = egui::LayerId::new(egui::Order::Tooltip, ui.id().with("moving-service"));
             let mut builder = egui::UiBuilder::new().id_salt(&key);
@@ -149,7 +154,7 @@ pub fn show(ui: &mut Ui, st: &mut State) {
                             }
                             _ => { ui.label(format!("轻舟信令节点 · {key}")); }
                         });
-                        if !EXTERNAL.contains(&key.as_str()) && key != crate::net::DEFAULT_SIGNAL && ui.small_button("移除节点").clicked() {
+                        if !EXTERNAL.contains(&key.as_str()) && ui.small_button("移除节点").clicked() {
                             remove = Some(index);
                         }
                     });
@@ -191,7 +196,7 @@ pub fn show(ui: &mut Ui, st: &mut State) {
             }
         });
     });
-    ui.small(format!("{} · {}", if st.status.online { "当前信令" } else { "正在连接" }, st.status.addr));
+    if !st.status.addr.is_empty() { ui.small(format!("{} · {}", if st.status.online { "当前信令" } else { "离线" }, st.status.addr)); }
 }
 
 fn tailscale(ui: &mut Ui, st: &mut State) {
@@ -218,6 +223,12 @@ fn tailscale(ui: &mut Ui, st: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fresh_service_list_contains_only_external_tools() {
+        let services = Services::restore(&NodeConfig { nodes: vec![], parallel: false }, &Value::Null, None);
+        assert_eq!(services.entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), EXTERNAL);
+    }
+
     #[test]
     fn settings_page_opens_each_enabled_service() {
         let mut state = State::default();
@@ -283,7 +294,7 @@ mod tests {
         frame(vec![button(header, false)]);
         for (index, moving, neighbor) in [
             (2, "▸  Tailscale".to_owned(), "▸  RustDesk".to_owned()),
-            (0, format!("▸  轻舟官方 · {}", crate::net::DEFAULT_SIGNAL), "▸  localhost:39867".to_owned()),
+            (0, format!("▸  {}", crate::net::DEFAULT_SIGNAL), "▸  localhost:39867".to_owned()),
         ] {
             let initial = frame(vec![]);
             let handles = labels(&initial, "☰");

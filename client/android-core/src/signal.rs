@@ -49,14 +49,14 @@ pub struct SignalClient {
 }
 
 impl SignalClient {
-    pub fn connect(config: &nodes::NodeConfig, hello: Hello, cancelled: &AtomicBool) -> Result<Self, String> {
-        config.select(cancelled, |addr, stream| Self::register(addr, stream, &hello, cancelled, None))
+    pub fn connect(config: &nodes::NodeConfig, hello: Hello, cancelled: &AtomicBool, probe_relays: bool) -> Result<Self, String> {
+        config.select(cancelled, |addr, stream| Self::register(addr, stream, &hello, cancelled, None, probe_relays))
     }
 
     /// 仅查询候选节点。选中的连接交给上层发送 Connect 并继续撮合。
     pub fn search(
         config: nodes::NodeConfig, hello: Hello, peer: String,
-        current: Option<SocketAddr>, cancelled: Arc<AtomicBool>,
+        current: Option<SocketAddr>, cancelled: Arc<AtomicBool>, probe_relays: bool,
     ) -> Receiver<Result<Self, String>> {
         let (tx, rx) = mpsc::channel();
         let remote_addrs = Arc::new(Mutex::new(current.into_iter().collect::<HashSet<_>>()));
@@ -76,7 +76,7 @@ impl SignalClient {
                     if !remote_addrs.lock().unwrap().insert(remote) {
                         return Err("信令节点地址重复".into());
                     }
-                    Self::register(addr, stream, &hello, &cancelled, Some(&peer))
+                    Self::register(addr, stream, &hello, &cancelled, Some(&peer), probe_relays)
                 });
                 let _ = tx.send(result);
             });
@@ -84,13 +84,14 @@ impl SignalClient {
         rx
     }
 
-    fn register(addr: &str, stream: TcpStream, hello: &Hello, cancelled: &AtomicBool, peer: Option<&str>) -> Result<Self, String> {
+    fn register(addr: &str, stream: TcpStream, hello: &Hello, cancelled: &AtomicBool, peer: Option<&str>, probe_relays: bool) -> Result<Self, String> {
         if cancelled.load(Ordering::Acquire) { return Err("已取消".into()); }
         let t0 = Instant::now();
         let remote = stream.peer_addr().map_err(|e| e.to_string())?;
         let mut conn = Conn::adopt(stream, Path::Unknown);
         let id = hello.id.clone();
-        conn.send_raw(Kind::Hello, &encode_probe_hello(hello)[HEADER_LEN..])?;
+        if probe_relays { conn.send_raw(Kind::Hello, &encode_probe_hello(hello)[HEADER_LEN..])?; }
+        else { conn.send(&Msg::Hello(hello.clone()))?; }
 
         // 等 HelloAck。第一个包就是往返测量的样本
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -234,7 +235,7 @@ impl SignalClient {
                             Kind::DataPortAck => decode::<DataPortAck>(&payload).ok().map(SignalEvent::DataPortAck),
                             Kind::RelayProbeOffer => {
                                 if let Ok(offer) = decode::<RelayProbeOffer>(&payload) {
-                                    if probe_rx.is_none() && offer.session != 0
+                                    if probe_relays && probe_rx.is_none() && offer.session != 0
                                         && active_session.load(Ordering::Acquire) == offer.session
                                         && probed_session != Some(offer.session)
                                     {

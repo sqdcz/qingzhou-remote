@@ -1,0 +1,266 @@
+//! Optional, session-local controls for the Windows Sunshine host.
+mod bundle;
+mod probe;
+
+use crate::{theme::Palette, widgets::card_ret};
+use egui::{Id, Margin, Ui};
+use std::{
+    path::{Component, Path, PathBuf, Prefix},
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+
+const RELEASES: &str = "https://github.com/SunshineStream/Sunshine/releases/tag/v2026.914.233613";
+const GUIDE: &str =
+    "https://github.com/SunshineStream/Sunshine/blob/v2026.914.233613/docs/getting_started.md";
+type Job<T> = Arc<OnceLock<Result<T, String>>>;
+
+#[derive(Clone, Default)]
+struct Panel {
+    enabled: bool,
+    bundled: bool,
+    directory: String,
+    probe: Option<Job<probe::Report>>,
+    engine: Option<Job<bundle::OwnedEngine>>,
+    refresh_until: Option<Instant>,
+}
+
+fn background<T: Send + Sync + 'static>(
+    ctx: &egui::Context,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Job<T> {
+    let job = Arc::new(OnceLock::new());
+    let result = Arc::clone(&job);
+    let ctx = ctx.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("sunshine-host".into())
+        .spawn(move || {
+            let _ = result.set(work());
+            ctx.request_repaint();
+        })
+    {
+        let _ = job.set(Err(error.to_string()));
+    }
+    job
+}
+
+fn default_directory() -> String {
+    std::env::var_os("ProgramW6432")
+        .or_else(|| std::env::var_os("ProgramFiles"))
+        .map(|root| PathBuf::from(root).join("Sunshine").display().to_string())
+        .unwrap_or_default()
+}
+
+fn local_directory(path: &Path) -> bool {
+    path.is_absolute()
+        && matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
+impl Panel {
+    fn check(&mut self, ui: &Ui, directory: &Path) {
+        let directory = directory.to_owned();
+        self.probe = Some(background(ui.ctx(), move || Ok(probe::inspect(&directory))));
+    }
+
+    fn controls(&mut self, ui: &mut Ui, just_enabled: bool) {
+        let mut source_changed = false;
+        ui.add_enabled_ui(self.engine.is_none(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                source_changed |= ui
+                    .selectable_value(&mut self.bundled, false, "使用已有安装")
+                    .changed();
+                source_changed |= ui
+                    .selectable_value(&mut self.bundled, true, "使用组合包引擎")
+                    .changed();
+            });
+        });
+        if source_changed {
+            self.probe = None;
+            self.refresh_until = None;
+        }
+        let directory = if self.bundled {
+            match bundle::directory() {
+                Ok(path) => {
+                    ui.label(format!("引擎目录：{}", path.display()));
+                    path
+                }
+                Err(e) => {
+                    ui.label(format!("无法定位组合包目录：{e}"));
+                    return;
+                }
+            }
+        } else {
+            ui.label("Sunshine 安装目录");
+            if ui.text_edit_singleline(&mut self.directory).changed() {
+                self.probe = None;
+            }
+            PathBuf::from(self.directory.trim())
+        };
+        if (just_enabled || source_changed) && local_directory(&directory) {
+            self.check(ui, &directory);
+        }
+        let busy = self.probe.as_ref().is_some_and(|job| job.get().is_none());
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    local_directory(&directory) && !busy,
+                    egui::Button::new("检测本机状态"),
+                )
+                .clicked()
+            {
+                self.check(ui, &directory);
+            }
+            ui.hyperlink_to("获取官方 Windows 安装包", RELEASES);
+            ui.hyperlink_to("安装与启动指南", GUIDE);
+        });
+        if self.bundled {
+            self.engine_controls(ui, &directory);
+        }
+        let Some(result) = &self.probe else {
+            return;
+        };
+        let report = match result.get() {
+            Some(Ok(report)) => report,
+            Some(Err(e)) => {
+                ui.label(format!("探测失败：{e}"));
+                return;
+            }
+            None => {
+                ui.label("正在检测…");
+                return;
+            }
+        };
+        ui.label(if report.installed {
+            "安装目录中已找到 sunshine.exe"
+        } else {
+            "所选目录中未找到 sunshine.exe"
+        });
+        ui.label(&report.config);
+        let Some(port) = report.port else {
+            return;
+        };
+        if report.responding {
+            self.refresh_until = None;
+            ui.label(format!("GameStream 引擎已响应 · 本机端口 {port}"));
+        } else if self.bundled {
+            ui.label(format!("本机端口 {port} 尚未返回 GameStream 状态。"));
+        } else {
+            ui.label(format!("本机端口 {port} 未返回 GameStream 状态。请核对安装目录，在 Windows「服务」中启动已安装的 Sunshine 后重新检测。"));
+        }
+        if report.responding || report.management_listening {
+            if !report.responding {
+                ui.label("本机管理端口可连接，可先进入 Sunshine 检查配置。");
+            }
+            let base = format!("https://localhost:{}", port + 1);
+            ui.horizontal_wrapped(|ui| {
+                ui.hyperlink_to("打开本机 Sunshine 配置", &base);
+                ui.hyperlink_to("输入 Moonlight 配对 PIN", format!("{base}/pin"));
+            });
+            ui.label("首次使用请在 Sunshine 设置管理员账号。确认对方设备后，再输入其 Moonlight 显示的 PIN。");
+        }
+    }
+
+    fn engine_controls(&mut self, ui: &mut Ui, directory: &Path) {
+        let Some(job) = &self.engine else {
+            let ready = self
+                .probe
+                .as_ref()
+                .and_then(|j| j.get())
+                .and_then(|r| r.as_ref().ok())
+                .is_some_and(|r| {
+                    r.installed && !r.responding && !r.management_listening && r.port.is_some()
+                });
+            ui.label(
+                "组合包以当前用户运行。配对、日志和配置保存在引擎目录，请解压到自己可写的位置。",
+            );
+            if ui
+                .add_enabled(ready, egui::Button::new("启动组合包 Sunshine"))
+                .clicked()
+            {
+                self.engine = Some(background(ui.ctx(), bundle::start));
+                self.refresh_until = Some(Instant::now() + Duration::from_secs(20));
+            }
+            return;
+        };
+        let running = match job.get() {
+            None => {
+                ui.label("正在检查已有进程并启动…");
+                return;
+            }
+            Some(Err(e)) => {
+                ui.label(e);
+                false
+            }
+            Some(Ok(engine)) => match engine.exited() {
+                Ok(None) => {
+                    ui.label("本次启动的 Sunshine 进程正在运行");
+                    true
+                }
+                Ok(Some(status)) => {
+                    ui.label(format!(
+                        "Sunshine 已退出（{status}），请查看引擎目录中的 config/sunshine.log。"
+                    ));
+                    false
+                }
+                Err(e) => {
+                    ui.label(format!("读取进程状态失败：{e}"));
+                    false
+                }
+            },
+        };
+        if ui
+            .button(if running {
+                "停止本次启动的 Sunshine"
+            } else {
+                "返回引擎选择"
+            })
+            .clicked()
+        {
+            self.engine = None;
+            self.refresh_until = None;
+            self.probe = None;
+            return;
+        }
+        if running {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            // Refresh at most once per second during startup, even while the UI animates.
+            if let Some(until) = self.refresh_until {
+                if Instant::now() >= until {
+                    self.refresh_until = None;
+                } else if self
+                    .probe
+                    .as_ref()
+                    .and_then(|job| job.get())
+                    .is_some_and(|result| matches!(result, Ok(report) if !report.responding && !report.management_listening))
+                {
+                    let dir = directory.to_owned();
+                    self.probe = Some(background(ui.ctx(), move || {
+                        std::thread::sleep(Duration::from_secs(1));
+                        Ok(probe::inspect(&dir))
+                    }));
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn show(ui: &mut Ui, pal: &Palette) {
+    let id = Id::new("sunshine-host-settings");
+    let mut panel = ui.data(|d| d.get_temp::<Panel>(id)).unwrap_or_default();
+    card_ret(ui, pal, Margin::same(16), |ui| {
+        let changed = ui
+            .checkbox(&mut panel.enabled, "本次启用 Sunshine 被控设置")
+            .changed();
+        if changed {
+            panel.engine = None;
+            panel.probe = None;
+            panel.refresh_until = None;
+            panel.directory = default_directory();
+        }
+        if panel.enabled {
+            ui.label("Sunshine 独立管理配对和访问权限。关闭此入口会结束轻舟启动的组合包进程。系统安装由 Windows 服务管理。");
+            panel.controls(ui, changed);
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, panel));
+}

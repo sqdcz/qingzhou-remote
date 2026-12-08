@@ -94,7 +94,7 @@ pub(crate) fn send_path(st: &mut State, path: std::path::PathBuf) {
 }
 
 #[cfg(windows)]
-fn pick_file() -> Result<Option<std::path::PathBuf>, String> {
+pub(crate) fn pick_file() -> Result<Option<std::path::PathBuf>, String> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;

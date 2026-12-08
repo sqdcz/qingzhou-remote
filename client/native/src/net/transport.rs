@@ -30,7 +30,7 @@ use qzoj_proto::{encode, take_frame, Kind, Msg, SessionId};
 /// 先开加密的一方发出去的对端解不开，握手会永远失败。
 /// 握手报文体里只有密码摘要（sha256），没有明文密码，明文传输是可接受的。
 fn needs_e2ee(kind: Kind) -> bool {
-    matches!(kind, Kind::Video | Kind::Input | Kind::Clipboard | Kind::Control | Kind::FileOffer | Kind::FileChunk | Kind::FileAck)
+    matches!(kind, Kind::SunshineStream | Kind::Terminal | Kind::Tunnel | Kind::Video | Kind::Input | Kind::Clipboard | Kind::Control | Kind::FileOffer | Kind::FileChunk | Kind::FileAck)
 }
 
 /// 这条会话实际走的链路
@@ -91,6 +91,7 @@ impl AtomicCounter {
 /// 只负责写的半条连接。可以随便克隆给多个线程。
 #[derive(Clone)]
 pub struct Outbox {
+    stream_pending: Arc<std::sync::atomic::AtomicUsize>,
     // Keep nonce allocation and enqueue in one order across producers.
     send_order: Arc<Mutex<()>>,
     tx: mpsc::SyncSender<Vec<u8>>,
@@ -105,6 +106,27 @@ pub struct Outbox {
 const OUTBOX_CAP: usize = 8192;
 
 impl Outbox {
+    /// Bound GameStream latency and memory independently of the session writer.
+    pub fn send_sunshine(&self, payload: &[u8]) -> Result<(),String> {
+        let until = std::time::Instant::now() + Duration::from_millis(15);
+        let _order = loop {
+            if let Ok(order) = self.send_order.try_lock() { break order; }
+            if std::time::Instant::now() >= until { return Err("串流发送繁忙".into()); }
+            std::thread::sleep(Duration::from_micros(200));
+        };
+        if self.stream_pending.load(Ordering::Acquire) >= 64 { return Err("串流发送队列已满".into()); }
+        let mut guard = self.cipher.lock().unwrap();
+        let c = guard.as_mut().ok_or("串流需要已加密认证的会话")?;
+        let bytes = encode(Kind::SunshineStream, &c.encrypt(payload));
+        self.stream_pending.fetch_add(1, Ordering::AcqRel);
+        self.outstanding.fetch_add(1, Ordering::Relaxed);
+        self.tx.try_send(bytes).map_err(|_| {
+            self.stream_pending.fetch_sub(1, Ordering::AcqRel);
+            self.outstanding.fetch_sub(1, Ordering::Relaxed);
+            "串流发送队列不可用".into()
+        })
+    }
+
     /// 一个"什么都发不出去"的发件箱，专给测试用。
     ///
     /// 直接构造一个真的需要整条 Conn（带 socket、读线程），测试里只关心
@@ -115,6 +137,7 @@ impl Outbox {
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
         drop(rx);
         Outbox {
+            stream_pending: Arc::default(),
             send_order: Arc::new(Mutex::new(())),
             tx,
             outstanding: Arc::default(),
@@ -154,6 +177,7 @@ impl Outbox {
     }
 
     pub fn send_raw(&self, kind: Kind, payload: &[u8]) -> Result<(), String> {
+        if kind == Kind::SunshineStream { return self.send_sunshine(payload); }
         let _order = self.send_order.lock().unwrap();
         let bytes = {
             let mut guard = self.cipher.lock().unwrap();
@@ -197,7 +221,7 @@ impl Conn {
             .map(|a| a.to_string())
             .unwrap_or_else(|_| "未知".into());
         let (out_tx, out_rx) = mpsc::sync_channel::<Vec<u8>>(OUTBOX_CAP);
-        let (in_tx, in_rx) = mpsc::channel::<(Kind, Vec<u8>)>();
+        let (in_tx, in_rx) = mpsc::sync_channel::<(Kind, Vec<u8>)>(32);
         let closer = Arc::new(AtomicBool::new(false));
         let sent = AtomicCounter::new();
         let recv = AtomicCounter::new();
@@ -241,6 +265,9 @@ impl Conn {
                                                             continue;
                                                         }
                                                     }
+                                                } else {
+                                                    // Application data is admissible only after the authenticated handshake.
+                                                    continue;
                                                 }
                                             }
                                             if in_tx.send((kind, payload)).is_err() {
@@ -267,10 +294,12 @@ impl Conn {
         }
 
         let outstanding = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let stream_pending = Arc::<std::sync::atomic::AtomicUsize>::default();
         // 写线程
         {
             let closer = closer.clone();
             let sent = sent.clone();
+            let stream_pending = stream_pending.clone();
             let outstanding = outstanding.clone();
             thread::Builder::new()
                 .name("qz-send".into())
@@ -283,10 +312,12 @@ impl Conn {
                             Err(mpsc::RecvTimeoutError::Timeout) => continue,
                             Err(_) => break,
                         };
+                        let mut stream_packets = usize::from(first.get(4) == Some(&(Kind::SunshineStream as u8)));
                         let mut batch = first;
                         let mut packets = 1;
                         while batch.len() < 64 * 1024 {
                             let Ok(bytes) = out_rx.try_recv() else { break };
+                            stream_packets += usize::from(bytes.get(4) == Some(&(Kind::SunshineStream as u8)));
                             batch.extend_from_slice(&bytes);
                             packets += 1;
                         }
@@ -294,6 +325,7 @@ impl Conn {
                             break 'outer;
                         }
                         outstanding.fetch_sub(packets, Ordering::Relaxed);
+                        stream_pending.fetch_sub(stream_packets, Ordering::AcqRel);
                         sent.add(batch.len() as u64);
                     }
                     closer.store(true, Ordering::Relaxed);
@@ -303,7 +335,7 @@ impl Conn {
         }
 
         Self {
-            out: Outbox { send_order: Arc::new(Mutex::new(())), tx: out_tx, outstanding, cipher: cipher.clone() },
+            out: Outbox { stream_pending, send_order: Arc::new(Mutex::new(())), tx: out_tx, outstanding, cipher: cipher.clone() },
             cipher,
             rx: in_rx,
             closer,

@@ -32,6 +32,8 @@ struct Lookup {
     fallback_at: Instant,
     fallback: Option<mpsc::Receiver<Result<SignalLink, String>>>,
     fallback_started: bool,
+    preferred: Option<String>,
+    preferred_until: Instant,
     cancel: Arc<AtomicBool>,
     sent: Vec<u64>,
     negative: Vec<u64>,
@@ -42,6 +44,8 @@ impl Drop for Lookup {
 }
 
 struct Pool {
+    probe_relays: bool,
+    preferred: Option<String>,
     config: NodeConfig,
     hello: Hello,
     context: egui::Context,
@@ -73,26 +77,26 @@ fn configured_nodes(base: &NodeConfig, directory: Option<&DirectoryRefresh>) -> 
     config
 }
 
-fn register(config: &NodeConfig, hello: Hello, context: egui::Context, cancel: &AtomicBool, exclude: &[SocketAddr]) -> Result<SignalLink, String> {
+fn register(config: &NodeConfig, hello: Hello, context: egui::Context, cancel: &AtomicBool, exclude: &[SocketAddr], probe_relays: bool) -> Result<SignalLink, String> {
     config.select(cancel, |addr, stream| {
         let peer = stream.peer_addr().map_err(|err| err.to_string())?;
         if exclude.contains(&peer) { return Err("同一信令地址已上线".into()); }
-        SignalLink::register(addr, stream, hello.clone(), context.clone(), cancel, None)
+        SignalLink::register(addr, stream, hello.clone(), context.clone(), cancel, None, probe_relays)
     })
 }
 
 impl SignalClient {
-    pub fn connect(config: &NodeConfig, hello: Hello, context: egui::Context, cancel: &AtomicBool, _target: Option<&str>) -> Result<Self, String> {
+    pub fn connect(config: &NodeConfig, hello: Hello, context: egui::Context, cancel: &AtomicBool, allow_directory: bool, probe_relays: bool) -> Result<Self, String> {
         let config = config.validated()?;
-        let directory = background::configured(crate::store::data_dir().join("signal-directory.json"))
+        let directory = if allow_directory { background::configured(crate::store::data_dir().join("signal-directory.json"))
             .unwrap_or_else(|error| { crate::app::log_line(&format!("节点清单配置：{error}")); None })
-            .filter(|directory| config.nodes == [crate::net::DEFAULT_SIGNAL] || directory.is_local());
+            .filter(|directory| config.nodes == [crate::net::DEFAULT_SIGNAL] || directory.is_local()) } else { None };
         if let Some(official) = &directory { official.refresh(); }
         let nodes = configured_nodes(&config, directory.as_ref());
-        let first = register(&nodes, hello.clone(), context.clone(), cancel, &[])?;
+        let first = register(&nodes, hello.clone(), context.clone(), cancel, &[], probe_relays)?;
         let addr = first.addr.clone();
         let mut state = Pool {
-            config, hello, context, directory,
+            config, hello, context, directory, probe_relays, preferred: None,
             links: vec![Link { generation: 1, signal: first }], dialing: None,
             cancel: Arc::new(AtomicBool::new(false)), next_dial: Instant::now(), generation: 1,
             lookup: None, outgoing: None, temporary: None, routes: HashMap::new(), queries: VecDeque::new(), events: VecDeque::new(),
@@ -101,11 +105,20 @@ impl SignalClient {
         Ok(Self { addr, state: RefCell::new(state) })
     }
 
+    pub fn prefer_signal(&self, address: Option<String>) { self.state.borrow_mut().preferred = address; }
     pub fn send(&self, message: Msg) { self.state.borrow_mut().send(message); }
     pub fn poll(&self) -> Option<SignalEvent> {
         let mut state = self.state.borrow_mut();
         if state.events.is_empty() { state.poll(); }
         state.events.pop_front()
+    }
+    pub fn retain_session(&self, session: SessionId) {
+        if let Some((_, at)) = self.state.borrow_mut().routes.get_mut(&session) { *at = Instant::now(); }
+    }
+    pub fn session_address(&self, session: SessionId) -> Option<String> {
+        let state = self.state.borrow();
+        let generation = state.routes.get(&session)?.0;
+        state.links.iter().find(|link| link.generation == generation).map(|link| link.signal.addr.clone())
     }
     pub fn active_address(&self) -> Option<String> {
         self.state.borrow().links.first().map(|link| link.signal.addr.clone())
@@ -177,15 +190,17 @@ mod tests {
     fn dual_signals_send_one_approval_and_survive_primary_loss() {
         let (a, a_events, stop_a, a_worker) = fixture();
         let (b, b_events, stop_b, b_worker) = fixture();
-        let client = SignalClient::connect(&NodeConfig { nodes:vec![a,b], parallel:true },
+        let client = SignalClient::connect(&NodeConfig { nodes:vec![a,b.clone()], parallel:true },
             Hello {id:"111111111".into(), name:"controller".into(), platform:Platform::Windows, version:"fixture".into()},
-            egui::Context::default(), &AtomicBool::new(false), None).unwrap();
+            egui::Context::default(), &AtomicBool::new(false), false, true).unwrap();
         poll_until(&client, || client.state.borrow().links.len() == 2);
         let request = |session| Msg::Connect(ConnectReq {session, target:"222222222".into(), from_name:"controller".into(), from_platform:Platform::Windows, ask_confirm:true, pwd:"fixture".into()});
+        client.prefer_signal(Some(b));
         client.send(request(1));
         poll_until(&client, || client.state.borrow().outgoing.is_some());
         thread::sleep(Duration::from_millis(100));
-        assert_eq!(a_events.try_iter().chain(b_events.try_iter()).filter(|kind| *kind == Kind::Connect).count(), 1);
+        assert!(!a_events.try_iter().any(|kind| kind == Kind::Query || kind == Kind::Connect));
+        assert_eq!(b_events.try_iter().filter(|kind| *kind == Kind::Connect).count(), 1);
         stop_a.send(()).unwrap();
         a_worker.join().unwrap();
         poll_until(&client, || client.state.borrow().links.len() == 1);
@@ -207,10 +222,11 @@ impl Pool {
         if config.nodes.is_empty() { return; }
         let exclude = [self.links[0].signal.peer_addr];
         let (sender, receiver) = mpsc::channel();
+        let probe_relays = self.probe_relays;
         let (hello, ctx, cancel) = (self.hello.clone(), self.context.clone(), self.cancel.clone());
         self.next_dial = Instant::now() + RETRY_DELAY;
         if thread::Builder::new().name("qz-standby-signal".into()).spawn(move || {
-            let result = register(&config, hello, ctx.clone(), &cancel, &exclude);
+            let result = register(&config, hello, ctx.clone(), &cancel, &exclude, probe_relays);
             let _ = sender.send(result);
             ctx.request_repaint();
         }).is_ok() { self.dialing = Some(receiver); }
@@ -228,13 +244,15 @@ impl Pool {
                 let sole = self.links.iter().find(|link| config.nodes.len() == 1 && config.nodes.contains(&link.signal.addr));
                 if let Some(link) = sole { self.connect(link.generation, request); } else {
                     let now = Instant::now();
-                    self.lookup = Some(Lookup { request, deadline: now + QUERY_TIMEOUT,
+                    let preferred = self.preferred.take().filter(|addr| config.nodes.contains(addr));
+                    self.lookup = Some(Lookup { request, deadline: now + QUERY_TIMEOUT, preferred, preferred_until: now + Duration::from_millis(650),
                         fallback_at: now + REGISTERED_QUERY_WINDOW, fallback: None, fallback_started: false,
                         cancel: Arc::new(AtomicBool::new(false)), sent: Vec::new(), negative: Vec::new() });
                     self.send_queries();
                 }
             }
             Msg::Answer(ref answer) => if let Some(&(generation, _)) = self.routes.get(&answer.session) { self.send_on(generation, msg); },
+            Msg::PreferredRelayRequest(ref request) | Msg::ResumeRelayRequest(ref request) | Msg::PinnedRelayRequest(ref request) => if let Some(&(generation, _)) = self.routes.get(&request.session) { self.send_on(generation, msg); },
             Msg::RelayRequest(ref request) => if let Some(&(generation, _)) = self.routes.get(&request.session) { self.send_on(generation, msg); },
             Msg::DataPortQuery(_) => if let Some((_, generation)) = self.outgoing { self.send_on(generation, msg); },
             Msg::DataPortAck(ref response) => {
@@ -249,9 +267,11 @@ impl Pool {
     fn send_queries(&mut self) {
         let Some(lookup) = &mut self.lookup else { return };
         let configured = configured_nodes(&self.config, self.directory.as_ref());
+        if Instant::now() >= lookup.preferred_until || self.links.iter().any(|l| Some(&l.signal.addr) == lookup.preferred.as_ref() && lookup.negative.contains(&l.generation)) { lookup.preferred = None; }
         let parallel = configured.parallel;
         if !parallel && lookup.sent.iter().any(|generation| !lookup.negative.contains(generation)) { return; }
         for link in &self.links {
+            if lookup.preferred.as_ref().is_some_and(|addr| addr != &link.signal.addr) { continue; }
             if lookup.sent.contains(&link.generation) || !configured.nodes.contains(&link.signal.addr) { continue; }
             lookup.sent.push(link.generation);
             link.signal.send(Msg::Query(Query { id: lookup.request.target.clone() }));
@@ -318,25 +338,28 @@ impl Pool {
                     self.connect(self.generation, request);
                 }
                 Err(mpsc::TryRecvError::Empty) => (),
-                _ => lookup.fallback = None,
+                _ => { lookup.fallback = None; lookup.preferred = None; }
             }
             return;
         }
         if lookup.fallback_started || self.dialing.is_some() { return; }
         let all_negative = self.links.len() >= 2 && self.links.iter().all(|link| lookup.negative.contains(&link.generation));
-        if !all_negative && Instant::now() < lookup.fallback_at { return; }
-        lookup.fallback_started = true;
+        let first = lookup.preferred.as_ref().filter(|addr| !self.links.iter().any(|l| &l.signal.addr == *addr));
+        if first.is_none() && !all_negative && Instant::now() < lookup.fallback_at { return; }
+        lookup.fallback_started = first.is_none();
         let mut config = configured_nodes(&self.config, self.directory.as_ref());
         config.nodes.retain(|addr| !self.links.iter().any(|link| link.signal.addr == *addr));
-        if config.nodes.is_empty() || (!config.parallel && !all_negative) { return; }
+        if let Some(address) = first { config.nodes.retain(|addr| addr == address); }
+        if config.nodes.is_empty() || (!config.parallel && !all_negative && first.is_none()) { return; }
         let exclude: Vec<_> = self.links.iter().map(|link| link.signal.peer_addr).collect();
         let (hello, ctx, cancel) = (self.hello.clone(), self.context.clone(), lookup.cancel.clone());
+        let probe_relays = self.probe_relays;
         let target = lookup.request.target.clone();
         let (sender, receiver) = mpsc::channel();
         if thread::Builder::new().name("qz-search-signal".into()).spawn(move || {
             let result = config.select(&cancel, |addr, stream| {
                 if stream.peer_addr().is_ok_and(|peer| exclude.contains(&peer)) { return Err("同一信令地址已上线".into()); }
-                SignalLink::register(addr, stream, hello.clone(), ctx.clone(), &cancel, Some(&target))
+                SignalLink::register(addr, stream, hello.clone(), ctx.clone(), &cancel, Some(&target), probe_relays)
             });
             let _ = sender.send(result);
             ctx.request_repaint();

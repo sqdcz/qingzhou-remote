@@ -8,7 +8,7 @@
 ;   cd client/native && cargo build --release --target x86_64-pc-windows-gnu
 
 !define APP_NAME "轻舟远程"
-!define APP_VERSION "1.0.1-beta.11"
+!define APP_VERSION "1.0.1-beta.12"
 !define APP_PUBLISHER "轻舟远程开源社区"
 !define APP_EXE "qingzhou-native.exe"
 !define ICON_SOURCE "..\client\native\res\qz.ico"

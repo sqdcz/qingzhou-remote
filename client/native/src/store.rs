@@ -145,21 +145,77 @@ pub fn save_server_addr(addr: &str) -> std::io::Result<()> {
     }
 }
 
+pub fn write_atomic(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(contents)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+use qzoj_proto::profile::{NodeProfile, SelectionPolicy};
+
+pub fn profiles() -> Result<Vec<NodeProfile>, String> {
+    let path = data_dir().join("profiles.json");
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let profiles: Vec<NodeProfile> = serde_json::from_slice(&bytes).map_err(|e| format!("读取配置失败：{e}"))?;
+            profiles.iter().map(NodeProfile::validated).collect()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let legacy = legacy_node_config();
+            if legacy.nodes.is_empty() { Ok(Vec::new()) }
+            else { Ok(vec![NodeProfile::from_legacy("已有配置", &legacy)?]) }
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub fn load_active_profile() -> Result<NodeProfile, String> {
+    profiles()?.into_iter().next().ok_or_else(|| "请先选择节点配置".into())
+}
+
+pub fn activate_profile(profile: &NodeProfile) -> Result<(), String> {
+    let profile = profile.validated()?;
+    let mut profiles = profiles()?;
+    profiles.retain(|p| p.name != profile.name);
+    profiles.insert(0, profile);
+    write_atomic(&data_dir().join("profiles.json"), &serde_json::to_vec(&profiles).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+pub fn remove_active_profile() -> Result<(), String> {
+    let mut remaining = profiles()?;
+    if !remaining.is_empty() { remaining.remove(0); }
+    write_atomic(&data_dir().join("profiles.json"), &serde_json::to_vec(&remaining).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
 pub fn load_node_config() -> qzoj_proto::nodes::NodeConfig {
+    use qzoj_proto::nodes::NodeConfig;
+    load_active_profile().map(|p| NodeConfig { nodes: p.signals, parallel: matches!(p.policy, SelectionPolicy::Automatic) })
+        .unwrap_or_else(|_| NodeConfig { nodes: Vec::new(), parallel: false })
+}
+
+fn legacy_node_config() -> qzoj_proto::nodes::NodeConfig {
     use qzoj_proto::nodes::NodeConfig;
     if let Ok(text) = std::fs::read_to_string(data_dir().join("signal_nodes.txt")) {
         let mut lines = text.lines();
         let parallel = lines.next() == Some("parallel");
         return NodeConfig { nodes: lines.map(str::to_owned).collect(), parallel };
     }
-    NodeConfig::single(load_server_addr().unwrap_or_else(|| crate::net::DEFAULT_SIGNAL.into()))
+    NodeConfig { nodes: load_server_addr().into_iter().collect(), parallel: false }
 }
 
 pub fn save_node_config(config: &qzoj_proto::nodes::NodeConfig) -> std::io::Result<()> {
     let valid = config.validated().map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    std::fs::create_dir_all(data_dir())?;
-    let mode = if valid.parallel { "parallel" } else { "ordered" };
-    std::fs::write(data_dir().join("signal_nodes.txt"), format!("{mode}\n{}", valid.nodes.join("\n")))
+    let mut profile = load_active_profile().or_else(|_| NodeProfile::from_legacy("我的配置", &valid)).map_err(std::io::Error::other)?;
+    if matches!(profile.policy, SelectionPolicy::Automatic | SelectionPolicy::Ordered) {
+        profile.policy = if valid.parallel { SelectionPolicy::Automatic } else { SelectionPolicy::Ordered };
+    }
+    profile.signals = valid.nodes;
+    activate_profile(&profile).map_err(std::io::Error::other)
 }
 
 /// 启动时读最近连接：最多 50 条，按时间倒序（写的时候就是倒序）
@@ -350,30 +406,86 @@ pub fn save_lock_flag(name: &str, on: bool) {
 
 fn whitelist_path() -> PathBuf { data_dir().join("whitelist.txt") }
 
-pub fn is_trusted(id: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(whitelist_path()) else { return false };
-    text.lines().any(|l| l.trim() == id)
+use qzoj_proto::permissions::HostPermissions;
+
+type TrustRecord = (HostPermissions, Option<[u8; 32]>);
+
+fn trust_list() -> std::collections::BTreeMap<String, TrustRecord> {
+    let text = std::fs::read_to_string(whitelist_path()).unwrap_or_default();
+    text.lines().filter_map(|line| {
+        let (id, grants) = match line.split_once('\t') {
+            Some((id, json)) => (id, serde_json::from_str(json).ok()?),
+            None => (line.trim(), (HostPermissions::default(), None)),
+        };
+        valid_trust_id(id).then(|| (id.to_owned(), grants))
+    }).collect()
 }
 
-pub fn add_trusted(id: &str) {
-    if id.is_empty() || is_trusted(id) { return; }
-    let mut list: Vec<String> = std::fs::read_to_string(whitelist_path())
-        .unwrap_or_default().lines().map(|s| s.to_string()).collect();
-    list.push(id.to_string());
-    let _ = std::fs::create_dir_all(data_dir());
-    let _ = std::fs::write(whitelist_path(), list.join("\n") + "\n");
+fn valid_trust_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub fn remove_trusted(id: &str) {
-    let Ok(text) = std::fs::read_to_string(whitelist_path()) else { return };
-    let list: Vec<&str> = text.lines().filter(|l| l.trim() != id).collect();
-    let _ = std::fs::write(whitelist_path(), list.join("\n") + "\n");
+pub fn trusted_permissions(id: &str) -> Option<HostPermissions> { trust_list().get(id).map(|r| r.0) }
+pub fn device_key(id: &str) -> Option<[u8; 32]> { trust_list().get(id)?.1 }
+pub fn trusted_devices() -> Vec<(String, HostPermissions, bool)> {
+    trust_list().into_iter().map(|(id, (permissions, key))| (id, permissions, key.is_some())).collect()
 }
 
-pub fn trusted_devices() -> Vec<String> {
-    std::fs::read_to_string(whitelist_path())
-        .unwrap_or_default().lines().map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty()).collect()
+pub fn set_trust(id: &str, permissions: Option<HostPermissions>) -> std::io::Result<()> {
+    let key = device_key(id);
+    write_trust(id, permissions.map(|p| (p, key)))
+}
+
+pub fn enroll_device_key(id: &str, key: [u8; 32]) -> std::io::Result<()> {
+    let permissions = trusted_permissions(id).ok_or(std::io::ErrorKind::NotFound)?;
+    write_trust(id, Some((permissions, Some(key))))
+}
+
+fn write_trust(id: &str, permissions: Option<TrustRecord>) -> std::io::Result<()> {
+    if !valid_trust_id(id) { return Err(std::io::ErrorKind::InvalidInput.into()); }
+    let mut list = trust_list();
+    match permissions {
+        Some(p) => { list.insert(id.to_owned(), p); }
+        None => { list.remove(id); }
+    }
+    let mut text = String::new();
+    for (id, p) in list {
+        text.push_str(&format!("{}\t{}\n", id, serde_json::to_string(&p)?));
+    }
+    write_atomic(&whitelist_path(), text.as_bytes())
+}
+
+#[cfg(test)]
+mod trust_regression {
+    use super::*;
+
+    #[test]
+    fn permission_gate_persisted_pairing_and_revocation() {
+        const CHILD: &str = "QZ_TRUST_TEST_DIR";
+        if std::env::var_os(CHILD).is_none() {
+            let data = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "store::trust_regression::permission_gate_persisted_pairing_and_revocation"])
+                .env(CHILD, data.path()).env("LOCALAPPDATA", data.path())
+                .env("XDG_DATA_HOME", data.path()).env("HOME", data.path()).status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        std::fs::create_dir_all(data_dir()).unwrap();
+        std::fs::write(whitelist_path(), "123456789\n").unwrap();
+        assert_eq!(trusted_permissions("123456789"), Some(HostPermissions::default()));
+        assert_eq!(device_key("123456789"), None);
+        let allowed = HostPermissions { files: true, ..Default::default() };
+        set_trust("123456789", Some(allowed)).unwrap();
+        enroll_device_key("123456789", [7; 32]).unwrap();
+        assert_eq!(device_key("123456789"), Some([7; 32]));
+        assert_eq!(trusted_permissions("123456789"), Some(allowed));
+        assert_eq!(trusted_permissions("987654321"), None);
+        set_trust("123456789", None).unwrap();
+        assert_eq!(trusted_permissions("123456789"), None);
+        assert_eq!(device_key("123456789"), None);
+        assert!(enroll_device_key("123456789", [7; 32]).is_err());
+    }
 }
 
 /* ---------------- 审计日志（本地，不上传） ---------------- */

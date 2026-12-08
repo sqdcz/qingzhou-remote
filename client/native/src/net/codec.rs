@@ -14,7 +14,12 @@ const FULL_FRAME_RATIO: f32 = 0.55;
 /// 而且主控端要逐块解码贴图
 const MAX_RECTS: usize = 4;
 
+#[path = "adaptive_video.rs"]
+mod adaptive_video;
+use adaptive_video::AdaptiveVideo;
+
 pub struct Encoder {
+    adaptive: Option<AdaptiveVideo>,
     /// 上一帧 RGBA，用来做差分与"完全没变就不发"的判断
     prev: Option<RawFrame>,
     seq: u32,
@@ -32,7 +37,25 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn with_codec(codec: u8, quality: u8) -> Self {
-        Self { prev: None, seq: 0, quality, codec, fps: 30, custom: None, h264: None }
+        Self { adaptive: None, prev: None, seq: 0, quality, codec, fps: 30, custom: None, h264: None }
+    }
+
+    pub fn disable_adaptation(&mut self) { self.adaptive = None; }
+
+    pub fn set_video_mode(&mut self, mode: u8) {
+        if let Some((edge, kbps)) = self.custom {
+            self.adaptive = AdaptiveVideo::new(mode, edge, kbps, self.fps);
+        }
+    }
+
+    pub fn observe_backpressure(&mut self, blocked: bool, now: std::time::Instant) -> bool {
+        if let Some((edge, kbps, fps)) = self.adaptive.as_mut().and_then(|a| a.observe(blocked, now)) {
+            self.custom = Some((edge, kbps));
+            self.fps = fps;
+            self.reset();
+            return true;
+        }
+        false
     }
 
     /// 尺寸变了就扔掉参考帧，下次一定发关键帧
@@ -381,6 +404,7 @@ struct H264Enc {
     /// RGBA → RGB 的复用缓冲，别每帧都分配几兆
     rgb: Vec<u8>,
     yuv: openh264::formats::YUVBuffer,
+    configured_quality: bool,
 }
 
 impl H264Enc {
@@ -405,6 +429,7 @@ impl H264Enc {
             bitrate,
             rgb: vec![0u8; w * h * 3],
             yuv: openh264::formats::YUVBuffer::new(w, h),
+            configured_quality: false,
         })
     }
 
@@ -431,7 +456,26 @@ impl H264Enc {
             self.enc.force_intra_frame();
         }
         let bs = self.enc.encode(&self.yuv).map_err(|e| format!("编码失败：{e}"))?;
-        Ok(bs.to_vec())
+        let bytes = bs.to_vec();
+        // OpenH264 initializes its encoder lazily on the first frame. Preserve all
+        // negotiated limits while changing its search complexity for subsequent frames.
+        if !self.configured_quality {
+            use openh264_sys2::{SEncParamExt, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT};
+            let mut params = SEncParamExt::default();
+            let api = unsafe { self.enc.raw_api() };
+            let read = unsafe { api.get_option(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, (&mut params as *mut SEncParamExt).cast()) };
+            let complexity = self.quality.min(2) as _;
+            if read != 0 {
+                crate::app::log_line("无法读取 H.264 编码参数，沿用编码器默认质量");
+            } else if params.iComplexityMode != complexity {
+                params.iComplexityMode = complexity;
+                if unsafe { api.set_option(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, (&mut params as *mut SEncParamExt).cast()) } != 0 {
+                    crate::app::log_line("无法调整 H.264 编码质量，沿用当前编码参数");
+                }
+            }
+            self.configured_quality = true;
+        }
+        Ok(bytes)
     }
 }
 

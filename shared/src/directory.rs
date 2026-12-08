@@ -33,7 +33,7 @@ pub fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-fn validate_endpoints(addresses: &mut [String], maximum: usize) -> Result<(), String> {
+pub(crate) fn validate_endpoints(addresses: &mut [String], maximum: usize) -> Result<(), String> {
     if addresses.len() > maximum {
         return Err("节点清单超过数量限制".into());
     }

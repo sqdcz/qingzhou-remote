@@ -30,6 +30,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(35);
 const PERSIST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct Peer {
+    id: String,
     pub tx: mpsc::UnboundedSender<Vec<u8>>,
     pub public: String,
     relay: String,
@@ -51,13 +52,15 @@ pub struct Signal {
     /// 后续做"单账号最多 3 路并发"时要用到
     live: Mutex<HashMap<SessionId, LiveSession>>,
     /// 已发起但还没应答的会话：session -> (发起方, 被控方)
-    pending: Mutex<HashMap<SessionId, (String, String, Instant)>>,
+    pending: Mutex<HashMap<SessionId, (Arc<Peer>, Arc<Peer>, Instant)>>,
 }
 
 #[allow(dead_code)]
 struct LiveSession {
     from: String,
     to: String,
+    peers: [Arc<Peer>; 2],
+    resumed: bool,
     transport: String,
     started: Instant,
     survey: Option<Arc<RelaySurvey>>,
@@ -274,6 +277,7 @@ impl Signal {
         // 起写队列
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let peer = Arc::new(Peer {
+            id: id.clone(),
             tx,
             public: public.clone(),
             relay,
@@ -350,6 +354,8 @@ impl Signal {
             }
             current
         };
+        this.pending.lock().unwrap().retain(|_, (a, b, _)| !Arc::ptr_eq(a, &peer) && !Arc::ptr_eq(b, &peer));
+        this.live.lock().unwrap().retain(|_, s| !s.peers.iter().any(|p| Arc::ptr_eq(p, &peer)));
         if removed && this.presence.is_none() {
             db::set_offline(&this.db, &id);
         }
@@ -445,17 +451,25 @@ impl Signal {
 
             Kind::Connect => {
                 let req: ConnectReq = decode(&payload)?;
-                self.handle_connect(from, req)?;
+                self.handle_connect(from, peer, req)?;
             }
 
             Kind::Answer => {
                 let ans: Answer = decode(&payload)?;
-                self.handle_answer(from, ans)?;
+                self.handle_answer(from, peer, ans)?;
             }
 
+            Kind::ResumeRelayRequest | Kind::PinnedRelayRequest => {
+                let req: PinnedRelayRequest = decode(&payload)?;
+                self.pinned_relay(from, peer, req, kind == Kind::ResumeRelayRequest).await;
+            }
             Kind::RelayRequest => {
-                let req: RelayRequest = decode(&payload)?;
-                self.grant_relay(from, peer, req);
+                if let Ok(preferred) = decode::<PinnedRelayRequest>(&payload) {
+                    self.pinned_relay(from, peer, preferred, false).await;
+                } else {
+                    let req: RelayRequest = decode(&payload)?;
+                    self.grant_relay(from, peer, req);
+                }
             }
 
             Kind::RelayProbeReport if payload.len() <= 2048 && peer.supports_relay_probe => {
@@ -490,7 +504,7 @@ impl Signal {
         Ok(())
     }
 
-    fn handle_connect(&self, from: &str, req: ConnectReq) -> Result<(), String> {
+    fn handle_connect(&self, from: &str, original: &Arc<Peer>, req: ConnectReq) -> Result<(), String> {
         if req.target == from {
             let back = AnswerBack {
                 session: req.session,
@@ -518,7 +532,7 @@ impl Signal {
             return Ok(());
         };
 
-        let source = self.peers.lock().unwrap().get(from).cloned()
+        let source = self.peers.lock().unwrap().get(from).filter(|p| Arc::ptr_eq(p, original)).cloned()
             .ok_or_else(|| "连接发起方已离线".to_string())?;
         let from_public = Some(source.public.clone());
 
@@ -529,7 +543,7 @@ impl Signal {
             if pending.contains_key(&req.session) || self.live.lock().unwrap().contains_key(&req.session) {
                 return Err("会话编号已使用".into());
             }
-            pending.insert(req.session, (from.to_string(), req.target.clone(), Instant::now()));
+            pending.insert(req.session, (source.clone(), target.clone(), Instant::now()));
         }
 
         // 排查"连不上"时最需要这一行。只打长度不打内容——密码不能进日志。
@@ -556,10 +570,11 @@ impl Signal {
         Ok(())
     }
 
-    fn handle_answer(&self, from: &str, ans: Answer) -> Result<(), String> {
+    fn handle_answer(&self, from: &str, original: &Arc<Peer>, ans: Answer) -> Result<(), String> {
         let pair = {
             let mut pending = self.pending.lock().unwrap();
-            if pending.get(&ans.session).is_some_and(|(_, target, _)| target != from) {
+            let peers = self.peers.lock().unwrap();
+            if pending.get(&ans.session).is_some_and(|(_, target, _)| !Arc::ptr_eq(original, target) || !peers.get(from).is_some_and(|p| Arc::ptr_eq(p, target))) {
                 return Err(format!("会话 {} 的应答方不符", ans.session));
             }
             pending.remove(&ans.session)
@@ -571,17 +586,19 @@ impl Signal {
             Some((caller, target, at)) if at.elapsed() < RELAY_GRANT_WINDOW => (caller, target),
             _ => return Err(format!("会话 {} 不在等待应答状态", ans.session)),
         };
-        if callee != from {
+        let initiator_peer = initiator;
+        let initiator = initiator_peer.id.clone();
+        if callee.id != from {
             return Err(format!("会话 {} 的应答方不符", ans.session));
         }
 
         let (peer, host, from_name, from_platform, public) = {
             let peers = self.peers.lock().unwrap();
-            let Some(init) = peers.get(&initiator) else {
+            let Some(init) = peers.get(&initiator).filter(|p| Arc::ptr_eq(p, &initiator_peer)) else {
                 log::warn(&format!("会话 {} 的发起方 {initiator} 已离线", ans.session));
                 return Ok(());
             };
-            let callee_peer = peers.get(from);
+            let callee_peer = peers.get(from).filter(|p| Arc::ptr_eq(p, &callee));
             (
                 init.clone(),
                 callee_peer.cloned(),
@@ -615,16 +632,19 @@ impl Signal {
             peer_platform: from_platform,
             candidates: if accept { candidates } else { Vec::new() },
         };
-        let survey = host.filter(|host| accept && host.supports_relay_probe && peer.supports_relay_probe)
+        let Some(host) = host else { return Ok(()) };
+        let survey = Some(host.clone()).filter(|host| accept && host.supports_relay_probe && peer.supports_relay_probe)
             .map(|host| Arc::new(RelaySurvey::new(peer.clone(), host, self.relay_probe_sample())));
         if accept {
             let mut live = self.live.lock().unwrap();
-            live.retain(|_, session| session.started.elapsed() < RELAY_GRANT_WINDOW);
+            live.retain(|_, s| s.from != initiator || s.to != from);
             live.insert(
                 ans.session,
                 LiveSession {
                     from: initiator.clone(),
                     to: from.to_string(),
+                    peers: [peer.clone(), host],
+                    resumed: false,
                     transport: "pending".into(),
                     started: Instant::now(),
                     survey: survey.clone(),
@@ -658,23 +678,62 @@ impl Signal {
         (start..start + MAX_RELAY_PROBE_CANDIDATES).map(|index| index % count).collect()
     }
 
+    async fn pinned_relay(&self, from: &str, caller: &Arc<Peer>, req: PinnedRelayRequest, resume: bool) {
+        let host = self.live.lock().unwrap().get_mut(&req.session).filter(|s|
+            s.from == from && s.to == req.target && Arc::ptr_eq(caller, &s.peers[0]) && !s.resumed
+                && (resume || s.started.elapsed() < RELAY_GRANT_WINDOW)).map(|s| {
+                    s.resumed = resume;
+                    s.peers[1].clone()
+                });
+        let Some(host) = host else { Self::reject_relay(caller, req.session); return };
+        let (pair_id, context) = if resume {
+            let nonce = qzoj_proto::crypto::random_secret();
+            (u64::from_be_bytes(nonce[..8].try_into().unwrap()), format!("resume-v1:{}", hex::encode(nonce)))
+        } else { (req.session, String::new()) };
+        let same_endpoint = |addr: &str| qzoj_proto::endpoint::parse(addr, None)
+            .zip(qzoj_proto::endpoint::parse(&req.relay, None))
+            .is_some_and(|((a, x), (b, y))| x == y && a.eq_ignore_ascii_case(&b));
+        let tokens = if (resume && req.relay.is_empty()) || same_endpoint(&caller.relay) {
+            let token = crate::make_relay_token(&self.cfg.secret, pair_id);
+            Some((host.relay.clone(), [token.clone(), token]))
+        } else if let Some(relay) = self.community_relays.iter().find(|r| same_endpoint(&r.offer.addr)) {
+            tokio::time::timeout(RELAY_ADMISSION_TIMEOUT, relay.reserve(pair_id)).await.ok().flatten()
+                .map(|tokens| (relay.offer.addr.clone(), tokens))
+        } else { None };
+        let peers = self.peers.lock().unwrap();
+        if !peers.get(from).is_some_and(|p| Arc::ptr_eq(p, caller)) || !peers.get(&req.target).is_some_and(|p| Arc::ptr_eq(p, &host)) {
+            Self::reject_relay(caller, req.session);
+        } else if let Some((host_addr, [a,b])) = tokens {
+            let caller_addr = if req.relay.is_empty() { &caller.relay } else { &req.relay };
+            for (peer, addr, token, as_host) in [(caller, caller_addr, a, false), (&host, &host_addr, b, true)] {
+                let grant = RelayGrant {session:req.session, ok:true, reason:context.clone(), relay:addr.clone(), token, as_host};
+                let _ = peer.tx.send(encode_msg(Kind::RelayGrant, &grant));
+            }
+        } else {
+            let grant = RelayGrant {session:req.session, ok:false, reason:"指定中继未登记或拒绝配对".into(), relay:String::new(), token:String::new(), as_host:false};
+            let _ = caller.tx.send(encode_msg(Kind::RelayGrant, &grant));
+        }
+    }
+
     fn grant_relay(self: &Arc<Self>, from: &str, peer: &Arc<Peer>, req: RelayRequest) {
         let survey = {
             let live = self.live.lock().unwrap();
             live.get(&req.session).filter(|session| {
                 session.from == from && session.to == req.target && session.started.elapsed() < RELAY_GRANT_WINDOW
-            }).map(|session| session.survey.clone())
+                    && !session.resumed && Arc::ptr_eq(peer, &session.peers[0])
+            }).map(|session| (session.survey.clone(), session.peers[1].clone()))
         };
         match survey {
-            Some(Some(survey)) if Arc::ptr_eq(peer, &survey.peers[0]) => {
+            Some((Some(survey), _)) if Arc::ptr_eq(peer, &survey.peers[0]) => {
                 if survey.start_routing() {
                     let signal = self.clone();
                     let from = from.to_owned();
                     tokio::spawn(async move { signal.route_relay(from, req, survey).await });
                 }
             }
-            Some(None) => {
+            Some((None, host_peer)) => {
                 let peers = self.peers.lock().unwrap();
+                if !peers.get(from).is_some_and(|p| Arc::ptr_eq(p, peer)) || !peers.get(&req.target).is_some_and(|p| Arc::ptr_eq(p, &host_peer)) { Self::reject_relay(peer, req.session); return; }
                 let token = crate::make_relay_token(&self.cfg.secret, req.session);
                 for (id, host) in [(from, false), (req.target.as_str(), true)] {
                     if let Some(peer) = peers.get(id) {
@@ -759,6 +818,7 @@ mod reconnect_tests {
         ]).unwrap();
         let candidates = community::parse_candidates(&candidate_file).unwrap();
         let peer = || Arc::new(Peer {
+            id: String::new(),
             tx: mpsc::unbounded_channel().0,
             public: String::new(),
             relay: String::new(),

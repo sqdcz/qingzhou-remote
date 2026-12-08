@@ -43,12 +43,13 @@ pub struct Canvas {
    被控端
    ========================================================================== */
 
+use qzoj_proto::permissions::HostPermissions;
+
 pub struct Host {
+    pub(crate) peer_closed: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     /// 发件箱（文件传输用）
     outbox: super::transport::Outbox,
-    /// 收到的输入直接写队列，注入线程消费，不阻塞收包
-    inputs: Sender<InputKind>,
     /// 让 UI 知道被控端有没有崩
     status: Arc<Mutex<String>>,
     pub screen: (u32, u32),
@@ -82,8 +83,9 @@ impl Host {
     /// 起一个被控端会话
     ///
     /// `quality` 0/1/2；`on_denied` 在上层已经校验过密码，这里只负责跑
-    pub fn start(conn: Conn, quality: u8, codec: u8, stop: Arc<AtomicBool>) -> Host {
+    pub fn start(conn: Conn, quality: u8, codec: u8, stop: Arc<AtomicBool>, permissions: HostPermissions) -> Host {
         let outbox = conn.outbox();
+        let _ = outbox.send_raw(Kind::Control, &serialize(&Control::HostPermissions(permissions)));
         let mut cap0 = platform::capturer();
         let screen = cap0.size();
         let backend = (cap0.backend().to_string(), platform::injector().backend().to_string());
@@ -131,12 +133,14 @@ impl Host {
         // ---- 采集 + 发送线程 ----
         let out = conn.outbox();
         let (other_tx, other_rx) = mpsc::channel();
+        let peer_closed = Arc::new(AtomicBool::new(false));
         {
             let recv_stop = stop.clone();
             let geometry = geometry.clone();
             let inputs = in_tx.clone();
+            let closed = peer_closed.clone();
             let receiver = thread::Builder::new().name("qz-host-recv".into()).spawn(move || {
-                route_host_packets(conn, &recv_stop, &geometry, &inputs, &other_tx);
+                if route_host_packets(conn, permissions, &recv_stop, &geometry, &inputs, &other_tx) { closed.store(true, Ordering::Release); }
                 recv_stop.store(true, Ordering::Relaxed);
             });
             if let Err(e) = receiver {
@@ -178,6 +182,7 @@ impl Host {
                         }
                         let was_key_requested = force_key;
                         for (kind, payload) in batch {
+                            if stop.load(Ordering::Acquire) { break; }
                             if kind == Kind::Control && payload == subscribe {
                                 if cap.cursor_embedded() && cap.separate_cursor() {
                                     enc.reset();
@@ -210,7 +215,9 @@ impl Host {
                         }
                         next = now + frame_gap;
                         // Skip before capture so codec references always match what was sent.
-                        if out.capture_backpressured() { continue; }
+                        let blocked = out.capture_backpressured();
+                        force_key |= enc.observe_backpressure(blocked, now);
+                        if blocked { continue; }
 
                         let (frame, origin) = match cap.grab() {
                             Ok(f) => match sec {
@@ -267,7 +274,7 @@ impl Host {
         }
 
         // ---- 剪贴板轮询线程：本机变了就发给对端 ----
-        {
+        if permissions.clipboard {
             let stop = stop.clone();
             let out = clip_out;
             thread::Builder::new()
@@ -276,6 +283,7 @@ impl Host {
                     let mut last = crate::clipboard::get();
                     while !stop.load(Ordering::Relaxed) {
                         thread::sleep(Duration::from_millis(600));
+                        if stop.load(Ordering::Acquire) { break; }
                         let cur = crate::clipboard::get();
                         if cur != last && !cur.is_empty() {
                             last = cur.clone();
@@ -288,9 +296,9 @@ impl Host {
         }
 
         Host {
+            peer_closed,
             stop,
             outbox,
-            inputs: in_tx,
             status,
             screen,
             backend,
@@ -304,9 +312,6 @@ impl Host {
         self.outbox.clone()
     }
 
-    pub fn push_input(&self, ev: InputKind) {
-        let _ = self.inputs.send(ev);
-    }
 
     pub fn last_error(&self) -> String {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
@@ -326,7 +331,7 @@ impl Host {
             }
         }
         if let Ok(mut m) = self.tunnels.lock() {
-            m.clear();
+            for (_, socket) in m.drain() { let _ = socket.shutdown(std::net::Shutdown::Both); }
         }
     }
 
@@ -344,12 +349,17 @@ impl Host {
 
 fn route_host_packets(
     mut conn: Conn,
-    stop: &AtomicBool,
+    permissions: HostPermissions,
+    stop: &Arc<AtomicBool>,
     geometry: &Mutex<FrameGeometry>,
     inputs: &Sender<InputKind>,
     others: &Sender<(Kind, Vec<u8>)>,
-) {
+) -> bool {
+    let mut peer_closed = false;
+    let stream_out = conn.outbox();
+    let sunshine = permissions.sunshine_stream.then(|| sunshine_stream::Endpoint::new(true, stop.clone(), move |p| stream_out.send_sunshine(p)));
     // A blocked TCP writer must not delay input delivery or a remote disconnect.
+    let deny_out = conn.outbox();
     let (pings, pending) = mpsc::sync_channel::<u64>(1);
     let out = conn.outbox();
     thread::spawn(move || {
@@ -359,6 +369,14 @@ fn route_host_packets(
     });
     while !stop.load(Ordering::Relaxed) && conn.alive() {
         match conn.recv_timeout(Duration::from_millis(120)) {
+            Ok(_) if stop.load(Ordering::Acquire) => break,
+            Ok((Kind::FileOffer, payload)) if !permissions.files => {
+                if let Ok(offer) = decode::<FileOffer>(&payload) {
+                    let _ = deny_out.send(&Msg::FileAck(FileAck { id: offer.id, received: 0, accept: false }));
+                }
+            }
+            Ok((kind, _)) if !permissions.allows(kind) => continue,
+            Ok((Kind::SunshineStream, payload)) => { if let Some(s) = &sunshine { s.receive(payload); } }
             Ok((Kind::Input, payload)) => {
                 if let Ok(mut event) = decode::<InputEvent>(&payload) {
                     if let InputKind::Mouse { x, y, .. } = &mut event.kind {
@@ -369,9 +387,9 @@ fn route_host_packets(
                     if inputs.send(event.kind).is_err() { break; }
                 }
             }
-            Ok((Kind::Bye, _)) => break,
+            Ok((Kind::Bye, _)) => { peer_closed = true; break; }
             Ok((Kind::Control, payload)) => match decode::<Control>(&payload) {
-                Ok(Control::Disconnect) => break,
+                Ok(Control::Disconnect) => { peer_closed = true; break; }
                 Ok(Control::Ping(t)) => { let _ = pings.try_send(t); }
                 Ok(_) => if others.send((Kind::Control, payload)).is_err() { break; },
                 Err(_) => {}
@@ -382,6 +400,7 @@ fn route_host_packets(
         }
     }
     conn.close();
+    peer_closed
 }
 
 /// 被控端：处理一条从主控端发来的报文（输入、控制、文件、终端、转发）。
@@ -408,11 +427,13 @@ fn dispatch_to_host(
                 match c {
                     Control::Keyframe => *force_key = true,
                     Control::Quality(q) => {
+                        enc.disable_adaptation();
                         enc.custom = None;
                         enc.quality = q.min(2);
                         *force_key = true;
                     }
                     Control::VideoPref { quality, fps } => {
+                        enc.disable_adaptation();
                         enc.custom = None;
                         enc.quality = quality.min(2);
                         // 帧率上限放宽到 60：局域网下 60 帧明显更跟手；
@@ -420,9 +441,10 @@ fn dispatch_to_host(
                         enc.fps = fps.clamp(10, 60) as u32;
                         *force_key = true;
                     }
+                    Control::VideoMode(mode) => enc.set_video_mode(mode),
                     Control::VideoCustom { max_edge, bitrate_kbps, fps } => {
+                        enc.disable_adaptation();
                         enc.custom = Some((max_edge.clamp(640, 7680), bitrate_kbps.clamp(500, 100_000)));
-                        enc.quality = 2;
                         enc.fps = u32::from(fps.clamp(10, 60));
                         *force_key = true;
                     }
@@ -443,7 +465,7 @@ fn dispatch_to_host(
                             }
                         ));
                     }
-                    Control::Disconnect | Control::Pong(_) | Control::CursorEmbedded | Control::CursorSubscribe | Control::CursorFeedback(_) => {}
+                    Control::Disconnect | Control::Pong(_) | Control::CursorEmbedded | Control::CursorSubscribe | Control::CursorFeedback(_) | Control::HostPermissions(_) | Control::DeviceChallenge(_) | Control::DeviceProof { .. } => {}
                 }
             }
         }
@@ -569,7 +591,9 @@ fn handle_tunnel(
     match msg {
         TunnelMsg::Open { ch, host, port } => {
             crate::app::log_line(&format!("handle_tunnel Open ch={ch} {host}:{port} allow_lan={allow_lan}"));
-            let res = crate::term::open_tunnel(&host, port, allow_lan);
+            let res = if matches!(port, 47984 | 47989 | 47990 | 47998 | 47999 | 48000 | 48002 | 48010) {
+                Err("Sunshine 保留端口无法通过通用端口转发访问".into())
+            } else { crate::term::open_tunnel(&host, port, allow_lan) };
             match res {
                 // 被拒也要回一条 Opened，否则主控端会一直以为"还在连"，
                 // 界面上什么都不显示，用户只能干等
@@ -663,6 +687,9 @@ pub struct ViewerStats {
 }
 
 pub struct Viewer {
+    pub(crate) peer_closed: Arc<AtomicBool>,
+    sunshine: sunshine_stream::Endpoint,
+    host_permissions: Arc<Mutex<Option<HostPermissions>>>,
     stop: Arc<AtomicBool>,
     input_tx: Sender<InputKind>,
     /// 控制指令（画质/关键帧/断开）走这里，与输入事件分开
@@ -684,8 +711,22 @@ pub struct Viewer {
 }
 
 impl Viewer {
+    pub fn start_sunshine_stream_async(&self) -> mpsc::Receiver<Result<(),String>> { self.sunshine.start() }
+    pub fn start_sunshine_stream(&self) -> Result<(),String> {
+        self.start_sunshine_stream_async().recv_timeout(Duration::from_secs(4)).map_err(|_| "串流启动超时或会话结束".to_string())?
+    }
+    pub fn sunshine_starter(&self) -> impl FnOnce() -> Result<(),String> + Send + 'static {
+        let endpoint = self.sunshine.clone();
+        move || endpoint.start().recv_timeout(Duration::from_secs(4)).map_err(|_| "串流启动超时或会话结束".to_string())?
+    }
+
     /// 起一个主控端会话。`conn` 已经建好（P2P 或中继都行）。
+    #[cfg(test)]
     pub fn start(conn: Conn, screen: (u32, u32), codec: u8, stop: Arc<AtomicBool>) -> Viewer {
+        Self::start_for_peer(conn, screen, codec, stop, String::new(), 0)
+    }
+
+    pub fn start_for_peer(conn: Conn, screen: (u32, u32), codec: u8, stop: Arc<AtomicBool>, host_id: String, session: SessionId) -> Viewer {
         let canvas = Arc::new(Mutex::new(Canvas {
             cursor_embedded: false,
             cursor: RemoteCursor::default(),
@@ -699,6 +740,10 @@ impl Viewer {
         }));
         let (in_tx, in_rx) = mpsc::channel::<InputKind>();
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<Control>();
+        let host_permissions = Arc::new(Mutex::new(None::<HostPermissions>));
+        let peer_closed = Arc::new(AtomicBool::new(false));
+        let stream_out = conn.outbox();
+        let sunshine = sunshine_stream::Endpoint::new(false, stop.clone(), move |p| stream_out.send_sunshine(p));
         let (tools_tx, tools_rx) = mpsc::channel::<(Kind, Vec<u8>)>();
         let fps = Arc::new(AtomicU32::new(0));
         let kbps = Arc::new(AtomicU32::new(0));
@@ -737,15 +782,18 @@ impl Viewer {
         {
             let stop = stop.clone();
             let out = out.clone();
+            let grants = host_permissions.clone();
             thread::Builder::new()
                 .name("qz-view-clip".into())
                 .spawn(move || {
-                    let mut last = crate::clipboard::get();
+                    let mut last = None;
                     while !stop.load(Ordering::Relaxed) {
                         thread::sleep(Duration::from_millis(600));
+                        if stop.load(Ordering::Acquire) { break; }
+                        if !grants.lock().unwrap().is_some_and(|p| p.clipboard) { continue; }
                         let cur = crate::clipboard::get();
-                        if cur != last && !cur.is_empty() {
-                            last = cur.clone();
+                        let changed = last.replace(cur.clone()).is_some_and(|old| old != cur);
+                        if changed && !cur.is_empty() {
                             let msg = ClipboardMsg { text: cur };
                             let _ = out.send_raw(Kind::Clipboard, &qzoj_proto::serialize(&msg));
                         }
@@ -783,9 +831,12 @@ impl Viewer {
             let canvas = canvas.clone();
             let stop = stop.clone();
             let kbps = kbps.clone();
+            let stream_rx = sunshine.clone();
             let mut conn = conn;
             let fps = fps.clone();
             let mut video_bytes = 0u64;
+            let grants = host_permissions.clone();
+            let closed = peer_closed.clone();
             let ping_sent_rcv = ping_sent.clone();
             let rtt_rcv = rtt.clone();
             thread::Builder::new()
@@ -804,6 +855,7 @@ impl Viewer {
                             break;
                         }
                         match conn.recv_timeout(Duration::from_millis(50)).ok() {
+                            Some((Kind::SunshineStream, payload)) => stream_rx.receive(payload),
                             Some((Kind::Video, payload)) => {
                                 let Ok(vf) = decode::<VideoFrame>(&payload) else { continue };
                                 video_bytes += vf.data.len() as u64;
@@ -840,13 +892,22 @@ impl Viewer {
                                 got += 1;
                             }
                             Some((Kind::Bye, _)) => {
+                                closed.store(true, Ordering::Release);
                                 stop.store(true, Ordering::Relaxed);
                                 break;
                             }
                             Some((Kind::Control, payload)) => {
                                 let control = decode::<Control>(&payload);
                                 if matches!(control, Ok(Control::Disconnect)) { break; }
-                                if matches!(control, Ok(Control::CursorEmbedded)) {
+                                if let Ok(Control::DeviceChallenge(challenge)) = control {
+                                    let bound = qzoj_proto::crypto::bound_device_challenge(&challenge, &host_id, session);
+                                    if let Ok(proof) = crate::identity::sign_challenge(&bound) {
+                                        let _ = file_out.send_raw(Kind::Control, &serialize(&proof));
+                                        let _ = file_out.send_raw(Kind::Control, &serialize(&Control::CursorSubscribe));
+                                    }
+                                } else if let Ok(Control::HostPermissions(p)) = control {
+                                    *grants.lock().unwrap() = Some(p);
+                                } else if matches!(control, Ok(Control::CursorEmbedded)) {
                                     let mut c = canvas.lock().unwrap();
                                     c.cursor_embedded = true;
                                     c.cursor = RemoteCursor::default();
@@ -934,6 +995,9 @@ impl Viewer {
         }
 
         Viewer {
+            peer_closed,
+            sunshine,
+            host_permissions,
             stop,
             input_tx: in_tx,
             control_tx: ctrl_tx,
@@ -953,6 +1017,8 @@ impl Viewer {
     pub fn outbox(&self) -> super::transport::Outbox {
         self.outbox.clone()
     }
+
+    pub fn host_permissions(&self) -> Option<HostPermissions> { *self.host_permissions.lock().unwrap() }
 
     /// 取走积压的终端 / 转发报文（每帧一次，最多 256 条，免得一条慢连接噎住界面）
     pub fn drain_tools(&self) -> Vec<(Kind, Vec<u8>)> {
@@ -1334,6 +1400,44 @@ mod session_e2e_tests {
         (Conn::adopt(c, Path::Lan), Conn::adopt(s, Path::Lan))
     }
 
+    include!("session/sunshine_tests.rs");
+
+    #[test]
+    fn permission_gate_filters_real_encrypted_packets_and_stops_after_revoke() {
+        let (viewer, host) = pair();
+        let key = qzoj_proto::crypto::random_secret();
+        viewer.enable_e2ee(&key, true);
+        host.enable_e2ee(&key, false);
+        let permissions = HostPermissions { clipboard: true, ..Default::default() };
+        let grant = crate::net_task::HostGrant::new(9033, "device".into(), permissions);
+        let worker_stop = grant.stop_flag();
+        let (inputs, input_events) = mpsc::channel();
+        let (tools, tool_events) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let geometry = Mutex::new(FrameGeometry { origin: (0,0), source: (16,16), encoded: (16,16) });
+            route_host_packets(host, permissions, &worker_stop, &geometry, &inputs, &tools);
+        });
+        viewer.send(&Msg::Input(InputEvent { kind: InputKind::Mouse { x: 1, y: 1, action: MouseKind::Move } })).unwrap();
+        viewer.send(&Msg::FileChunk(FileChunk { id: 7, offset: 0, data: vec![1] })).unwrap();
+        viewer.send(&Msg::FileAck(FileAck { id: 7, received: 0, accept: true })).unwrap();
+        viewer.send_raw(Kind::Terminal, &serialize(&TerminalMsg::Open { cols: 80, rows: 24 })).unwrap();
+        viewer.send_raw(Kind::Tunnel, &serialize(&TunnelMsg::Open { ch: 1, host: "127.0.0.1".into(), port: 80 })).unwrap();
+        viewer.send(&Msg::FileOffer(FileOffer { id: 7, name: "declined.txt".into(), size: 10 })).unwrap();
+        let (kind, payload) = viewer.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(kind, Kind::FileAck);
+        let denied = decode::<FileAck>(&payload).unwrap();
+        assert_eq!(denied.id, 7);
+        assert!(!denied.accept);
+        let permitted = serialize(&ClipboardMsg { text: "clipboard fixture".into() });
+        viewer.send_raw(Kind::Clipboard, &permitted).unwrap();
+        assert_eq!(tool_events.recv_timeout(Duration::from_secs(3)).unwrap(), (Kind::Clipboard, permitted.clone()));
+        assert!(input_events.try_recv().is_err());
+        grant.revoke_device("device");
+        let _ = viewer.send_raw(Kind::Clipboard, &permitted);
+        worker.join().unwrap();
+        assert!(tool_events.try_recv().is_err());
+    }
+
     #[test]
     fn authorized_session_survives_without_window_frames() {
         use crate::net_task::{Active, NetTask};
@@ -1350,7 +1454,7 @@ mod session_e2e_tests {
                 host.send_raw(Kind::Video, &serialize(&part)).unwrap();
             }
             let geometry = Mutex::new(FrameGeometry { origin: (0, 0), source: screen, encoded: screen });
-            route_host_packets(host, &AtomicBool::new(false), &geometry, &inputs, &controls);
+            route_host_packets(host, HostPermissions { input: true, ..Default::default() }, &Arc::new(AtomicBool::new(false)), &geometry, &inputs, &controls);
         });
         let (w, h, codec) = handshake_viewer(&mut client, 31, "loopback", "fixture", CODEC_JPEG, timeout).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1383,6 +1487,9 @@ mod session_e2e_tests {
         let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         peer.set_nodelay(true).unwrap();
         let host = Conn::adopt(listener.accept().unwrap().0, Path::Lan);
+        let key = [0x72; 32];
+        host.enable_e2ee(&key, false);
+        let mut cipher = qzoj_proto::crypto::Cipher::new(&key, true);
         let out = host.outbox();
         let stop = Arc::new(AtomicBool::new(false));
         let (inputs, events) = mpsc::channel();
@@ -1391,7 +1498,7 @@ mod session_e2e_tests {
         let worker = thread::spawn(move || {
             let screen = (1920, 1080);
             let geometry = Mutex::new(FrameGeometry { origin: (0, 0), source: screen, encoded: screen });
-            route_host_packets(host, &worker_stop, &geometry, &inputs, &others);
+            route_host_packets(host, HostPermissions { input: true, ..Default::default() }, &worker_stop, &geometry, &inputs, &others);
         });
         // No peer reads: saturate the actual TCP send buffer before sending the drag.
         let video = vec![0; 128 * 1024];
@@ -1414,7 +1521,8 @@ mod session_e2e_tests {
                 241 => MouseKind::Up(MouseButton::Left),
                 _ => MouseKind::Move,
             };
-            let packet = Msg::Input(InputEvent { kind: InputKind::Mouse { x, y: 10, action } }).encode().unwrap();
+            let payload = serialize(&InputEvent { kind: InputKind::Mouse { x, y: 10, action } });
+            let packet = qzoj_proto::encode(Kind::Input, &cipher.encrypt(&payload));
             let start = Instant::now();
             peer.write_all(&packet).unwrap();
             let event = events.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -1472,6 +1580,9 @@ mod session_e2e_tests {
     #[test]
     fn cursor_feedback_moves_hides_and_changes_shape_without_video() {
         let (conn, host) = pair();
+        let key = crypto::random_secret();
+        conn.enable_e2ee(&key, true);
+        host.enable_e2ee(&key, false);
         let stop = Arc::new(AtomicBool::new(false));
         let viewer = Viewer::start(conn, (64, 48), CODEC_JPEG, stop.clone());
         let (kind, payload) = host.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -1555,7 +1666,7 @@ mod session_e2e_tests {
             let _ = handshake_host(&mut host_conn, Some(sid), pwd, screen, Duration::from_secs(3));
             // 握手函数的 Conn 交出去后必须继续留在 Host 手里，否则连接会被关掉
             let stop = Arc::new(AtomicBool::new(false));
-            let host = Host::start(host_conn, 1, codec, stop.clone());
+            let host = Host::start(host_conn, 1, codec, stop.clone(), HostPermissions::default());
             std::thread::sleep(Duration::from_secs(12));
             host.shutdown();
         });

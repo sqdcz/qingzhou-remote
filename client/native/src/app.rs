@@ -93,12 +93,7 @@ pub enum IdentityMode {
 #[derive(Clone, Copy)]
 pub struct Toggles {
     pub follow_system: bool,
-    pub adaptive: bool,
-    pub hwcodec: bool,
-    pub confirm: bool,
-    pub e2ee: bool,
     pub privacy: bool,
-    pub force_relay: bool,
     pub fullscreen: bool,
 }
 
@@ -106,12 +101,7 @@ impl Default for Toggles {
     fn default() -> Self {
         Self {
             follow_system: false,
-            adaptive: true,
-            hwcodec: true,
-            confirm: true,
-            e2ee: true,
             privacy: false,
-            force_relay: false,
             fullscreen: true,
         }
     }
@@ -137,7 +127,7 @@ impl Default for Status {
         Self {
             online: false,
             rtt: 0,
-            addr: crate::net::DEFAULT_SIGNAL.to_string(),
+            addr: String::new(),
             checking_until: None,
             err: String::new(),
             observed: String::new(),
@@ -202,6 +192,12 @@ pub struct State {
     pub remote_input: String,
     pub toast: Option<(String, Instant)>,
     pub guide_open: bool,
+    pub profiles: crate::profile_ui::Profiles,
+    #[cfg(windows)]
+    pub stream_launch: Option<(Instant, bool, std::sync::mpsc::Receiver<Result<String,String>>)>,
+    pub route_report: String,
+    pub route_report_requested: bool,
+    pub video_device: String,
     pub video_settings: crate::video_settings::VideoSettings,
     pub theme_choice: usize,
     /// 界面缩放倍率（egui zoom_factor），用户可在设置里调
@@ -244,6 +240,9 @@ pub struct State {
     /// 必须放 State 里跨帧保存：放 views 里的局部变量会被每帧重置，
     /// 点了对勾下一帧就没了，等点「接受」时永远是 false，信任存不上。
     pub incoming_trust: bool,
+    pub incoming_permissions: qzoj_proto::permissions::HostPermissions,
+    pub temporary_issued: Instant,
+    pub host_grant: Option<crate::net_task::HostGrant>,
     /// 被控端已接受连接、但数据通道还没建起来时的等待状态。
     /// 这段空档之前界面什么都不显示（弹窗关了、会话还没起），
     /// 用户看着像没事，其实在等直连/中继配对，最长十几秒。
@@ -448,7 +447,13 @@ impl Default for State {
             remote_input: String::new(),
             toast: None,
             guide_open: true,
-            video_settings: Default::default(),
+            profiles: Default::default(),
+            #[cfg(windows)]
+            stream_launch: None,
+            route_report: String::new(),
+            route_report_requested: false,
+            video_device: String::new(),
+            video_settings: crate::video_settings::VideoSettings::load(""),
             theme_choice: 0,
             ui_scale: crate::store::load_ui_scale(),
             minimize_to_tray: crate::store::load_minimize_to_tray(),
@@ -472,6 +477,9 @@ impl Default for State {
             pending_session: 0,
             incoming: None,
             incoming_trust: false,
+            incoming_permissions: Default::default(),
+            temporary_issued: Instant::now(),
+            host_grant: None,
             host_wait: None,
             peers: Vec::new(),
             transfers: Vec::new(),
@@ -824,7 +832,10 @@ impl Desktop {
             crate::app::request_lock(&mut self.st, "设置页");
         }
 
+        if std::mem::take(&mut self.st.route_report_requested) { self.st.route_report = self.net.route_diagnostics(); }
         if std::mem::take(&mut self.st.services.reconnect) {
+            self.st.profiles = Default::default();
+            self.st.services = Default::default();
             self.st.status.err.clear();
             self.st.status.online = false;
             self.net.reconnect_signal(&mut self.st, ctx);
@@ -941,7 +952,7 @@ impl Desktop {
 
         // 用量：60 秒拉一次，后台线程不卡界面
         let need_usage = self.last_usage.map(|t| t.elapsed() >= Duration::from_secs(60)).unwrap_or(true);
-        if need_usage {
+        if need_usage && self.st.status.online && !self.net.signal_addr.is_empty() {
             self.last_usage = Some(Instant::now());
             let id = self.st.id.clone();
             let host = self.net.signal_addr.clone();

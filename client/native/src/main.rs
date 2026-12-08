@@ -16,6 +16,9 @@ mod identity;
 mod net;
 mod net_task;
 mod provider_host;
+mod profile_ui;
+#[cfg(windows)]
+mod moonlight;
 mod platform;
 mod single_instance;
 mod store;

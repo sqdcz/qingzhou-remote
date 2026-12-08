@@ -200,6 +200,7 @@ pub struct Shared {
     pub screen: Mutex<(u32, u32)>,
     /// 对端发来的剪贴板（取走即清空）
     pub clipboard: Mutex<Option<String>>,
+    pub permissions: Mutex<Option<qzoj_proto::permissions::HostPermissions>>,
     /// 会话结束原因（空表示正常）
     pub end_reason: Mutex<String>,
     /// 链路类型
@@ -221,13 +222,21 @@ impl Shared {
             alive: AtomicBool::new(true),
             screen: Mutex::new((0, 0)),
             clipboard: Mutex::new(None),
+            permissions: Mutex::new(None),
             end_reason: Mutex::new(String::new()),
             path: Mutex::new(String::new()),
         }
     }
 }
 
+pub struct DeviceIdentity {
+    pub seed: [u8; 32],
+    pub host_id: String,
+    pub session: SessionId,
+}
+
 pub struct Viewer {
+    sunshine: sunshine_stream::Endpoint,
     pub shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
     input: Sender<InputKind>,
@@ -242,16 +251,24 @@ pub struct Viewer {
 }
 
 impl Viewer {
+    pub fn start_sunshine_stream_async(&self) -> mpsc::Receiver<Result<(),String>> { self.sunshine.start() }
+    pub fn start_sunshine_stream(&self) -> Result<(),String> {
+        self.start_sunshine_stream_async().recv_timeout(Duration::from_secs(4)).map_err(|_| "串流启动超时或会话结束".to_string())?
+    }
+
+
     pub fn cursor_packet(&self, seen: u64) -> Option<Vec<u8>> {
         self.shared.cursor.lock().ok()?.packet(seen)
     }
 
     /// `conn` 已经建好（直连或中继都行）。
     /// `e2ee` 给出「密码, 会话号」就启用端到端加密，必须与被控端一致。
-    pub fn start(conn: Conn, e2ee: Option<(String, SessionId)>, codec: u8, files: Arc<Files>) -> Viewer {
+    pub fn start(conn: Conn, e2ee: Option<(String, SessionId)>, codec: u8, files: Arc<Files>, mut identity: Option<DeviceIdentity>) -> Viewer {
         let shared = Arc::new(Shared::new());
         let stop = Arc::new(AtomicBool::new(false));
         let (in_tx, in_rx) = mpsc::channel::<InputKind>();
+        let stream_out = conn.outbox();
+        let sunshine = sunshine_stream::Endpoint::new(false, stop.clone(), move |p| stream_out.send_sunshine(p));
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<Control>();
 
         let sent = conn.sent.clone();
@@ -346,6 +363,7 @@ impl Viewer {
         {
             let shared = shared.clone();
             let stop = stop.clone();
+            let stream_rx = sunshine.clone();
             let mut conn = conn;
             let recv_bytes = conn.recv.clone();
             let ping_at = ping_at.clone();
@@ -365,6 +383,7 @@ impl Viewer {
                             break;
                         }
                         match conn.try_recv() {
+                            Some((Kind::SunshineStream, payload)) => stream_rx.receive(payload),
                             Some((Kind::Video, payload)) => {
                                 let Ok(vf) = decode::<VideoFrame>(&payload) else { continue };
                                 if vf.screen_w == 0 || vf.screen_h == 0 || vf.screen_w.max(vf.screen_h) > 7680
@@ -405,10 +424,21 @@ impl Viewer {
                             Some((Kind::Control, payload)) => {
                                 let control = decode::<Control>(&payload);
                                 if matches!(control, Ok(Control::CursorEmbedded)) { embedded_cursor = true; }
-                                if let Ok(Control::CursorFeedback(c)) = control {
+                                if let Ok(Control::DeviceChallenge(challenge)) = control {
+                                    if conn.is_encrypted() {
+                                        if let Some(identity) = identity.take() {
+                                            let bound = crypto::bound_device_challenge(&challenge, &identity.host_id, identity.session);
+                                            let proof = crypto::sign_device_challenge(&identity.seed, &bound);
+                                            let _ = file_out.send_raw(Kind::Control, &serialize(&proof));
+                                            let _ = file_out.send_raw(Kind::Control, &serialize(&Control::CursorSubscribe));
+                                        }
+                                    }
+                                } else if let Ok(Control::CursorFeedback(c)) = control {
                                     let frame = shared.frames.load(Ordering::Relaxed) as u32;
                                     shared.cursor.lock().unwrap().update(c, frame);
                                     embedded_cursor = false;
+                                } else if let Ok(Control::HostPermissions(grants)) = control {
+                                    *shared.permissions.lock().unwrap() = Some(grants);
                                 } else if let Ok(Control::Pong(t)) = control {
                                     if ping_at.load(Ordering::Relaxed) == t {
                                         let d = now_ms().saturating_sub(t);
@@ -463,6 +493,7 @@ impl Viewer {
         }
 
         Viewer {
+            sunshine,
             shared,
             stop,
             input: in_tx,
@@ -522,9 +553,48 @@ impl Viewer {
 
 impl Drop for Viewer {
     fn drop(&mut self) {
-        // 礼貌告别：让被控端立刻知道人走了，不用等 TCP 超时
-        let _ = self.ctrl.send(Control::Disconnect);
+        // Explicit disconnect sends Bye in Core. A transport replacement keeps the original grant.
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod device_identity_tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn encrypted_viewer_proves_its_installation_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let viewer_tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (host_tcp, _) = listener.accept().unwrap();
+        let viewer_conn = Conn::adopt(viewer_tcp, Path::Lan);
+        let host_conn = Conn::adopt(host_tcp, Path::Lan);
+        let transport_key = [51; 32];
+        viewer_conn.enable_e2ee(&transport_key, true);
+        host_conn.enable_e2ee(&transport_key, false);
+        let files = Files::new(std::env::temp_dir(), Default::default());
+        let seed = [42; 32];
+        let host_id = "123456789";
+        let session = 73;
+        let _viewer = Viewer::start(viewer_conn, None, CODEC_JPEG, files, Some(DeviceIdentity {
+            seed, host_id: host_id.into(), session,
+        }));
+        let challenge = [17; 32];
+        host_conn.send_raw(Kind::Control, &serialize(&Control::DeviceChallenge(challenge))).unwrap();
+        let bound = crypto::bound_device_challenge(&challenge, host_id, session);
+        let expected = crypto::verified_device_key(&bound, crypto::sign_device_challenge(&seed, &bound));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (kind, payload) = host_conn.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+            if kind == Kind::Control {
+                if let Ok(proof @ Control::DeviceProof { .. }) = decode::<Control>(&payload) {
+                    assert!(crypto::verified_device_key(&challenge, proof.clone()).is_none());
+                    assert_eq!(crypto::verified_device_key(&bound, proof), expected);
+                    break;
+                }
+            }
+        }
     }
 }
 

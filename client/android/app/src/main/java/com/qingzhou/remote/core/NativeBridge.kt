@@ -19,12 +19,23 @@ object NativeBridge {
     external fun nativeDestroy(h: Long)
 
     /** 连接服务器并保持在线。返回 false 表示参数不合法 */
-    external fun nativeStart(h: Long, server: String, id: String, name: String, filesDir: String): Boolean
+    external fun nativeStart(h: Long, server: String, id: String, name: String, filesDir: String, signingSeed: ByteArray): Boolean
+
+    /** 工作线程调用，探测指定 Sunshine 主机或选择同一主机的可达地址。 */
+    external fun nativeSunshineProbe(host: String): String
+    external fun nativeSunshineDirect(hostsJson: String, policy: String, identity: String): String
+
+    external fun nativeImportProfile(text: String): String
+    external fun nativeSetRoutePolicy(h: Long, lockedSignal: String, forcedRelay: String, automatic: Boolean)
+    external fun nativeRouteDiagnostics(h: Long): String
 
     external fun nativeStop(h: Long)
 
     /** 发起连接，返回会话号（0 = 没发出去） */
     external fun nativeConnect(h: Long, peer: String, pwd: String): Long
+
+    /** 工作线程调用，等待远端确认。空串表示已就绪。 */
+    external fun nativeStartSunshineStream(h: Long): String
 
     external fun nativeDisconnect(h: Long)
 
@@ -48,6 +59,8 @@ object NativeBridge {
 
     /** 画面偏好：画质 0/1/2、目标帧率 10~60 */
     external fun nativeVideoPref(h: Long, quality: Int, fps: Int)
+
+    external fun nativeVideoMode(h: Long, mode: Int)
 
     external fun nativeVideoCustom(h: Long, edge: Int, kbps: Int, fps: Int)
 

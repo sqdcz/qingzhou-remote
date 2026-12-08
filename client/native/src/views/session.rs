@@ -22,6 +22,19 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
     let ctx = ui.ctx().clone();
     let pal = st.pal();
     let hosting = matches!(net.active, Some(Active::Hosting { .. }));
+    #[cfg(windows)]
+    if let Some((started, pair, rx)) = &st.stream_launch {
+        if *started != sess.started { st.stream_launch = None; }
+        else if let Ok(result) = rx.try_recv() {
+            let size = match net.active.as_ref() {
+                Some(Active::Viewing { source_size: (w,h), .. }) if *w > 0 && *h > 0 => Some((*w as u32,*h as u32)),
+                _ => None,
+            };
+            let result = result.and_then(|host| if *pair { crate::moonlight::pair(&host) } else { crate::moonlight::stream_saved(&host, st.video_settings, size) });
+            st.stream_launch = None;
+            st.toast(result.err().unwrap_or_else(|| "已启动 Moonlight".into()));
+        }
+    }
     let mut close = false;
     let mut want_keyframe = false;
     let mut open_term = None;
@@ -45,10 +58,12 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
         if let Some(Active::Viewing { viewer, source_size, .. }) = net.active.as_ref() {
             ui.horizontal_wrapped(|ui| {
                 ui.small(st.video_settings.summary());
+                ui.small(format!("{} fps", st.video_settings.limits().2));
                 ui.separator();
                 if sess.has_image {
                     ui.small(format!("实际 {} × {} · {:.2} Mbps", source_size.0, source_size.1,
                         viewer.video_bitrate_kbps() as f64 / 1000.0));
+                    ui.small(format!("{:.1} 次更新/秒", sess.fps));
                 } else {
                     ui.small("实际：等待首帧");
                 }
@@ -63,8 +78,17 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
         egui::ScrollArea::vertical().show(&mut drawer, |ui| {
             ui.strong("连接信息");
             ui.label(format!("{} · {}", sess.peer, sess.path));
-            ui.small(if st.toggles.e2ee { "端到端加密" } else { "未启用端到端加密" });
+            ui.small("数据通道已加密");
             if let Some(Active::Viewing { viewer, texture, source_size, .. }) = net.active.as_ref() {
+                ui.separator();
+                if let Some(p) = viewer.host_permissions() {
+                    let mut allowed = vec!["观看"];
+                    for (enabled, label) in [(p.input, "键鼠"), (p.clipboard, "剪贴板"), (p.files, "文件"),
+                        (p.terminal, "终端"), (p.port_forward, "端口转发"), (p.sunshine_stream, "Sunshine 串流")] {
+                        if enabled { allowed.push(label); }
+                    }
+                    ui.label(format!("对端授权  {}", allowed.join("、")));
+                } else { ui.small("对端尚未通告权限，旧版主机无逐项授权状态"); }
                 ui.separator();
                 ui.strong("实时统计");
                 if let Some((w, h, frames, keys, age)) = viewer.with_canvas(|c| {
@@ -95,7 +119,22 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
                     Some(ms) => format!("往返延迟  {ms} ms"),
                 });
                 ui.separator();
-                st.video_settings.show(ui);
+                #[cfg(windows)]
+                ui.horizontal_wrapped(|ui| {
+                    for (label, pair) in [("Moonlight 配对", true), ("启动 Moonlight 串流", false)] {
+                        if ui.add_enabled(st.stream_launch.is_none() && st.profiles.streaming().1 != "forced_relay", egui::Button::new(label))
+                            .on_disabled_hover_text(if st.profiles.streaming().1 == "forced_relay" { "Moonlight 无法保证只使用指定中继" } else { "正在选择串流线路" }).clicked() {
+                            let (hosts, mode) = st.profiles.streaming();
+                            let hosts = hosts.to_vec();
+                            let bridge = viewer.sunshine_starter();
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            st.stream_launch = Some((sess.started, pair, rx));
+                            let repaint = ui.ctx().clone();
+                            std::thread::spawn(move || { let _ = tx.send(crate::moonlight::select_target(&hosts, mode, bridge)); repaint.request_repaint(); });
+                        }
+                    }
+                });
+                crate::video_settings::controls(ui, st);
                 ui.separator();
                 want_keyframe = ui.button("刷新画面").clicked();
                 let label = if st.sec_picking { "取消框选" } else if st.secondary.is_some() { "恢复整屏" } else { "框选副屏" };

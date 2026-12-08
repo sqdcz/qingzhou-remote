@@ -26,7 +26,10 @@
 //! `poll()` 里**绝不能阻塞**：它每 16ms 被调一次，一旦卡住界面就掉帧。
 //! 所以「直连尝试」这种会阻塞几秒的动作放到独立线程，结果用 channel 回传。
 
+#[path = "../../native/src/net/route_diagnostics.rs"]
+mod route_diagnostics;
 mod files;
+mod moonlight;
 mod signal;
 mod transport;
 mod viewer;
@@ -154,6 +157,15 @@ const OFFICIAL_SERVER: &str = "120.220.76.234:29964";
 
 pub struct Core {
     server: String,
+    locked_signal: String,
+    automatic: bool,
+    preferred_backup: Option<nodes::NodeConfig>,
+    preferred_answer: Option<AnswerBack>,
+    tried_preferred_relay: bool,
+    resume_used: bool,
+    relay_rx: Option<Receiver<Result<(Conn, u8), String>>>,
+    forced_relay: String,
+    diagnostics: route_diagnostics::RouteDiagnostics,
     registration_attempt: Option<RegistrationAttempt>,
     route_attempt: Option<RouteAttempt>,
     official_directory: bool,
@@ -161,6 +173,7 @@ pub struct Core {
     directory_opening: Option<Receiver<Result<Option<DirectoryRefresh>, String>>>,
     device_id: String,
     device_name: String,
+    signing_seed: Option<[u8; 32]>,
 
     signal: Option<SignalClient>,
     /// 局域网发现（只扫描，不广播；手机版目前只做主控端）
@@ -218,6 +231,15 @@ impl Core {
         let files = Files::new(std::path::PathBuf::from("."), sink.clone());
         Self {
             server: String::new(),
+            locked_signal: String::new(),
+            automatic: true,
+            preferred_backup: None,
+            preferred_answer: None,
+            tried_preferred_relay: false,
+            resume_used: false,
+            relay_rx: None,
+            forced_relay: String::new(),
+            diagnostics: Default::default(),
             registration_attempt: None,
             route_attempt: None,
             official_directory: false,
@@ -225,6 +247,7 @@ impl Core {
             directory_opening: None,
             device_id: String::new(),
             device_name: String::new(),
+            signing_seed: None,
             signal: None,
             lan: None,
             lan_started: false,
@@ -271,19 +294,20 @@ impl Core {
         } else {
             format!("{{\"t\":\"{t}\",{extra}}}")
         };
-        self.emit(matches!(t, "connecting" | "connected" | "failed" | "ended" | "stats" | "clipboard"), j);
+        self.emit(matches!(t, "connecting" | "connected" | "failed" | "ended" | "stats" | "clipboard" | "permissions"), j);
     }
 
     /* ---- 信令 ---- */
 
     fn node_config(&self) -> Result<nodes::NodeConfig, String> {
+        if !self.locked_signal.is_empty() { return nodes::NodeConfig::single(self.locked_signal.clone()).validated(); }
         if self.server.trim_start().starts_with('{') {
             serde_json::from_str::<nodes::NodeConfig>(&self.server).map_err(|e| e.to_string())?.validated()
         } else { nodes::NodeConfig::single(self.server.clone()).validated() }
     }
 
     fn trusted_directory(&self) -> Option<&DirectoryRefresh> {
-        self.directory.as_ref().filter(|directory| self.official_directory || directory.is_local())
+        self.directory.as_ref().filter(|_| self.automatic && self.locked_signal.is_empty() && self.forced_relay.is_empty()).filter(|directory| self.official_directory || directory.is_local())
     }
 
     fn hello(&self) -> Hello {
@@ -295,20 +319,24 @@ impl Core {
         if self.signal.is_some() || self.registration_attempt.is_some() || self.route_attempt.is_some() {
             return;
         }
+        self.diagnostics.stage = "信令注册";
         let hello = self.hello();
         let config = self.node_config().map(|cfg| nodes::NodeConfig::single(cfg.nodes[0].clone()));
+        self.diagnostics.signal = config.as_ref().ok().and_then(|cfg| cfg.nodes.first()).cloned().unwrap_or_default();
+        let probe_relays = self.forced_relay.is_empty();
         let remote_hint = config.as_ref().ok().and_then(|cfg| cfg.nodes[0].parse().ok());
         let cancel = Arc::new(AtomicBool::new(false));
         let token = cancel.clone();
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new().name("qz-a-register".into()).spawn(move || {
-            let result = config.and_then(|cfg| SignalClient::connect(&cfg, hello, &token));
+            let result = config.and_then(|cfg| SignalClient::connect(&cfg, hello, &token, probe_relays));
             let _ = tx.send(result);
         });
         self.registration_attempt = Some(RegistrationAttempt { remote_hint, cancel, rx });
     }
 
     fn report_offline(&mut self, reason: &str) {
+        self.diagnostics.failed();
         self.fail_count = self.fail_count.saturating_add(1);
         let secs = (6u64 << (self.fail_count.min(4) - 1)).min(60);
         self.retry_at = Some(Instant::now() + Duration::from_secs(secs));
@@ -390,7 +418,7 @@ impl Core {
             let current = self.signal.as_ref().map(|signal| signal.remote)
                 .or_else(|| self.registration_attempt.as_ref().and_then(|attempt| attempt.remote_hint));
             route.rx = route.pending.take().map(|cfg| SignalClient::search(
-                cfg, self.hello(), self.peer_id.clone(), current, route.cancel.clone(),
+                cfg, self.hello(), self.peer_id.clone(), current, route.cancel.clone(), self.forced_relay.is_empty(),
             ));
         }
         if let Some(rx) = &route.rx {
@@ -412,6 +440,7 @@ impl Core {
             }
         }
         if route.waiting_for_current.is_none() && route.pending.is_none() && route.rx.is_none() {
+            if let Some(backup) = self.preferred_backup.take() { self.drop_signal(); self.start_route(backup); return; }
             self.fail(route.error.as_deref().unwrap_or("对方未在可信信令节点上线"));
         } else {
             self.route_attempt = Some(route);
@@ -423,11 +452,15 @@ impl Core {
     fn begin_connect(&mut self, peer: &str, pwd: &str) {
         self.reset_attempt();
         self.events.retain(|(session_event, _)| !session_event);
+        self.diagnostics.relay.clear();
+        self.diagnostics.stage = "查询设备";
         if peer.is_empty() {
             self.fail("请填写对方 ID");
             return;
         }
         if qzoj_proto::endpoint::parse(peer, None).is_some() {
+            if !self.locked_signal.is_empty() || !self.forced_relay.is_empty() { self.fail("锁定路线需要设备 ID"); return; }
+            self.diagnostics.stage = "局域网握手";
             self.begin_lan_connect(peer, pwd);
             return;
         }
@@ -449,10 +482,22 @@ impl Core {
         self.peer_name = peer.to_string();
         self.pwd = pwd.to_string();
         self.lan_mode = false;
+        if self.automatic && self.locked_signal.is_empty() && self.forced_relay.is_empty() && config.nodes.len() > 1 {
+            if let Some((preferred, _)) = self.diagnostics.preferred(peer).filter(|(s, _)| config.nodes.contains(s)) {
+                if self.signal.as_ref().map(|s| &s.addr) != Some(&preferred) { self.drop_signal(); }
+                config.nodes.retain(|addr| addr != &preferred);
+                self.preferred_backup = Some(config);
+                self.start_route(nodes::NodeConfig::single(preferred));
+                return;
+            }
+        }
         if route { self.start_route(config); } else { self.request_peer(); }
     }
 
     fn request_peer(&mut self) {
+        self.preferred_backup = None;
+        self.diagnostics.stage = "等待授权";
+        self.diagnostics.signal = self.signal.as_ref().map(|s| s.addr.clone()).unwrap_or_default();
         self.phase = Phase::WaitAnswer;
         self.deadline = Some(Instant::now() + Duration::from_secs(20));
         self.ev("connecting", &format!("\"stage\":{}", jstr("正在联系对方")));
@@ -513,6 +558,7 @@ impl Core {
             } else {
                 ab.reason
             };
+            self.diagnostics.stage = if reason.contains("在线") { "设备查询" } else { "设备授权" };
             self.fail(&reason);
             return;
         }
@@ -522,6 +568,33 @@ impl Core {
             ab.peer_name.clone()
         };
 
+        if self.automatic && self.forced_relay.is_empty() && self.locked_signal.is_empty() && !self.tried_preferred_relay {
+            if let Some((signal, relay)) = self.diagnostics.preferred(&self.peer_id) {
+                if signal == self.diagnostics.signal && !relay.is_empty() {
+                    self.tried_preferred_relay = true;
+                    self.diagnostics.stage = "上次成功中继配对";
+                    self.diagnostics.relay = relay.clone();
+                    self.phase = Phase::WaitRelay;
+                    self.deadline = Some(Instant::now() + Duration::from_secs(12));
+                    self.ev("connecting", &format!("\"stage\":{}", jstr(self.diagnostics.stage)));
+                    if let Some(sig) = &self.signal { sig.send(Msg::PreferredRelayRequest(PinnedRelayRequest {session:ab.session, target:self.peer_id.clone(), relay})); }
+                    self.preferred_answer = Some(ab);
+                    return;
+                }
+            }
+        }
+        if !self.forced_relay.is_empty() {
+            self.diagnostics.stage = "指定中继分配";
+            self.diagnostics.relay = self.forced_relay.clone();
+            self.phase = Phase::WaitRelay;
+            self.deadline = Some(Instant::now() + Duration::from_secs(12));
+            self.ev("connecting", &format!("\"stage\":{}", jstr(self.diagnostics.stage)));
+            if let Some(sig) = &self.signal {
+                sig.send(Msg::PinnedRelayRequest(PinnedRelayRequest {session:self.session, target:self.peer_id.clone(), relay:self.forced_relay.clone()}));
+            }
+            return;
+        }
+        self.diagnostics.stage = "直连握手";
         // 候选地址分两类：
         //   · 信令给的（服务端观察到的公网地址 + 约定端口）
         //   · 被控端自己报的真实内网地址（DataPortAck）
@@ -543,14 +616,27 @@ impl Core {
         self.ev("connecting", &format!("\"stage\":{}", jstr("正在建立直连")));
     }
 
+    fn retry_auto_direct(&mut self) -> bool {
+        let Some(answer) = self.preferred_answer.take() else { return false };
+        self.relay_rx = None;
+        self.diagnostics.relay.clear();
+        self.phase = Phase::WaitAnswer;
+        self.on_answer_back(answer);
+        true
+    }
+
     fn on_relay_grant(&mut self, g: RelayGrant) {
-        if g.session != self.session || self.phase != Phase::WaitRelay {
+        if g.as_host || self.relay_rx.is_some() || g.session != self.session || self.phase != Phase::WaitRelay {
             return;
         }
         if !g.ok {
+            if self.retry_auto_direct() { return; }
             self.fail(&format!("中继不可用：{}", g.reason));
             return;
         }
+        if !self.forced_relay.is_empty() && self.forced_relay != g.relay { self.fail("信令返回了与锁定策略不同的中继"); return; }
+        self.diagnostics.stage = "中继连接与握手";
+        self.diagnostics.relay = g.relay.clone();
         let relay = g.relay.clone();
         let token = g.token.clone();
         let session = g.session;
@@ -558,30 +644,44 @@ impl Core {
             "connecting",
             &format!("\"stage\":{}", jstr("正在通过中继连接")),
         );
-        match transport::join_relay(&relay, session, &token, true, Duration::from_secs(8)) {
-            Ok(mut conn) => {
-                // 中继只把两条 TCP 接起来，配上的不一定是我们要的那台机器，
-                // 仍然要握手验身份；握手不过直接判失败，不能进画面
-                match transport::handshake_viewer_with_codecs(
-                    &mut conn,
-                    session,
-                    &self.pwd,
-                    &self.device_name,
-                    codec_pref(),
-                    Duration::from_millis(2500),
-                ) {
-                    Ok((_, _, codec)) => self.open_viewer(conn, false, codec),
-                    Err(e) => self.fail(&format!("中继握手失败：{e}")),
-                }
-            }
-            Err(e) => self.fail(&format!("中继连接失败：{e}")),
-        }
+        let (pair_id, password) = if self.resume_used {
+            let Some(password) = route_diagnostics::resume_handshake(&self.pwd, &g.reason) else { self.fail("恢复握手上下文无效"); return; }; password
+        } else { (session, self.pwd.clone()) };
+        let name = self.device_name.clone();
+        let (tx, rx) = mpsc::channel();
+        self.relay_rx = Some(rx);
+        let _ = std::thread::Builder::new().name("qz-a-relay".into()).spawn(move || {
+            let result = (|| {
+                let mut conn = transport::join_relay(&relay, pair_id, &token, true, Duration::from_secs(8)).map_err(|e| format!("配对阶段：{e}"))?;
+                let (_, _, codec) = transport::handshake_viewer_with_codecs(&mut conn, session, &password, &name, codec_pref(), Duration::from_millis(2500)).map_err(|e| format!("认证阶段：{e}"))?;
+                Ok((conn, codec))
+            })();
+            let _ = tx.send(result);
+        });
+    }
+
+    fn resume(&mut self) -> bool {
+        if self.lan_mode || self.resume_used || self.signal.is_none() || self.session == 0 { return false; }
+        if let Some(v) = self.viewer.take() { v.stop(); }
+        self.resume_used = true;
+        self.announced_connected = false;
+        self.first_frame_deadline = None;
+        self.phase = Phase::WaitRelay;
+        self.deadline = Some(Instant::now() + Duration::from_secs(15));
+        self.diagnostics.stage = "原会话恢复";
+        self.ev("connecting", &format!("\"stage\":{}", jstr(self.diagnostics.stage)));
+        if let Some(sig) = &self.signal { sig.send(Msg::ResumeRelayRequest(PinnedRelayRequest {
+            session:self.session, target:self.peer_id.clone(), relay:self.diagnostics.relay.clone(),
+        })); }
+        true
     }
 
     fn open_viewer(&mut self, conn: Conn, is_direct: bool, codec: u8) {
         let path = conn.path.label().to_string();
         // 记住链路，第一帧到了上报 connected 时一起带出去
+        self.preferred_answer = None;
         self.pending_path = path;
+        self.diagnostics.stage = "接收首帧";
         self.viewer_is_direct = is_direct;
         // 起 viewer 后给一段时间等首帧。TCP 连上不代表对端真在发画面——
         // 跨网时服务端报的公网地址可能打到 NAT 上别的端口，连上了却永远没帧。
@@ -590,7 +690,11 @@ impl Core {
         // 加密器已经在握手（transport::handshake_viewer）里装好了。
         // 这里再传 Some 会用一个全新的 Cipher 覆盖掉，序号从 0 重来，双方立刻对不上，
         // 症状是一帧都解不出来——所以必须传 None。
-        let v = Viewer::start(conn, None, codec, self.files.clone());
+        let identity = self.signing_seed.filter(|_| !self.lan_mode && self.peer_id.len() == 9 &&
+            self.peer_id.bytes().all(|b| b.is_ascii_digit())).map(|seed| viewer::DeviceIdentity {
+                seed, host_id: self.peer_id.clone(), session: self.session,
+            });
+        let v = Viewer::start(conn, None, codec, self.files.clone(), identity);
         self.viewer.set(v);
         self.phase = Phase::Viewing;
         self.deadline = None;
@@ -618,7 +722,12 @@ impl Core {
                 self.signal = None;
             }
         }
+        self.preferred_answer = None;
+        self.preferred_backup = None;
+        self.tried_preferred_relay = false;
         self.session = 0;
+        self.relay_rx = None;
+        self.resume_used = false;
         self.peer_data_addr = None;
         self.pwd.clear();
         self.phase = Phase::Idle;
@@ -626,12 +735,13 @@ impl Core {
         self.direct_rx = None;
         self.direct_wait_until = None;
         self.pending_cands.clear();
-        if let Some(v) = self.viewer.take() { v.stop(); }
+        if let Some(v) = self.viewer.take() { let _ = v.outbox().send_raw(Kind::Bye, &[]); v.stop(); }
         self.announced_connected = false;
         self.first_frame_deadline = None;
     }
 
     fn fail(&mut self, reason: &str) {
+        self.diagnostics.failed();
         self.reset_attempt();
         self.last_error = reason.to_string();
         self.ev("failed", &format!("\"reason\":{}", jstr(reason)));
@@ -784,6 +894,8 @@ impl Core {
                 // 真画面到了：锁定链路，撤掉首帧超时
                 let (w, h) = self.viewer.get().map(|v| *v.shared.screen.lock().unwrap()).unwrap_or((0, 0));
                 self.announced_connected = true;
+                let signal = self.signal.as_ref().filter(|_| !self.lan_mode).map(|s| s.addr.as_str()).unwrap_or("");
+                self.diagnostics.success(&self.peer_id, signal, &self.pending_path);
                 self.first_frame_deadline = None;
                 self.ev(
                     "connected",
@@ -806,17 +918,7 @@ impl Core {
                     if let Some(v) = self.viewer.take() { v.stop(); }
                     self.announced_connected = false;
                     self.first_frame_deadline = None;
-                    if was_direct && !self.lan_mode && self.signal.is_some() {
-                        self.phase = Phase::WaitRelay;
-                        self.deadline = Some(Instant::now() + Duration::from_secs(15));
-                        self.ev("connecting", &format!("\"stage\":{}", jstr("直连没有画面，正在通过中继重连")));
-                        if let Some(sig) = self.signal.as_ref() {
-                            sig.send(Msg::RelayRequest(RelayRequest {
-                                session: self.session,
-                                target: self.peer_id.clone(),
-                            }));
-                        }
-                    } else {
+                    if !was_direct || !self.resume() {
                         self.fail("已连接，但收不到对方画面");
                     }
                 }
@@ -882,6 +984,7 @@ impl Core {
                             self.fail(&e);
                             return;
                         }
+                        self.diagnostics.stage = "中继分配";
                         // 直连不行就走中继
                         self.phase = Phase::WaitRelay;
                         self.deadline = Some(Instant::now() + Duration::from_secs(15));
@@ -900,9 +1003,22 @@ impl Core {
             }
         }
 
+        if let Some(rx) = &self.relay_rx {
+            match rx.try_recv() {
+                Ok(Ok((conn, codec))) if self.deadline.is_some_and(|at| Instant::now() < at) => { self.relay_rx = None; self.open_viewer(conn, false, codec); }
+                Ok(Err(reason)) => {
+                    if self.retry_auto_direct() { return; }
+                    self.diagnostics.stage = if reason.starts_with("认证阶段：") { "中继身份认证" } else { "中继拨号与配对" };
+                    self.fail(&reason);
+                }
+                Ok(Ok(_)) | Err(TryRecvError::Disconnected) => self.fail("中继握手已过期或停止"),
+                Err(TryRecvError::Empty) => (),
+            }
+        }
         // 4) 超时
         if matches!(self.phase, Phase::WaitAnswer | Phase::Direct | Phase::WaitRelay) {
             if self.deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
+                if self.retry_auto_direct() { return; }
                 let msg = if self.phase == Phase::WaitAnswer {
                     "对方没有回应，可能不在线"
                 } else {
@@ -919,6 +1035,7 @@ impl Core {
         let mut ended: Option<String> = None;
         let mut clip_json: Option<String> = None;
         let mut stats_json: Option<String> = None;
+        let mut grants_json = None;
         if let Some(v) = self.viewer.get() {
             if !v.alive() {
                 let reason = v
@@ -933,6 +1050,11 @@ impl Core {
                     reason
                 });
             } else {
+                if self.announced_connected {
+                    if let Some(grants) = v.shared.permissions.lock().ok().and_then(|mut slot| slot.take()) {
+                        grants_json = serde_json::to_string(&grants).ok();
+                    }
+                }
                 if let Some(t) = v.take_clipboard() {
                     clip_json = Some(format!("\"text\":{}", jstr(&t)));
                 }
@@ -956,7 +1078,10 @@ impl Core {
             }
         }
         if let Some(reason) = ended {
-            self.end_session(&reason);
+            if reason == "对方结束了会话" || !self.resume() { self.end_session(&reason); }
+        }
+        if let Some(grants) = grants_json {
+            self.ev("permissions", &format!("\"grants\":{grants}"));
         }
         if let Some(j) = clip_json {
             self.ev("clipboard", &j);
@@ -1098,6 +1223,47 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeSetCodec
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeSetRoutePolicy<'l>(
+    mut env: JNIEnv<'l>, _cls: JClass<'l>, h: jlong, locked: JString<'l>, forced: JString<'l>, automatic: jboolean,
+) {
+    let Some(mut c) = core(h) else { return };
+    let locked = env.get_string(&locked).map(String::from).unwrap_or_else(|_| "invalid!".into());
+    let forced = env.get_string(&forced).map(String::from).unwrap_or_else(|_| "invalid!".into());
+    if c.locked_signal != locked || c.forced_relay != forced || c.automatic != (automatic != 0) {
+        c.automatic = automatic != 0;
+        c.reset_attempt();
+        c.drop_signal();
+        c.locked_signal = locked;
+        c.forced_relay = forced;
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeRouteDiagnostics<'l>(
+    env: JNIEnv<'l>, _cls: JClass<'l>, h: jlong,
+) -> jstring {
+    let json = core(h).map(|c| c.diagnostics.export()).unwrap_or_default();
+    env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeImportProfile<'l>(
+    mut env: JNIEnv<'l>, _cls: JClass<'l>, text: JString<'l>,
+) -> jni::sys::jstring {
+    let input: String = match env.get_string(&text) {
+        Ok(value) => value.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    match qzoj_proto::profile::NodeProfile::import(&input).and_then(|profile| profile.export_json()) {
+        Ok(json) => env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
+        Err(message) => {
+            let _ = env.throw_new("java/lang/IllegalArgumentException", message);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStart<'l>(
     mut env: JNIEnv<'l>,
     _cls: JClass<'l>,
@@ -1106,8 +1272,10 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStart<'l
     id: JString<'l>,
     name: JString<'l>,
     files_dir: JString<'l>,
+    signing_seed: JByteArray<'l>,
 ) -> jboolean {
     let Some(mut c) = core(h) else { return 0 };
+    c.signing_seed = env.convert_byte_array(signing_seed).ok().and_then(|bytes| bytes.try_into().ok());
     c.server = env.get_string(&server).map(|s| s.into()).unwrap_or_default();
     c.device_id = env.get_string(&id).map(|s| s.into()).unwrap_or_default();
     c.device_name = env.get_string(&name).map(|s| s.into()).unwrap_or_default();
@@ -1116,8 +1284,9 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStart<'l
     c.fail_count = 0;
     c.retry_at = None;
     c.official_directory = c.node_config().is_ok_and(|cfg| cfg.nodes == [OFFICIAL_SERVER]);
-    if c.want_online && c.directory.is_none() && c.directory_opening.is_none() {
-        let files_dir: String = env.get_string(&files_dir).map(|s| s.into()).unwrap_or_default();
+    let files_dir: String = env.get_string(&files_dir).map(|s| s.into()).unwrap_or_default();
+    if !files_dir.is_empty() { c.diagnostics.load(std::path::Path::new(&files_dir).join("route-history.json")); }
+    if c.locked_signal.is_empty() && c.want_online && c.directory.is_none() && c.directory_opening.is_none() {
         if !files_dir.is_empty() {
             let path = std::path::PathBuf::from(files_dir).join("signal-directory.json");
             let (tx, rx) = mpsc::channel();
@@ -1336,6 +1505,14 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeControl<
     }
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStartSunshineStream<'l>(
+    env: JNIEnv<'l>, _cls: JClass<'l>, h: jlong,
+) -> jstring {
+    let result = viewer(h).ok_or_else(|| "需要已认证的会话".to_string()).and_then(|v| v.start_sunshine_stream());
+    env.new_string(result.err().unwrap_or_default()).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
 /// 画面偏好：画质档位 + 目标帧率。
 /// 单独一个入口而不是塞进 nativeControl 的魔数表——那张表已经够难读了。
 #[no_mangle]
@@ -1359,9 +1536,17 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeVideoCus
 ) {
     let Some(v) = viewer(h) else { return };
     let fps = fps.clamp(10, 60) as u8;
-    v.control(Control::VideoPref { quality: 2, fps });
     v.control(Control::VideoCustom { max_edge: edge.clamp(640, 7680) as u16,
         bitrate_kbps: kbps.clamp(500, 100_000) as u32, fps });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeVideoMode<'l>(
+    _env: JNIEnv<'l>, _cls: JClass<'l>, h: jlong, mode: jint,
+) {
+    if let Some(v) = viewer(h) {
+        v.control(Control::VideoMode(mode.clamp(0, 2) as u8));
+    }
 }
 
 /// 发剪贴板给对方
@@ -1612,6 +1797,87 @@ mod tests {
             assert!(winners[0].contains(&Kind::RelayProbeReport));
             if !parallel { assert_eq!(packets[0], [Kind::Hello, Kind::Query]); }
         }
+    }
+
+    #[test]
+    fn recent_route_sends_query_connect_and_preferred_relay_to_remembered_node() {
+        use std::{net::TcpListener, thread};
+        let timeout = Duration::from_secs(5);
+        let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+        unused.set_nonblocking(true).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remembered = listener.local_addr().unwrap().to_string();
+        let relay = "127.0.0.1:31117";
+        let mut c = Core::new();
+        c.lan_started = true;
+        c.device_id = "200000001".into();
+        c.server = serde_json::to_string(&nodes::NodeConfig {nodes:vec![unused.local_addr().unwrap().to_string(), remembered.clone()],parallel:true}).unwrap();
+        c.diagnostics.relay = relay.into();
+        c.diagnostics.success("200000002", &remembered, "中继");
+        let (done, received) = mpsc::channel();
+        let peer = thread::spawn(move || {
+            let conn = Conn::adopt(listener.accept().unwrap().0, transport::Path::Unknown);
+            assert_eq!(conn.recv_timeout(timeout).unwrap().0, Kind::Hello);
+            conn.send(&Msg::HelloAck(HelloAck {ok:true,reason:String::new(),observed:None,server_time:0})).unwrap();
+            assert_eq!(conn.recv_timeout(timeout).unwrap().0, Kind::Query);
+            conn.send(&Msg::QueryAck(QueryAck {id:"200000002".into(),online:true,name:"host".into(),platform:Platform::Windows})).unwrap();
+            let (kind, bytes) = conn.recv_timeout(timeout).unwrap();
+            assert_eq!(kind, Kind::Connect);
+            let request = decode::<ConnectReq>(&bytes).unwrap();
+            conn.send(&Msg::AnswerBack(AnswerBack {session:request.session,accept:true,reason:String::new(),peer_name:"host".into(),peer_platform:Platform::Windows,candidates:vec![]})).unwrap();
+            let (kind, bytes) = conn.recv_timeout(timeout).unwrap();
+            assert_eq!(kind, Kind::RelayRequest);
+            let hint = decode::<PinnedRelayRequest>(&bytes).unwrap();
+            assert_eq!((hint.session, hint.target.as_str(), hint.relay.as_str()), (request.session,"200000002",relay));
+            done.send(()).unwrap();
+        });
+        c.begin_connect("200000002", "fixture");
+        let deadline = Instant::now() + timeout;
+        while received.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "no preferred relay request received");
+            c.tick(); thread::sleep(Duration::from_millis(2));
+        }
+        peer.join().unwrap();
+        assert_eq!(unused.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn automatic_history_prefers_last_relay_for_same_device_and_ordered_ignores_it() {
+        for automatic in [true, false] {
+            let mut c = Core::new();
+            c.automatic = automatic;
+            c.session = 81;
+            c.phase = Phase::WaitAnswer;
+            c.peer_id = "device".into();
+            c.diagnostics.signal = "127.0.0.1:32116".into();
+            c.diagnostics.relay = "127.0.0.1:32117".into();
+            c.diagnostics.success("device", "127.0.0.1:32116", "中继");
+            c.on_answer_back(AnswerBack {session:81, accept:true, reason:String::new(), peer_name:"host".into(), peer_platform:Platform::Windows, candidates:Vec::new()});
+            if automatic {
+                assert!(c.phase == Phase::WaitRelay && c.direct_wait_until.is_none());
+                c.on_relay_grant(RelayGrant {session:81, ok:false, as_host:false, reason:"full".into(), relay:String::new(), token:String::new()});
+            }
+            assert!(c.phase == Phase::Direct && c.direct_wait_until.is_some());
+        }
+    }
+
+    #[test]
+    fn pinned_routes_reject_lan_and_wrong_grants_without_dialing() {
+        let mut c = Core::new();
+        c.server = "127.0.0.1:21116".into();
+        c.locked_signal = "127.0.0.1:31116".into();
+        assert_eq!(c.node_config().unwrap().nodes, ["127.0.0.1:31116"]);
+        c.begin_connect("127.0.0.1:21118", "never-export");
+        assert!(c.direct_rx.is_none());
+        c.locked_signal.clear();
+        c.forced_relay = "127.0.0.1:31117".into();
+        c.session = 17;
+        c.phase = Phase::WaitAnswer;
+        c.on_answer_back(AnswerBack { session:17, accept:true, reason:String::new(), peer_name:String::new(), peer_platform:Platform::Windows, candidates:vec![] });
+        assert!(c.phase == Phase::WaitRelay && c.direct_rx.is_none());
+        c.on_relay_grant(RelayGrant {session:17, ok:true, reason:String::new(), relay:"127.0.0.1:21117".into(), token:"never-export".into(), as_host:false});
+        assert!(c.phase == Phase::Idle && c.relay_rx.is_none());
+        assert!(!c.diagnostics.export().contains("never-export"));
     }
 
     #[test]

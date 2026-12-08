@@ -22,6 +22,7 @@ sealed class Event {
     data class Ended(val reason: String) : Event()
     data class Stats(val fps: Float?, val kbps: Int?, val rtt: Int?, val w: Int, val h: Int) : Event()
     data class LanDevice(val id: String, val name: String, val platform: String, val addr: String) : Event()
+    data class Permissions(val grants: Map<String, Boolean>) : Event()
     data class Clipboard(val text: String) : Event()
     data class IncomingRejected(val from: String) : Event()
     data class FileBegin(val id: Long, val name: String, val total: Long, val dir: String) : Event()
@@ -59,13 +60,16 @@ class Engine private constructor() {
     private val _lanDevices = MutableStateFlow<List<Event.LanDevice>>(emptyList())
     val lanDevices: StateFlow<List<Event.LanDevice>> = _lanDevices
 
+    private val _permissions = MutableStateFlow<Map<String, Boolean>?>(null)
+    val permissions: StateFlow<Map<String, Boolean>?> = _permissions
+
     private val _stats = MutableStateFlow<Event.Stats?>(null)
     val stats: StateFlow<Event.Stats?> = _stats
 
     private val _sessionId = MutableStateFlow(0L)
     val sessionId: StateFlow<Long> = _sessionId
 
-    private data class Registration(val server: String, val id: String, val name: String, val filesDir: String)
+    private data class Registration(val server: String, val id: String, val name: String, val filesDir: String, val noBackupDir: String, val lockedSignal: String, val forcedRelay: String, val automatic: Boolean)
     private val worker = Handler(HandlerThread("qz-engine").apply { start() }.looper)
     // Only the worker changes the native registration or polls it.
     // Posted events are delivered only for the same registration generation.
@@ -84,9 +88,9 @@ class Engine private constructor() {
     }
 
     // Both callers (Activity and foreground service) request registration on main.
-    fun start(server: String, id: String, name: String, filesDir: String) {
+    fun start(server: String, id: String, name: String, filesDir: String, noBackupDir: String, lockedSignal: String = "", forcedRelay: String = "", automatic: Boolean = true) {
         NativeBridge.nativeSetCodecPref(handle(), codecPreference)
-        val requested = Registration(server, id, name, filesDir)
+        val requested = Registration(server, id, name, filesDir, noBackupDir, lockedSignal, forcedRelay, automatic)
         if (desired == requested) return
         desired = requested
         _startedServer.value = null
@@ -98,11 +102,41 @@ class Engine private constructor() {
         val requested = desired ?: return@Runnable
         if (registration != requested) {
             if (registration != null) stopRegistration()
-            NativeBridge.nativeStart(handle(), requested.server, requested.id, requested.name, requested.filesDir)
+            NativeBridge.nativeSetRoutePolicy(handle(), requested.lockedSignal, requested.forcedRelay, requested.automatic)
+            val seed = deviceSigningSeed(requested.noBackupDir)
+            try {
+                NativeBridge.nativeStart(handle(), requested.server, requested.id, requested.name, requested.filesDir, seed)
+            } finally {
+                seed.fill(0)
+            }
             registration = requested
             poll.run()
         }
         main.post { if (desired == requested) _startedServer.value = requested.server }
+    }
+
+    // Only the engine worker touches this file. Device identity is excluded from OS backups.
+    private fun deviceSigningSeed(directory: String): ByteArray {
+        val file = android.util.AtomicFile(java.io.File(directory, "device-signing-key"))
+        return try {
+            try {
+                file.readFully().takeIf { it.size == 32 } ?: byteArrayOf()
+            } catch (_: java.io.FileNotFoundException) {
+                val seed = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+                val output = file.startWrite()
+                try {
+                    output.write(seed)
+                    file.finishWrite(output)
+                } catch (error: java.io.IOException) {
+                    file.failWrite(output)
+                    throw error
+                }
+                seed
+            }
+        } catch (_: java.io.IOException) {
+            // The host can still authorize this session manually.
+            byteArrayOf()
+        }
     }
 
     private fun stopRegistration() {
@@ -110,12 +144,17 @@ class Engine private constructor() {
         worker.removeCallbacks(poll)
         NativeBridge.nativeStop(handle())
         registration = null
+        _permissions.value = null
         _stats.value = null
         _online.value = false
         _inSession.value = false
     }
 
+    var connectionTarget = ""
+        private set
+
     fun connect(peerId: String, pwd: String) {
+        connectionTarget = peerId
         val attempt = ++requestedAttempt
         worker.post {
             if (attempt != requestedAttempt) return@post
@@ -136,6 +175,8 @@ class Engine private constructor() {
 
     /** 下发画质与目标帧率（被控端据此调编码参数与采集节奏） */
     fun videoPref(quality: Int, fps: Int) = NativeBridge.nativeVideoPref(handle(), quality, fps)
+
+    fun videoMode(mode: Int) = NativeBridge.nativeVideoMode(handle(), mode)
 
     fun videoCustom(edge: Int, kbps: Int, fps: Int) = NativeBridge.nativeVideoCustom(handle(), edge, kbps, fps)
 
@@ -194,15 +235,18 @@ class Engine private constructor() {
             is Event.Offline -> _online.value = false
             is Event.Connected -> {
                 _sessionId.value++
+                _permissions.value = null
                 _stats.value = null
                 _inSession.value = true
                 _peer.value = e.peer
             }
             is Event.Ended, is Event.Failed -> {
                 _peer.value = ""
+                _permissions.value = null
                 _stats.value = null
                 _inSession.value = false
             }
+            is Event.Permissions -> if (_inSession.value) _permissions.value = e.grants
             is Event.Stats -> if (_inSession.value) _stats.value = e
             is Event.LanDevice -> {
                 val list = _lanDevices.value.filterNot { it.id == e.id || it.addr == e.addr }.toMutableList()

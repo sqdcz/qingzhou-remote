@@ -462,6 +462,7 @@ dependencies = [
 name = "qzoj-proto"
 version = "1.0.0"
 dependencies = [
+ "base64",
  "bincode",
  "chacha20poly1305",
  "ed25519-dalek",
@@ -472,6 +473,7 @@ dependencies = [
  "sha2",
  "ureq",
  "url",
+ "xml-rs",
 ]
 
 [[package]]
@@ -874,6 +876,12 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "xml-rs"
+version = "0.8.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "yoke"

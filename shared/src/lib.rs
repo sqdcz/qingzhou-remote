@@ -27,13 +27,18 @@ pub use qzoj_proto_macros::ProtocolCodec;
 
 /// 端到端加密（ChaCha20-Poly1305）
 pub mod crypto;
+pub mod permissions;
+pub mod sunshine_stream;
 
 /// 局域网设备发现（UDP 广播，不依赖信令服务器）
 pub mod lan;
 
 /// 用户输入的信令地址和手动直连地址。
 pub mod endpoint;
+#[cfg(feature = "directory-fetch")]
+pub mod sunshine_route;
 pub mod nodes;
+pub mod profile;
 pub mod directory;
 
 /// 帧头长度：4 字节长度 + 1 字节类型
@@ -148,6 +153,14 @@ pub enum Kind {
     /// 端口转发：握手、开通道、通道数据、关闭
     #[qzoj(index = 31)]
     Tunnel = 31,
+    /// 仅分配明确指定的中继。旧信令不能将其解释为普通中继请求。
+    #[qzoj(index = 32)]
+    PinnedRelayRequest = 32,
+    #[qzoj(index = 33)]
+    SunshineStream = 33,
+    /// 恢复中断的会话时使用新的授权握手。
+    #[qzoj(index = 34)]
+    ResumeRelayRequest = 34,
 }
 
 impl Kind {
@@ -185,6 +198,9 @@ impl Kind {
             29 => FileAck,
             30 => Terminal,
             31 => Tunnel,
+            32 => PinnedRelayRequest,
+            33 => SunshineStream,
+            34 => ResumeRelayRequest,
             _ => return None,
         })
     }
@@ -408,6 +424,13 @@ pub struct RelayRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinnedRelayRequest {
+    pub session: SessionId,
+    pub target: DeviceId,
+    pub relay: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayGrant {
     pub session: SessionId,
     pub ok: bool,
@@ -592,6 +615,11 @@ pub enum Control {
     CursorSubscribe,
     /// Sent only after every tile of the first cursor-free refresh was queued.
     CursorFeedback(CursorFeedback),
+    HostPermissions(permissions::HostPermissions),
+    /// Adapt the preceding VideoCustom ceilings to transport backpressure (0 latency, 1 balanced, 2 fidelity).
+    VideoMode(u8),
+    DeviceChallenge([u8; 32]),
+    DeviceProof { key: [u8; 32], signature: Vec<u8> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -756,6 +784,9 @@ pub fn take_frame(buf: &[u8]) -> Result<Option<(Kind, &[u8], usize)>, String> {
     let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
     if len == 0 || len > MAX_FRAME_LEN {
         return Err(format!("帧长度非法：{len}"));
+    }
+    if buf[4] == Kind::SunshineStream as u8 && len > 1 + sunshine_stream::MAX_PACKET + 24 {
+        return Err("Sunshine 串流帧超限".into());
     }
     if buf.len() < 4 + len {
         return Ok(None);
@@ -925,6 +956,10 @@ pub enum Msg {
     Answer(Answer),
     AnswerBack(AnswerBack),
     RelayRequest(RelayRequest),
+    PinnedRelayRequest(PinnedRelayRequest),
+    /// Optional automatic-mode hint. Older signal servers read the original request prefix.
+    PreferredRelayRequest(PinnedRelayRequest),
+    ResumeRelayRequest(PinnedRelayRequest),
     RelayGrant(RelayGrant),
     RelayUsage(RelayUsage),
     RelayAuth(RelayAuthReq),
@@ -961,6 +996,9 @@ impl Msg {
             Msg::Answer(_) => Kind::Answer,
             Msg::AnswerBack(_) => Kind::AnswerBack,
             Msg::RelayRequest(_) => Kind::RelayRequest,
+            Msg::PinnedRelayRequest(_) => Kind::PinnedRelayRequest,
+            Msg::PreferredRelayRequest(_) => Kind::RelayRequest,
+            Msg::ResumeRelayRequest(_) => Kind::ResumeRelayRequest,
             Msg::RelayGrant(_) => Kind::RelayGrant,
             Msg::RelayUsage(_) => Kind::RelayUsage,
             Msg::RelayAuth(_) => Kind::RelayAuth,
@@ -998,6 +1036,9 @@ impl Msg {
             Answer(m) => serialize(m),
             AnswerBack(m) => serialize(m),
             RelayRequest(m) => serialize(m),
+            PinnedRelayRequest(m) => serialize(m),
+            PreferredRelayRequest(m) => serialize(m),
+            ResumeRelayRequest(m) => serialize(m),
             RelayGrant(m) => serialize(m),
             RelayUsage(m) => serialize(m),
             RelayAuth(m) => serialize(m),
@@ -1036,6 +1077,9 @@ impl Msg {
             Answer(m) => encode_msg(Kind::Answer, m),
             AnswerBack(m) => encode_msg(Kind::AnswerBack, m),
             RelayRequest(m) => encode_msg(Kind::RelayRequest, m),
+            PinnedRelayRequest(m) => encode_msg(Kind::PinnedRelayRequest, m),
+            PreferredRelayRequest(m) => encode_msg(Kind::RelayRequest, m),
+            ResumeRelayRequest(m) => encode_msg(Kind::ResumeRelayRequest, m),
             RelayGrant(m) => encode_msg(Kind::RelayGrant, m),
             RelayUsage(m) => encode_msg(Kind::RelayUsage, m),
             RelayAuth(m) => encode_msg(Kind::RelayAuth, m),
@@ -1081,6 +1125,8 @@ impl Msg {
         d!(Answer, Answer, Answer);
         d!(AnswerBack, AnswerBack, AnswerBack);
         d!(RelayRequest, RelayRequest, RelayRequest);
+        d!(PinnedRelayRequest, PinnedRelayRequest, PinnedRelayRequest);
+        d!(ResumeRelayRequest, PinnedRelayRequest, ResumeRelayRequest);
         d!(RelayGrant, RelayGrant, RelayGrant);
         d!(RelayUsage, RelayUsage, RelayUsage);
         d!(RelayAuth, RelayAuthReq, RelayAuth);
@@ -1123,6 +1169,8 @@ pub fn register_all() {
         register::<Answer>(Kind::Answer.enum_code());
         register::<AnswerBack>(Kind::AnswerBack.enum_code());
         register::<RelayRequest>(Kind::RelayRequest.enum_code());
+        register::<PinnedRelayRequest>(Kind::PinnedRelayRequest.enum_code());
+        register::<PinnedRelayRequest>(Kind::ResumeRelayRequest.enum_code());
         register::<RelayGrant>(Kind::RelayGrant.enum_code());
         register::<RelayUsage>(Kind::RelayUsage.enum_code());
         // RelayAuth 与 RelayAuthAck 共用编号 14：方向相反，靠谁先发区分

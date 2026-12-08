@@ -3,7 +3,6 @@
 use egui::{pos2, vec2, Align, Align2, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::app::{IdentityMode, State};
-use crate::identity;
 use crate::theme::{self, Palette};
 use crate::views::page_head;
 use crate::widgets::{self, button, card_ret, draw_icon, icon_button, mono, segmented, text, BtnKind, Icon};
@@ -13,6 +12,8 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     page_head(ui, &pal, "远程控制", "输入对方 ID 发起连接，或把本机 ID 发给对方");
     ui.add_space(2.0);
 
+    crate::profile_ui::show(ui, st, true);
+    ui.add_space(8.0);
     identity_card(ui, st);
     ui.add_space(10.0);
     connect_card(ui, st);
@@ -107,7 +108,7 @@ fn id_block(ui: &mut Ui, st: &mut State) {
             egui::UiBuilder::new().max_rect(rrect).layout(Layout::top_down(Align::LEFT)),
             |ui| {
             ui.label(
-                egui::RichText::new("一次性密码")
+                egui::RichText::new("一次性密码 · 10 分钟有效")
                     .size(theme::FONT_SMALL)
                     .color(pal.text_tertiary),
             );
@@ -130,7 +131,7 @@ fn id_block(ui: &mut Ui, st: &mut State) {
                     st.toast("已复制密码");
                 }
                 if icon_button(ui, &pal, Icon::Refresh, 24.0, "换一个").clicked() {
-                    st.pwd = identity::random_pwd();
+                    crate::net_task::rotate_temporary(st);
                     st.pwd_visible = true;
                     st.toast("已生成新的一次性密码");
                 }
@@ -152,7 +153,7 @@ fn quick_block(ui: &mut Ui, st: &mut State) {
         p,
         pos2(box_rect.left() + 16.0, box_rect.top() + 16.0),
         Align2::LEFT_TOP,
-        "把这个短码发给对方，对方输入后即可连接",
+        "发送设备 ID 和协助码，协助码可作一次性密码（10 分钟有效）",
         theme::FONT_SMALL,
         pal.text_secondary,
     );
@@ -183,7 +184,7 @@ fn quick_block(ui: &mut Ui, st: &mut State) {
         egui::UiBuilder::new().max_rect(rr).layout(Layout::top_down(Align::LEFT)),
     );
     if icon_button(&mut child2, &pal, Icon::Refresh, 30.0, "换一个").clicked() {
-        st.quick_code = crate::identity::random_pwd().to_uppercase();
+        crate::net_task::rotate_temporary(st);
         st.toast("已生成新的协助码");
     }
 }
@@ -245,7 +246,7 @@ fn connect_card(ui: &mut Ui, st: &mut State) {
 
             ui.add_space(10.0);
 
-            let valid = st.remote_input.replace(' ', "").len() >= 6 || qzoj_proto::endpoint::parse(&st.remote_input, None).is_some();
+            let valid = st.remote_input.replace(' ', "").len() >= 6 || st.remote_input.trim().parse::<std::net::IpAddr>().is_ok() || qzoj_proto::endpoint::parse(&st.remote_input, None).is_some();
             let br = Rect::from_min_size(pos2(outer.right() + 10.0, outer.top() + 3.0), vec2(74.0, 30.0));
             let mut child2 = ui.new_child(
                 egui::UiBuilder::new().max_rect(br).layout(Layout::top_down(Align::LEFT)),
@@ -278,7 +279,11 @@ fn connect_card(ui: &mut Ui, st: &mut State) {
             p,
             pos2(line.left() + 18.0, line.center().y),
             Align2::LEFT_CENTER,
-            "优先 P2P 直连，失败自动走中继",
+            match st.profiles.streaming().1 {
+                "forced_relay" => "仅使用配置中指定的中继",
+                "locked_signal" => "仅使用配置中指定的信令",
+                _ => "设备 ID 或局域网 IP 均可连接",
+            },
             theme::FONT_SMALL,
             pal.text_secondary,
         );
@@ -295,8 +300,10 @@ fn connect_card(ui: &mut Ui, st: &mut State) {
             if oresp.hovered() { pal.brand_text } else { pal.text_tertiary },
         );
 
+        if oresp.clicked() { st.view = crate::app::View::Settings; }
         if connect {
-            let id = st.remote_input.replace(' ', "");
+            let raw = st.remote_input.replace(' ', "");
+            let id = raw.parse::<std::net::IpAddr>().map(|ip| std::net::SocketAddr::new(ip, crate::net::DATA_PORT).to_string()).unwrap_or(raw);
             if id.len() >= 6 || qzoj_proto::endpoint::parse(&id, None).is_some() {
                 let name = id.clone();
                 crate::views::ask_connect(st, &id, &name);

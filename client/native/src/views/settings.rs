@@ -1,5 +1,8 @@
 //! 设置：外观、画面、安全三组。
 
+#[cfg(windows)]
+mod sunshine;
+
 use egui::{pos2, vec2, Align, Align2, Layout, Margin, Rect, Sense, Stroke, Ui};
 
 use crate::app::State;
@@ -18,8 +21,25 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     startup(ui, st);
     ui.add_space(14.0);
 
+    #[cfg(windows)]
+    {
+        section_title(ui, &pal, "Sunshine 被控端");
+        sunshine::show(ui, &pal);
+        ui.add_space(14.0);
+    }
+
     section_title(ui, &pal, "连接");
+    crate::profile_ui::show(ui, st, false);
     super::services::show(ui, st);
+    #[cfg(windows)]
+    ui.collapsing("Moonlight 主控", |ui| { let (hosts, mode) = st.profiles.streaming(); crate::moonlight::settings(ui, hosts, mode, st.video_settings); });
+    ui.collapsing("连接诊断", |ui| {
+        if ui.button("读取当前诊断").clicked() { st.route_report_requested = true; }
+        if !st.route_report.is_empty() {
+            ui.monospace(&st.route_report);
+            if ui.button("复制诊断").clicked() { ui.ctx().copy_text(st.route_report.clone()); }
+        }
+    });
     ui.add_space(14.0);
 
     section_title(ui, &pal, "端口转发");
@@ -543,21 +563,14 @@ fn appearance(ui: &mut Ui, st: &mut State) {
 fn picture(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     card_ret(ui, &pal, Margin { left: 16, right: 12, top: 8, bottom: 8 }, |ui| {
-        st.video_settings.show(ui);
-        hr(ui, &pal);
-        row(ui, &pal, "自适应码率", "网络变差时自动降码率，避免卡顿和流量超支", |ui| {
-            let mut v = st.toggles.adaptive;
-            if switch(ui, &pal, &mut v).changed() {
-                st.toggles.adaptive = v;
-            }
+        let mut device = st.video_device.clone();
+        egui::ComboBox::from_label("设备画质").selected_text(if device.is_empty() { "新设备默认值" } else { &device }).show_ui(ui, |ui| {
+            ui.selectable_value(&mut device, String::new(), "新设备默认值");
+            for r in &st.recent { ui.selectable_value(&mut device, r.id.clone(), format!("{} · {}", r.name, r.id)); }
         });
-        hr(ui, &pal);
-        row(ui, &pal, "硬件编解码", "开启后 CPU 占用更低，部分老显卡可能花屏", |ui| {
-            let mut v = st.toggles.hwcodec;
-            if switch(ui, &pal, &mut v).changed() {
-                st.toggles.hwcodec = v;
-            }
-        });
+        if device != st.video_device { st.video_settings = crate::video_settings::VideoSettings::load(&device); st.video_device = device; }
+        crate::video_settings::controls(ui, st);
+        ui.small("画面参数为目标上限，实时接收尺寸、码率和更新频率可在会话工具中查看。");
     });
 }
 
@@ -644,23 +657,9 @@ fn security(ui: &mut Ui, st: &mut State) {
     ui.add_space(14.0);
 
     card_ret(ui, &pal, Margin { left: 16, right: 12, top: 8, bottom: 8 }, |ui| {
-        row(ui, &pal, "连接前需要确认", "有人连接本机时弹窗询问，避免被静默控制", |ui| {
-            let mut v = st.toggles.confirm;
-            if switch(ui, &pal, &mut v).changed() {
-                st.toggles.confirm = v;
-            }
-        });
+        row(ui, &pal, "连接确认", "新设备需本机确认；已绑定设备须验证密钥", |ui| { ui.label("已启用"); });
         hr(ui, &pal);
-        row(ui, &pal, "端到端加密", "画面与输入在两端加密，中继只转发密文", |ui| {
-            let mut v = st.toggles.e2ee;
-            if switch(ui, &pal, &mut v).changed() {
-                st.toggles.e2ee = v;
-                if !v {
-                    st.toast("关闭后中继节点可看到画面内容，不建议");
-                }
-            }
-        });
-        hr(ui, &pal);
+        row(ui, &pal, "会话加密", "画面、输入及已授权操作均在数据通道中加密", |ui| { ui.label("已启用"); });
         hr(ui, &pal);
         row(ui, &pal, "隐私模式", "共享时在屏幕边缘显示醒目提示，提醒旁边的人注意", |ui| {
             let mut v = st.toggles.privacy;
@@ -673,13 +672,6 @@ fn security(ui: &mut Ui, st: &mut State) {
         hr(ui, &pal);
         row(ui, &pal, "显示器", &format!("检测到 {} 个显示器（多屏切换需真机验证）", crate::platform::display_count()), |ui| {
             ui.label("1 / 1");
-        });
-        hr(ui, &pal);
-        row(ui, &pal, "始终走中继", "P2P 不通时的保底方案，强制开启用于排查", |ui| {
-            let mut v = st.toggles.force_relay;
-            if switch(ui, &pal, &mut v).changed() {
-                st.toggles.force_relay = v;
-            }
         });
         hr(ui, &pal);
         row(ui, &pal, "全屏打开会话", "进入远程会话时自动全屏", |ui| {
@@ -695,7 +687,7 @@ fn security(ui: &mut Ui, st: &mut State) {
             ui,
             &pal,
             "信任的设备",
-            &format!("已信任 {} 台，信任后对方连接不再弹确认", trusted.len()),
+            &format!("已保存 {} 台；有设备密钥可验证回访，旧版仍需确认", trusted.len()),
             |ui| {
                 if button(ui, &pal, if st.show_trusted { "收起" } else { "管理" }, BtnKind::Ghost, vec2(76.0, 30.0)).clicked() {
                     st.show_trusted = !st.show_trusted;
@@ -716,14 +708,14 @@ fn security(ui: &mut Ui, st: &mut State) {
                 ui.add_space(30.0);
             } else {
                 let mut remove: Option<String> = None;
-                for id in &trusted {
+                for (id, saved, verified) in &trusted {
                     let w = ui.available_width();
                     let (r, _) = ui.allocate_exact_size(vec2(w, 32.0), egui::Sense::hover());
                     text(
                         ui.painter(),
                         pos2(r.left() + 4.0, r.center().y),
                         egui::Align2::LEFT_CENTER,
-                        widgets::fmt_id(id),
+                        format!("{} · {}", widgets::fmt_id(id), if *verified { "已绑定设备密钥" } else { "接入需确认" }),
                         theme::FONT_SMALL,
                         pal.text_secondary,
                     );
@@ -732,11 +724,21 @@ fn security(ui: &mut Ui, st: &mut State) {
                     if button(&mut bc, &pal, "移除", BtnKind::Ghost, vec2(60.0, 26.0)).clicked() {
                         remove = Some(id.clone());
                     }
+                    let mut permissions = *saved;
+                    if super::incoming::permission_fields(ui, &mut permissions) {
+                        if let Some(g) = &st.host_grant { g.revoke_device(id); }
+                        match crate::store::set_trust(id, Some(permissions)) {
+                            Ok(()) => st.toast("已更新权限；该设备需重新连接"),
+                            Err(_) => st.toast("保存权限失败"),
+                        }
+                    }
                 }
                 if let Some(id) = remove {
-                    crate::store::remove_trusted(&id);
-                    st.toast("已移除信任设备");
-                    crate::store::audit("移除信任设备", &id);
+                    if let Some(g) = &st.host_grant { g.revoke_device(&id); }
+                    match crate::store::set_trust(&id, None) {
+                        Ok(()) => { st.toast("已撤销设备信任"); crate::store::audit("撤销设备信任", &id); }
+                        Err(_) => st.toast("撤销设备信任写入失败"),
+                    }
                 }
             }
         }

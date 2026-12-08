@@ -27,9 +27,10 @@ class KeepAliveService : Service() {
         startForeground(NOTI_ID, buildNotification())
 
         val prefs = Prefs(this)
-        val server = prefs.nodePlan.registration()
+        val plan = prefs.nodePlan
+        val server = plan.registration()
         if (server.isNotBlank()) {
-            Engine.instance.start(server, prefs.deviceId, prefs.deviceName, filesDir.absolutePath)
+            Engine.instance.start(server, prefs.deviceId, prefs.deviceName, filesDir.absolutePath, noBackupFilesDir.absolutePath, plan.lockedSignal, plan.forcedRelay, plan.mode == "automatic")
         }
     }
 

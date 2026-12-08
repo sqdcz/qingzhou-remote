@@ -1,5 +1,7 @@
 package com.qingzhou.remote
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import android.os.Bundle
 import android.view.View
 import android.content.ClipData
@@ -16,8 +18,20 @@ import androidx.compose.ui.Modifier
 import com.qingzhou.remote.ui.QingzhouApp
 
 class MainActivity : ComponentActivity() {
+    private var invitation by androidx.compose.runtime.mutableStateOf<String?>(null)
+
+    private fun receiveLink(intent: android.content.Intent?) {
+        if (intent?.action == android.content.Intent.ACTION_VIEW) invitation = intent.dataString
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        receiveLink(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) receiveLink(intent)
         enableEdgeToEdge()
         // 不再在这里统一加 systemBarsPadding：那会把会话页也顶下去一条，
         // 刘海区域永远是黑的。内边距交给各页面自己处理（首页走 Scaffold，
@@ -54,7 +68,7 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             androidx.compose.foundation.layout.Box(Modifier.fillMaxSize()) {
-                QingzhouApp()
+                QingzhouApp(invitation) { invitation = null }
             }
         }
     }

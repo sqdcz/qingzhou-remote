@@ -20,7 +20,19 @@ use crate::widgets::{button, draw_icon, text, BtnKind, Icon};
 
 // 高度必须容得下：标题(40) + 身份(40) + ID(20) + 提示条(32) + 信任行(26) + 按钮(30) + 间距。
 // 之前 208 时信任行底 = top+166，按钮顶 = top+160，重叠 6px，视觉上「拒绝」压在信任文字下。
-const DIALOG: Vec2 = Vec2::new(360.0, 232.0);
+const DIALOG: Vec2 = Vec2::new(392.0, 308.0);
+
+pub(super) fn permission_fields(ui: &mut egui::Ui, p: &mut qzoj_proto::permissions::HostPermissions) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        let mut changed = ui.checkbox(&mut p.input, "键鼠").changed();
+        changed |= ui.checkbox(&mut p.clipboard, "剪贴板").changed();
+        changed |= ui.checkbox(&mut p.files, "文件").changed();
+        changed |= ui.checkbox(&mut p.terminal, "终端").changed();
+        changed |= ui.checkbox(&mut p.sunshine_stream, "Sunshine 串流").changed();
+        changed |= ui.checkbox(&mut p.port_forward, "端口转发").changed();
+        changed
+    }).inner
+}
 
 pub fn show(ctx: &egui::Context, st: &mut State) {
     let Some(req) = st.incoming.clone() else { return };
@@ -124,10 +136,14 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                 &p,
                 pos2(tip.left() + 10.0, tip.center().y),
                 Align2::LEFT_CENTER,
-                "接受后对方将看到你的整个屏幕并可操作鼠标键盘",
+                "接受后可观看整个屏幕。勾选以允许其他操作。",
                 theme::FONT_TINY,
                 pal.warning,
             );
+
+            let choices = Rect::from_min_size(pos2(lx, tip.bottom() + 6.0), vec2(DIALOG.x - 40.0, 52.0));
+            let mut fields = ui.new_child(egui::UiBuilder::new().max_rect(choices));
+            permission_fields(&mut fields, &mut st.incoming_permissions);
 
             if req.can_trust {
                 // 信任这台设备
@@ -136,7 +152,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                 // 塞在 18px 高的子区域里会被裁掉一半，点上去像"点不动"。
                 // 现在整行（方框 + 文字）都是热区，点哪儿都能切换。
                 let trust_r = Rect::from_min_size(
-                    pos2(lx, tip.bottom() + 8.0),
+                    pos2(lx, choices.bottom() + 8.0),
                     vec2(DIALOG.x - 40.0, 26.0),
                 );
                 let tresp = ui.interact(trust_r, ui.id().with("trust-toggle"), Sense::click());
@@ -174,7 +190,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                     &p,
                     pos2(box_r.right() + 8.0, trust_r.center().y),
                     Align2::LEFT_CENTER,
-                    "信任这台设备，以后连接不再询问",
+                    "信任此设备，验证设备密钥后可按此权限接入",
                     theme::FONT_SMALL,
                     pal.text_secondary,
                 );
@@ -206,10 +222,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
         });
 
     if accept {
-        if trust {
-            crate::store::add_trusted(&req.from);
-            st.toast("已加入可信设备");
-        }
+
         // pending_accept 内部会 take 掉 st.incoming，这里不要再提前清空，
         // 否则会话号丢失，Answer 永远发不出去。
         crate::net_task::pending_accept(st, true);

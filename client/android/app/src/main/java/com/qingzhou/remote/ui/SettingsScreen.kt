@@ -48,7 +48,7 @@ private fun openPage(context: Context, url: String) {
 
 @Composable
 internal fun SettingsScreen(prefs: Prefs, plan: NodePlan, activeServer: String, onClose: () -> Unit,
-                            onApply: (NodePlan) -> Unit) {
+                            onApply: (NodePlan) -> Unit, invitation: String?, clearInvitation: () -> Unit) {
     val context = LocalContext.current
     var autostart by remember { mutableStateOf(prefs.autostart) }
     var methods by remember { mutableStateOf(prefs.methodOrder) }
@@ -62,9 +62,12 @@ internal fun SettingsScreen(prefs: Prefs, plan: NodePlan, activeServer: String, 
             TextButton(onClick = onClose) { Text("返回") }
             Text("设置", style = MaterialTheme.typography.headlineSmall)
         }
+        ProfileImport(plan, invitation, clearInvitation, onApply)
+        RouteDiagnostics(prefs.lastPeer)
         Text("连接方式", style = MaterialTheme.typography.titleMedium)
         methods.forEach { method -> key(method) {
             val title = when (method) {
+                "moonlight" -> "Moonlight"
                 "qingzhou" -> "轻舟节点"
                 "tailscale" -> "Tailscale"
                 "osmium" -> "Osmium"
@@ -80,6 +83,7 @@ internal fun SettingsScreen(prefs: Prefs, plan: NodePlan, activeServer: String, 
                     OrderHandle(method, methods, drag) { order -> methods = order; prefs.methodOrder = order }
                 }
                 if (method in expanded) when (method) {
+                    "moonlight" -> MoonlightSettings(hosts = plan.sunshineHosts, policy = plan.mode)
                     "qingzhou" -> NodeEditor(plan, activeServer, onApply)
                     "tailscale" -> TailnetPanel(prefs, plan)
                     "osmium", "crossdesk" -> {
@@ -220,10 +224,14 @@ private fun NodeEditor(plan: NodePlan, activeServer: String, onApply: (NodePlan)
     plan.nodes.forEach { node -> key(node.address) {
         Row(drag.row(node.address).fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerHighest),
             verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(checked = node.selected, enabled = if (node.selected) plan.selected.size > 1 else canSelectMore,
-                onCheckedChange = { check -> onApply(plan.copy(nodes = plan.nodes.map { if (it == node) it.copy(selected = check) else it })) })
+            Checkbox(checked = node.selected, enabled = node.selected || canSelectMore,
+                onCheckedChange = { check ->
+                    val nodes = plan.nodes.map { if (it == node) it.copy(selected = check) else it }
+                    onApply(plan.copy(nodes = nodes, lockedSignal = plan.lockedSignal.takeUnless { !check && it == node.address }.orEmpty(),
+                        forcedRelay = plan.forcedRelay.takeIf { nodes.any(ServerNode::selected) }.orEmpty()))
+                })
             Text(if (node.address == Prefs.OFFICIAL_SERVER) "官方 · " + node.address else node.address, Modifier.weight(1f))
-            if (!node.selected && node.address != Prefs.OFFICIAL_SERVER) TextButton(onClick = {
+            if (!node.selected) TextButton(onClick = {
                 onApply(plan.copy(nodes = plan.nodes - node))
             }) { Text("移除") }
             OrderHandle(node.address, plan.nodes.map { it.address }, drag) { order ->
@@ -237,9 +245,29 @@ private fun NodeEditor(plan: NodePlan, activeServer: String, onApply: (NodePlan)
     TextButton(enabled = canSelectMore && endpoint != null && plan.nodes.none { it.address.equals(endpoint, ignoreCase = true) }, onClick = {
         endpoint?.let { onApply(plan.copy(nodes = plan.nodes + ServerNode(it, true))); address = "" }
     }) { Text("添加并勾选节点") }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(if (plan.parallel) "并行拨号 · 首个成功节点" else "顺序拨号 · 从上到下", Modifier.weight(1f))
-        Switch(checked = plan.parallel, onCheckedChange = { onApply(plan.copy(parallel = it)) })
+    if (plan.selected.isNotEmpty()) {
+        var relay by rememberSaveable { mutableStateOf("") }
+        val relayEndpoint = serverEndpoint(relay, requirePort = true)
+        OutlinedTextField(value = relay, onValueChange = { relay = it }, label = { Text("中继地址 · 主机:端口") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
+        TextButton(enabled = plan.relays.size < 32 && relayEndpoint != null && relayEndpoint !in plan.relays, onClick = {
+            relayEndpoint?.let { onApply(plan.copy(relays = plan.relays + it)); relay = "" }
+        }) { Text("添加中继") }
+        Text("线路选择", style = MaterialTheme.typography.titleSmall)
+        val options = listOf("自动择路" to plan.copy(parallel = true, lockedSignal = "", forcedRelay = ""),
+            "顺序尝试" to plan.copy(parallel = false, lockedSignal = "", forcedRelay = "")) +
+            plan.selected.map { "锁定信令 · $it" to plan.copy(parallel = true, lockedSignal = it, forcedRelay = "") } +
+            plan.relays.map { "强制中继 · $it" to plan.copy(parallel = true, lockedSignal = "", forcedRelay = it) }
+        var open by remember { mutableStateOf(false) }
+        Box {
+            OutlinedButton(onClick = { open = true }) { Text(options.firstOrNull { it.second == plan }?.first ?: "选择线路策略") }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                options.forEach { (title, next) -> DropdownMenuItem(text = { Text(title) }, onClick = {
+                    open = false
+                    onApply(next)
+                }) }
+            }
+        }
     }
 }
 

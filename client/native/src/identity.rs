@@ -38,16 +38,7 @@ fn seed() -> u64 {
         .unwrap_or(12345)
 }
 
-fn rand_str(len: usize, alphabet: &[u8], mut x: u64) -> String {
-    let mut s = String::with_capacity(len);
-    for _ in 0..len {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        s.push(alphabet[(x % alphabet.len() as u64) as usize] as char);
-    }
-    s
-}
+
 
 fn derive_id(mut x: u64) -> String {
     x ^= 0x5DEECE66D;
@@ -69,26 +60,24 @@ pub fn load_or_create() -> (String, String, String) {
 
     if let Ok(text) = std::fs::read_to_string(&path) {
         let id = extract(&text, "id");
-        let pwd = extract(&text, "password");
-        if !id.is_empty() && !pwd.is_empty() {
-            return (id, pwd, quick_code(x));
+        if !id.is_empty() {
+            return (id, random_pwd(), quick_code());
         }
     }
 
     let id = derive_id(x);
-    let pwd = rand_str(6, &[LOWER, DIGITS].concat(), x ^ 0x9E37);
+    let pwd = random_pwd();
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(
         &path,
-        format!("{{\n  \"id\": \"{id}\",\n  \"password\": \"{pwd}\"\n}}\n"),
+        serde_json::json!({ "id": id }).to_string(),
     );
-    (id, pwd, quick_code(x))
+    (id, pwd, quick_code())
 }
 
-fn quick_code(mut x: u64) -> String {
-    x ^= 0x2545F491;
-    let s = rand_str(6, &[LOWER, DIGITS].concat(), x);
-    format!("{}-{}", &s[0..3].to_uppercase(), &s[3..6].to_uppercase())
+pub fn quick_code() -> String {
+    let s = random_pwd();
+    format!("{}-{}", &s[..4].to_uppercase(), &s[4..].to_uppercase())
 }
 
 /// 极简 JSON 取值：只认平铺的字符串字段，够用就行
@@ -104,6 +93,29 @@ fn extract(text: &str, key: &str) -> String {
     rest[..q2].to_string()
 }
 
+/// The signing seed never leaves the viewer's per-user application data directory.
+pub fn sign_challenge(challenge: &[u8; 32]) -> std::io::Result<qzoj_proto::Control> {
+    use std::io::Write;
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("device-signing-key");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let seed = match opts.open(&path) {
+        Ok(mut file) => { let key = qzoj_proto::crypto::random_secret(); file.write_all(&key)?; file.sync_all()?; key }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => std::fs::read(&path)?.try_into()
+            .map_err(|_| std::io::ErrorKind::InvalidData)?,
+        Err(err) => return Err(err),
+    };
+    Ok(qzoj_proto::crypto::sign_device_challenge(&seed, challenge))
+}
+
 pub fn random_pwd() -> String {
-    rand_str(6, &[LOWER, DIGITS].concat(), seed())
+    let alphabet = [LOWER, DIGITS].concat();
+    qzoj_proto::crypto::random_secret().iter().take(8)
+        .map(|b| alphabet[usize::from(*b) % alphabet.len()] as char).collect()
 }

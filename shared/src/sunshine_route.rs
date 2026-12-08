@@ -1,0 +1,259 @@
+//! GameStream /serverinfo only identifies a candidate. Moonlight verifies its paired TLS certificate.
+use crate::endpoint::{self, DirectNetwork};
+use std::{
+    collections::VecDeque,
+    io::Read,
+    net::IpAddr,
+    sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant},
+};
+use xml::reader::{EventReader, XmlEvent};
+
+pub const BRIDGE: &str = "127.0.0.1:47989";
+const TIMEOUT: Duration = Duration::from_millis(1400);
+const MAX_XML: usize = 64 * 1024;
+
+fn identity(xml: &[u8]) -> Result<String, String> {
+    let mut depth = 0;
+    let mut root_ok = false;
+    let mut in_id = false;
+    let mut unique = None;
+    for event in EventReader::new(xml) {
+        match event.map_err(|_| "Sunshine 的 XML 响应无效")? {
+            XmlEvent::StartElement {
+                name, attributes, ..
+            } => {
+                if in_id {
+                    return Err("Sunshine 主机标识无效".into());
+                }
+                depth += 1;
+                if depth == 1 {
+                    root_ok = name.local_name == "root"
+                        && attributes
+                            .iter()
+                            .any(|a| a.name.local_name == "status_code" && a.value == "200");
+                } else if depth == 2 && name.local_name == "uniqueid" {
+                    if unique.is_some() {
+                        return Err("Sunshine 主机标识重复".into());
+                    }
+                    unique = Some(String::new());
+                    in_id = true;
+                }
+            }
+            XmlEvent::Characters(s) | XmlEvent::CData(s) if in_id => {
+                unique.as_mut().unwrap().push_str(&s)
+            }
+            XmlEvent::EndElement { .. } => {
+                if depth == 2 {
+                    in_id = false;
+                }
+                depth -= 1;
+            }
+            _ => (),
+        }
+    }
+    unique
+        .filter(|id| {
+            root_ok
+                && !id.is_empty()
+                && id.len() <= 128
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        .ok_or_else(|| "Sunshine 未返回成功状态和有效的主机标识".into())
+}
+
+pub fn probe(host: &str) -> Result<String, String> {
+    probe_endpoint(host).map(|(id, _)| id)
+}
+
+fn probe_endpoint(host: &str) -> Result<(String, DirectNetwork), String> {
+    let (name, port) = endpoint::parse(host, Some(47989)).ok_or("Sunshine 主机地址无效")?;
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(TIMEOUT)
+        .build();
+    let response = agent
+        .get(&format!("http://{name}:{port}/serverinfo"))
+        .call()
+        .map_err(|_| "无法读取 Sunshine 主机信息")?;
+    if response.status() != 200 {
+        return Err("Sunshine 响应状态无效".into());
+    }
+    let network = endpoint::direct_network(response.remote_addr().ip());
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take((MAX_XML + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Sunshine 响应不完整")?;
+    if bytes.len() > MAX_XML {
+        return Err("Sunshine 响应过大".into());
+    }
+    Ok((identity(&bytes)?, network))
+}
+
+fn lan(host: &str) -> bool {
+    endpoint::parse(host, Some(47989)).is_some_and(|(name, _)| {
+        let addr = name.trim_matches(['[', ']']);
+        addr.parse::<IpAddr>()
+            .map(|ip| endpoint::direct_network(ip) == DirectNetwork::Lan)
+            .unwrap_or_else(|_| {
+                !addr.contains('.') || addr.to_ascii_lowercase().ends_with(".local")
+            })
+    })
+}
+
+pub fn locked(mode: &str) -> bool {
+    !matches!(mode, "automatic" | "ordered" | "locked_signal")
+}
+
+/// A direct result is eligible only after the user has bound the expected host ID.
+/// None asks the caller to open its authenticated, permission-checked session bridge.
+pub fn direct(hosts: &[String], mode: &str, expected: &str) -> Option<String> {
+    if locked(mode) || expected.is_empty() {
+        return None;
+    }
+    let mut targets: Vec<_> = hosts
+        .iter()
+        .take(16)
+        .filter(|s| endpoint::parse(s, Some(47989)).is_some())
+        .cloned()
+        .collect();
+    if mode != "ordered" {
+        targets.sort_by_key(|host| !lan(host));
+    }
+    let lan_candidates = targets.iter().take_while(|host| lan(host)).count();
+    let mut finished = vec![false; targets.len()];
+    let queue = Arc::new(Mutex::new(
+        targets.into_iter().enumerate().collect::<VecDeque<_>>(),
+    ));
+    let (send, receive) = mpsc::channel();
+    for _ in 0..4.min(finished.len()) {
+        let queue = queue.clone();
+        let send = send.clone();
+        let expected = expected.to_owned();
+        std::thread::spawn(move || loop {
+            let Some((index, host)) = queue.lock().unwrap().pop_front() else {
+                break;
+            };
+            let matched = probe_endpoint(&host)
+                .ok()
+                .filter(|(id, _)| id.eq_ignore_ascii_case(&expected))
+                .map(|(_, network)| (host, network));
+            if send.send((index, matched)).is_err() {
+                break;
+            }
+        });
+    }
+    drop(send);
+    let deadline = Instant::now() + TIMEOUT * 3;
+    let mut best: Option<(usize, String)> = None;
+    while let Ok((index, result)) =
+        receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        finished[index] = true;
+        if let Some((host, network)) = result {
+            if mode != "ordered" && network == DirectNetwork::Lan {
+                return Some(host);
+            }
+            if best
+                .as_ref()
+                .map_or(true, |(prior, _)| mode == "ordered" && index < *prior)
+            {
+                best = Some((index, host));
+            }
+        }
+        if best.as_ref().is_some_and(|(index, _)| {
+            let wait_for = if mode == "ordered" {
+                *index
+            } else {
+                lan_candidates
+            };
+            finished[..wait_for].iter().all(|done| *done)
+        }) {
+            break;
+        }
+    }
+    best.map(|(_, host)| host)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn checks_success_and_unique_direct_child() {
+        assert_eq!(identity(br#"<root status_code="200"><hostname>PC</hostname><uniqueid>a-b</uniqueid></root>"#).unwrap(), "a-b");
+        for body in [
+            r#"<root status_code="401"><uniqueid>a</uniqueid></root>"#,
+            r#"<root status_code="200"><wrap><uniqueid>a</uniqueid></wrap></root>"#,
+            r#"<root status_code="200"><uniqueid>a</uniqueid><uniqueid>b</uniqueid></root>"#,
+        ] {
+            assert!(identity(body.as_bytes()).is_err());
+        }
+    }
+    #[test]
+    fn matching_serverinfo_selects_only_the_bound_host() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+        fn serve(id: &'static str) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = listener.local_addr().unwrap().to_string();
+            (
+                target,
+                std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = BufReader::new(&stream);
+                    let mut line = String::new();
+                    request.read_line(&mut line).unwrap();
+                    assert_eq!(line.trim(), "GET /serverinfo HTTP/1.1");
+                    loop {
+                        line.clear();
+                        request.read_line(&mut line).unwrap();
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
+                    }
+                    let body =
+                        format!(r#"<root status_code="200"><uniqueid>{id}</uniqueid></root>"#);
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                }),
+            )
+        }
+        let (wrong, wrong_server) = serve("different-id");
+        let (right, right_server) = serve("bound-id");
+        assert_eq!(
+            direct(&[wrong, right.clone()], "ordered", "BOUND-ID"),
+            Some(right)
+        );
+        wrong_server.join().unwrap();
+        right_server.join().unwrap();
+    }
+    #[test]
+    fn stalled_serverinfo_times_out() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap().to_string();
+        // The listening socket completes the TCP handshake but never returns an HTTP response.
+        let start = Instant::now();
+        assert!(probe(&target).is_err());
+        assert!(start.elapsed() < TIMEOUT + Duration::from_secs(3));
+    }
+    #[test]
+    fn fallback_preserves_locks_and_binding() {
+        let hosts = vec!["127.0.0.1".to_owned()];
+        assert!(!locked("locked_signal"));
+        for mode in ["forced_relay", "unknown"] {
+            assert!(direct(&hosts, mode, "abc").is_none());
+        }
+        assert!(direct(&hosts, "automatic", "").is_none());
+    }
+}

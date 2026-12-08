@@ -12,8 +12,8 @@ android {
         applicationId = "com.qingzhou.remote"
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "1.0.1-beta.11"
+        versionCode = 13
+        versionName = "1.0.1-beta.12"
 
         ndk {
             // 覆盖真机：ARMv8 主流、ARMv7 老机；x86_64 供模拟器
@@ -57,6 +57,8 @@ android {
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.09.03")
     implementation(composeBom)
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    implementation("com.google.zxing:core:3.4.1")
     testImplementation("junit:junit:4.13.2")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")

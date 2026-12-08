@@ -47,12 +47,13 @@ pub struct SignalLink {
 }
 
 impl SignalLink {
-    pub(super) fn register(addr: &str, stream: std::net::TcpStream, hello: Hello, ctx: egui::Context, cancelled: &AtomicBool, peer: Option<&str>) -> Result<Self, String> {
+    pub(super) fn register(addr: &str, stream: std::net::TcpStream, hello: Hello, ctx: egui::Context, cancelled: &AtomicBool, peer: Option<&str>, probe_relays: bool) -> Result<Self, String> {
         if cancelled.load(Ordering::Acquire) { return Err("已取消".into()); }
         let t0 = Instant::now();
         let peer_addr = stream.peer_addr().map_err(|err| err.to_string())?;
         let mut conn = Conn::adopt(stream, Path::Unknown);
-        conn.send_raw(Kind::Hello, &encode_probe_hello(&hello))?;
+        if probe_relays { conn.send_raw(Kind::Hello, &encode_probe_hello(&hello)[HEADER_LEN..])?; }
+        else { conn.send(&Msg::Hello(hello.clone()))?; }
 
         // 等 HelloAck。第一个包就是往返测量的样本
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -172,7 +173,7 @@ impl SignalLink {
                         let ev = match kind {
                             Kind::RelayProbeOffer => {
                                 if let Ok(offer) = decode::<RelayProbeOffer>(&payload) {
-                                    if offer.session != 0 && probe_session.load(Ordering::Acquire) == offer.session
+                                    if probe_relays && offer.session != 0 && probe_session.load(Ordering::Acquire) == offer.session
                                         && !probing.swap(true, Ordering::AcqRel) {
                                         let busy = probing.clone();
                                         let out = beat_out.clone();

@@ -14,6 +14,38 @@ use sha2::{Digest, Sha256};
 
 use crate::SessionId;
 
+pub fn random_secret() -> [u8; 32] {
+    ChaCha20Poly1305::generate_key(&mut chacha20poly1305::aead::OsRng).into()
+}
+
+/// Bind the host-generated nonce to the viewer’s own dial target and authenticated session.
+pub fn bound_device_challenge(nonce: &[u8; 32], host_id: &str, session: SessionId) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"qingzhou-paired-host-v1");
+    h.update(session.to_be_bytes());
+    h.update(nonce);
+    h.update(host_id.as_bytes());
+    h.finalize().into()
+}
+
+fn device_proof_message(challenge: &[u8; 32]) -> Vec<u8> {
+    [b"qingzhou-device-proof-v1".as_slice(), challenge].concat()
+}
+
+pub fn sign_device_challenge(seed: &[u8; 32], challenge: &[u8; 32]) -> crate::Control {
+    use ed25519_dalek::{Signer, SigningKey};
+    let signing = SigningKey::from_bytes(seed);
+    crate::Control::DeviceProof { key: signing.verifying_key().to_bytes(),
+        signature: signing.sign(&device_proof_message(challenge)).to_bytes().to_vec() }
+}
+
+pub fn verified_device_key(challenge: &[u8; 32], proof: crate::Control) -> Option<[u8; 32]> {
+    use ed25519_dalek::{Signature, VerifyingKey};
+    let crate::Control::DeviceProof { key, signature } = proof else { return None; };
+    VerifyingKey::from_bytes(&key).ok()?.verify_strict(&device_proof_message(challenge), &Signature::from_slice(&signature).ok()?).ok()?;
+    Some(key)
+}
+
 /// 从密码派生 32 字节密钥
 pub fn derive_key(password: &str, session: SessionId) -> [u8; 32] {
     let mut h = Sha256::new();

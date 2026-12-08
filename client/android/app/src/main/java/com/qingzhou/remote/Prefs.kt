@@ -14,13 +14,59 @@ import org.json.JSONObject
  */
 data class ServerNode(val address: String, val selected: Boolean)
 
-data class NodePlan(val nodes: List<ServerNode>, val parallel: Boolean) {
+data class NodePlan(
+    val nodes: List<ServerNode>, val parallel: Boolean, val name: String = "我的节点",
+    val relays: List<String> = emptyList(), val lockedSignal: String = "", val forcedRelay: String = "",
+    val sunshineHosts: List<String> = emptyList(),
+) {
+    val mode get() = when {
+        lockedSignal.isNotEmpty() -> "locked_signal"
+        forcedRelay.isNotEmpty() -> "forced_relay"
+        parallel -> "automatic"
+        else -> "ordered"
+    }
     val selected get() = nodes.filter { it.selected }.map { it.address }
-    fun registration(): String = if (selected.size == 1) selected.first() else JSONObject()
-        .put("nodes", JSONArray(selected)).put("parallel", parallel).toString()
+    fun registration(): String {
+        val signals = if (lockedSignal.isEmpty()) selected else listOf(lockedSignal)
+        return when (signals.size) {
+            0 -> ""
+            1 -> signals.first()
+            else -> JSONObject().put("nodes", JSONArray(signals)).put("parallel", parallel).toString()
+        }
+    }
+    fun stored(): JSONObject {
+        val rows = JSONArray()
+        nodes.forEach { rows.put(JSONObject().put("address", it.address).put("selected", it.selected)) }
+        return JSONObject().put("nodes", rows).put("parallel", parallel).put("name", name)
+            .put("sunshine_hosts", JSONArray(sunshineHosts)).put("relays", JSONArray(relays)).put("lockedSignal", lockedSignal).put("forcedRelay", forcedRelay)
+    }
+    companion object {
+        fun fromStorage(json: JSONObject): NodePlan {
+            val rows = json.getJSONArray("nodes")
+            val nodes = (0 until rows.length()).map {
+                val row = rows.getJSONObject(it)
+                ServerNode(row.getString("address"), row.getBoolean("selected"))
+            }.distinctBy { it.address }
+            return NodePlan(nodes, json.optBoolean("parallel"), json.optString("name", "我的节点"),
+                json.optJSONArray("relays")?.let { arr -> List(arr.length()) { arr.getString(it) } }.orEmpty(),
+                json.optString("lockedSignal"), json.optString("forcedRelay"),
+                json.optJSONArray("sunshine_hosts")?.let { arr -> List(arr.length()) { arr.getString(it) } }.orEmpty())
+        }
+
+        fun imported(text: String): NodePlan {
+            val json = JSONObject(com.qingzhou.remote.core.NativeBridge.nativeImportProfile(text))
+            val policy = json.getJSONObject("policy")
+            fun addresses(key: String) = json.getJSONArray(key).let { arr -> List(arr.length()) { arr.getString(it) } }
+            val mode = policy.getString("mode")
+            return NodePlan(addresses("signals").map { ServerNode(it, true) }, mode != "ordered", json.getString("name"),
+                addresses("relays"), if (mode == "locked_signal") policy.getString("address") else "",
+                if (mode == "forced_relay") policy.getString("address") else "",
+                if (json.has("sunshine_hosts")) addresses("sunshine_hosts") else emptyList())
+        }
+    }
 }
 
-class Prefs(ctx: Context) {
+class Prefs(ctx: Context, private val videoPeer: String = "") {
     private val sp = ctx.getSharedPreferences("qingzhou", Context.MODE_PRIVATE)
 
     var deviceId: String
@@ -41,7 +87,7 @@ class Prefs(ctx: Context) {
     }
 
     val server: String
-        get() = sp.getString("server", null)?.takeIf { it.isNotBlank() } ?: OFFICIAL_SERVER
+        get() = sp.getString("server", null)?.takeIf { it.isNotBlank() } ?: ""
 
     val customServer: String
         get() = sp.getString("custom_server", null) ?: server.takeUnless { it == OFFICIAL_SERVER }.orEmpty()
@@ -51,32 +97,37 @@ class Prefs(ctx: Context) {
         sp.edit().putString("server", address).putString("custom_server", custom).apply()
     }
 
+    private fun profileArchive(): JSONObject = runCatching { JSONObject(sp.getString("saved_node_plans", "{}").orEmpty()) }
+        .getOrDefault(JSONObject())
+
+    val savedPlans: List<NodePlan>
+        get() = profileArchive().let { archive -> archive.keys().asSequence().sorted().mapNotNull {
+            runCatching { NodePlan.fromStorage(archive.getJSONObject(it)) }.getOrNull()
+        }.toList() }
+
     var nodePlan: NodePlan
         get() {
             val stored = sp.getString("node_plan", null)
             if (stored != null) runCatching {
                 val json = JSONObject(stored)
-                val rows = json.getJSONArray("nodes")
-                val nodes = (0 until rows.length()).map {
-                    val row = rows.getJSONObject(it)
-                    ServerNode(row.getString("address"), row.getBoolean("selected"))
-                }.distinctBy { it.address }
-                if (nodes.any { it.selected }) return NodePlan(nodes, json.optBoolean("parallel"))
+                return NodePlan.fromStorage(json)
             }
-            return NodePlan(listOf(server, customServer, OFFICIAL_SERVER).filter(String::isNotBlank)
+            return NodePlan(listOf(server, customServer).filter(String::isNotBlank)
                 .distinct().map { ServerNode(it, it == server) }, false)
         }
         set(value) {
-            require(value.selected.isNotEmpty())
-            val nodes = JSONArray()
-            value.nodes.forEach { nodes.put(JSONObject().put("address", it.address).put("selected", it.selected)) }
-            sp.edit().putString("node_plan", JSONObject().put("nodes", nodes).put("parallel", value.parallel).toString())
-                .putString("server", value.selected.first()).apply()
+            val archive = profileArchive()
+            val previous = nodePlan
+            if (previous.name != value.name && previous.selected.isNotEmpty()) archive.put(previous.name, previous.stored())
+            val json = value.stored()
+            archive.put(value.name, json)
+            sp.edit().putString("node_plan", json.toString()).putString("saved_node_plans", archive.toString())
+                .putString("server", value.selected.firstOrNull().orEmpty()).apply()
         }
 
     var methodOrder: List<String>
-        get() = (sp.getString("method_order", "").orEmpty().split(',') + listOf("qingzhou", "tailscale", "osmium", "crossdesk", "rustdesk"))
-            .filter { it in setOf("qingzhou", "tailscale", "osmium", "crossdesk", "rustdesk") }.distinct()
+        get() = (sp.getString("method_order", "").orEmpty().split(',') + listOf("qingzhou", "tailscale", "osmium", "crossdesk", "rustdesk", "moonlight"))
+            .filter { it in setOf("qingzhou", "tailscale", "osmium", "crossdesk", "rustdesk", "moonlight") }.distinct()
         set(value) = sp.edit().putString("method_order", value.joinToString(",")).apply()
     var expandedMethods: Set<String>
         get() = sp.getStringSet("expanded_methods", setOf("qingzhou"))!!.toSet()
@@ -97,29 +148,40 @@ class Prefs(ctx: Context) {
     private val legacyQuality get() = sp.getInt("quality", 1).coerceIn(0, 2)
     private val legacyCustom get() = sp.getBoolean("custom_video", false)
 
+    var lastRoute: String
+        get() = sp.getString("last_route/" + videoPeer, "").orEmpty()
+        set(value) = sp.edit().putString("last_route/" + videoPeer, value).apply()
+
+    private val peerKey get() = "video/$videoPeer/"
+    var videoMode: Int
+        get() = sp.getInt(peerKey + "mode", 1).coerceIn(0, 2)
+        set(value) = sp.edit().putInt(peerKey + "mode", value.coerceIn(0, 2)).apply()
+    private fun videoValue(key: String, presets: List<Int>, legacy: Int): Int =
+        sp.getInt(peerKey + videoMode + "/" + key, if (videoMode == 1) legacy else presets[videoMode])
+    private fun saveVideo(key: String, value: Int) = sp.edit().putInt(peerKey + videoMode + "/" + key, value).apply()
+
     var maxEdge: Int
-        get() = sp.getInt("video_edge", if (legacyCustom) sp.getInt("max_edge", 1920)
-            else listOf(1280, 1920, 7680)[legacyQuality]).coerceIn(640, 7680)
-        set(v) = sp.edit().putInt("video_edge", v).apply()
+        get() = videoValue("edge", listOf(1280, 1920, 3840), sp.getInt("video_edge", if (legacyCustom)
+            sp.getInt("max_edge", 1920) else listOf(1280, 1920, 7680)[legacyQuality])).coerceIn(640, 7680)
+        set(value) = saveVideo("edge", value)
     var bitrate: Int
-        get() = sp.getInt("video_kbps", if (legacyCustom) sp.getInt("bitrate_kbps", 8000)
-            else listOf(1000, 4000, 8000)[legacyQuality]).coerceIn(500, 100000)
-        set(v) = sp.edit().putInt("video_kbps", v).apply()
-
-    /** 目标帧率：30 或 60。局域网下 60 明显更跟手，跨网建议留 30 */
+        get() = videoValue("kbps", listOf(2000, 4000, 16000), sp.getInt("video_kbps", if (legacyCustom)
+            sp.getInt("bitrate_kbps", 8000) else listOf(1000, 4000, 8000)[legacyQuality])).coerceIn(500, 100000)
+        set(value) = saveVideo("kbps", value)
     var fps: Int
-        get() = sp.getInt("fps", 30).let { if (it >= 60) 60 else 30 }
-        set(v) = sp.edit().putInt("fps", if (v >= 60) 60 else 30).apply()
-
-    /** 编码偏好：0=自动，1=H.264，2=JPEG */
+        get() = videoValue("fps", listOf(60, 30, 60), sp.getInt("fps", 30)).let { if (it >= 60) 60 else 30 }
+        set(value) = saveVideo("fps", value)
     var codecPref: Int
-        get() = sp.getInt("codec_pref", 2).coerceIn(0, 2)
-        set(v) = sp.edit().putInt("codec_pref", v.coerceIn(0, 2)).apply()
+        get() = videoValue("codec", listOf(2, 2, 2), sp.getInt("codec_pref", 2)).coerceIn(0, 2)
+        set(value) = saveVideo("codec", value)
+    var encodingQuality: Int
+        get() = videoValue("quality", listOf(0, 1, 2), legacyQuality).coerceIn(0, 2)
+        set(value) = saveVideo("quality", value)
 
     /** 操作方式：true=触控板（相对移动），false=直接点击（绝对映射） */
     var touchpad: Boolean
-        get() = sp.getBoolean("touchpad", true)
-        set(v) = sp.edit().putBoolean("touchpad", v).apply()
+        get() = sp.getBoolean(peerKey + "touchpad", sp.getBoolean("touchpad", true))
+        set(v) = sp.edit().putBoolean(peerKey + "touchpad", v).apply()
 
     /** 开机自启：开机后保持信令在线，打开 App 就能立刻连 */
     var autostart: Boolean

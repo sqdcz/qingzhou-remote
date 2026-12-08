@@ -1,0 +1,206 @@
+//! Only the official portable engine beside Qingzhou can be launched by this panel.
+use std::{
+    io,
+    os::windows::{
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::Mutex,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+pub(super) fn directory() -> io::Result<PathBuf> {
+    Ok(std::env::current_exe()?
+        .parent()
+        .ok_or(io::ErrorKind::NotFound)?
+        .join("engines/Sunshine"))
+}
+
+pub(super) struct OwnedEngine {
+    child: Mutex<Child>,
+    _job: OwnedHandle,
+}
+
+impl OwnedEngine {
+    pub(super) fn exited(&self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.child
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .try_wait()
+    }
+}
+
+// This also covers tray exit and crashes that bypass Rust destructors. The process
+// may launch games; those belong to the user and break away from our job.
+fn lifetime_job() -> io::Result<OwnedHandle> {
+    use windows_sys::Win32::System::JobObjects::*;
+    let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+    let set = unsafe {
+        SetInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        )
+    };
+    if set == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(job)
+}
+
+fn supervise(mut child: Child, job: OwnedHandle) -> io::Result<OwnedEngine> {
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+        let error = io::Error::last_os_error();
+        let _ = child.kill();
+        return Err(error);
+    }
+    Ok(OwnedEngine {
+        child: Mutex::new(child),
+        _job: job,
+    })
+}
+
+fn spawn_engine(directory: &Path) -> io::Result<OwnedEngine> {
+    let job = lifetime_job()?;
+    let child = Command::new(directory.join("sunshine.exe"))
+        .current_dir(directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    supervise(child, job)
+}
+
+pub(super) fn start() -> Result<OwnedEngine, String> {
+    let directory = directory().map_err(|e| e.to_string())?;
+    start_from(&directory)
+}
+
+fn start_from(directory: &Path) -> Result<OwnedEngine, String> {
+    // Serialize the check-and-spawn interval across multiple Qingzhou windows/processes.
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
+        System::Threading::CreateMutexW,
+    };
+    let name: Vec<u16> = "Local\\Qingzhou.Sunshine.Start"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if raw.is_null() {
+        return Err(format!(
+            "无法检查并行启动状态：{}",
+            io::Error::last_os_error()
+        ));
+    }
+    let already_starting = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    let _startup_guard = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if already_starting {
+        return Err("另一个轻舟进程正在启动 Sunshine".into());
+    }
+    let system_root = std::env::var_os("SystemRoot").ok_or("无法确定 Windows 系统目录")?;
+    let listing = Command::new(Path::new(&system_root).join("System32/tasklist.exe"))
+        .args(["/FO", "CSV", "/NH", "/FI", "IMAGENAME eq sunshine.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("检查已运行的 Sunshine 失败：{e}"))?;
+    if !listing.status.success() {
+        return Err("无法确认已有 Sunshine 进程，请在任务管理器中检查".into());
+    }
+    if String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .any(|line| {
+            line.split(',')
+                .next()
+                .unwrap_or("")
+                .trim_matches('"')
+                .eq_ignore_ascii_case("sunshine.exe")
+        })
+    {
+        return Err("本机已有 Sunshine 正在运行，请使用既有引擎完成配置和配对".into());
+    }
+    spawn_engine(directory).map_err(|e| format!("启动组合包 Sunshine 失败：{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bundled_process_uses_fixed_filename_and_own_handle() {
+        let temp =
+            std::env::temp_dir().join(format!("qingzhou-bundle-test-{}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        assert!(spawn_engine(&temp).is_err());
+        // A harmless Windows utility stands in for the portable host. No real service starts.
+        let root = std::env::var_os("SystemRoot").unwrap();
+        std::fs::copy(
+            Path::new(&root).join("System32/whoami.exe"),
+            temp.join("sunshine.exe"),
+        )
+        .unwrap();
+        let engine = spawn_engine(&temp).unwrap();
+        assert!(engine.child.lock().unwrap().wait().unwrap().success());
+        drop(engine);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+    #[test]
+    fn refuses_concurrent_engine_and_only_terminates_its_owned_child() {
+        let temp =
+            std::env::temp_dir().join(format!("qingzhou-existing-sunshine-{}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        let executable = temp.join("sunshine.exe");
+        let root = std::env::var_os("SystemRoot").unwrap();
+        std::fs::copy(Path::new(&root).join("System32/cmd.exe"), &executable).unwrap();
+        let new_fixture = || {
+            Command::new(&executable)
+                .args(["/d", "/q"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap()
+        };
+        let mut existing = new_fixture();
+        let result = start_from(&temp);
+        let untouched = existing.try_wait().unwrap().is_none();
+        let _ = existing.kill();
+        let _ = existing.wait();
+        assert!(untouched && matches!(result, Err(message) if message.contains("已有 Sunshine")));
+        let engine = supervise(new_fixture(), lifetime_job().unwrap()).unwrap();
+        assert!(engine.exited().unwrap().is_none());
+        // Duplicating the wait handle lets the test observe exit after the owner is dropped.
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn WaitForSingleObject(handle: *mut std::ffi::c_void, millis: u32) -> u32;
+        }
+        let handle = engine
+            .child
+            .lock()
+            .unwrap()
+            .as_handle()
+            .try_clone_to_owned()
+            .unwrap();
+        drop(engine);
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle.as_raw_handle(), 3000) },
+            0
+        );
+        drop(handle);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+}

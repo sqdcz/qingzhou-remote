@@ -36,6 +36,9 @@ object Json {
         "lan_device" -> Event.LanDevice(
             o.optString("id"), o.optString("name"), o.optString("platform"), o.optString("addr")
         )
+        "permissions" -> o.optJSONObject("grants")?.let { grants ->
+            Event.Permissions(grants.keys().asSequence().filter { grants.opt(it) is Boolean }.associateWith { grants.getBoolean(it) })
+        }
         "clipboard" -> Event.Clipboard(o.optString("text"))
         "incoming_rejected" -> Event.IncomingRejected(o.optString("from"))
         "file_begin" -> Event.FileBegin(

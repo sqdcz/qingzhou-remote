@@ -1,6 +1,6 @@
 [package]
 name = "qingzhou-native"
-version = "1.0.1-beta.11"
+version = "1.0.1-beta.12"
 edition = "2021"
 rust-version = "1.80"
 # 把图标 + 版本信息嵌进 Windows exe（见 build.rs），否则资源管理器里是白纸图标
@@ -14,9 +14,15 @@ egui = "0.31"
 qzoj-proto = { path = "../../shared", features = ["directory-fetch"] }
 sha2 = "0.10"
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rqrr = "0.10"
+qrcode = { version = "0.14", default-features = false }
+tempfile = "3"
 # H.264 软编软解。BSD 许可，编解码一体，不用拉 ffmpeg。
 # 只在 native 端用：安卓端走系统 MediaCodec 硬解，不背这份 C++ 依赖。
 openh264 = { version = "0.6", features = ["source"] }
+openh264-sys2 = "0.6"
 hex = "0.4"
 # 托盘：直接用 Win32（Shell_NotifyIcon + TrackPopupMenu）。
 # 之前用 tray-icon 0.19 + muda 0.15，两个包袱：
@@ -33,7 +39,7 @@ webview2-com = "0.36"
 windows-core = "0.60"
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 wry = { version = "=0.50.5", default-features = false, features = ["protocol"] }
-windows-sys = { version = "0.59", features = ["Win32_System_Registry", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.59", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [profile.release]
 opt-level = "s"

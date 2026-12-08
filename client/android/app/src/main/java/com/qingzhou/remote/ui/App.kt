@@ -116,16 +116,16 @@ private fun scheme(dark: Boolean) = if (dark) {
 }
 
 @Composable
-fun QingzhouApp() {
+fun QingzhouApp(invitation: String?, clearInvitation: () -> Unit) {
     MaterialTheme(colorScheme = scheme(isSystemInDarkTheme())) {
         Surface(Modifier.fillMaxSize()) {
-            Root()
+            Root(invitation, clearInvitation)
         }
     }
 }
 
 @Composable
-private fun Root() {
+private fun Root(invitation: String?, clearInvitation: () -> Unit) {
     val ctx = LocalContext.current
     val prefs = remember { Prefs(ctx) }
     val engine = Engine.instance
@@ -149,7 +149,7 @@ private fun Root() {
                     val current = prefs.nodePlan
                     val nodes = (current.nodes.map { it.copy(selected = it.address == endpoint) } +
                         com.qingzhou.remote.ServerNode(endpoint, true)).distinctBy { it.address }
-                    applyPlan(current.copy(nodes = nodes))
+                    applyPlan(current.copy(nodes = nodes, lockedSignal = "", forcedRelay = ""))
                 }
             }
         }
@@ -162,6 +162,7 @@ private fun Root() {
     val progress = ConnectionProgressState
     val activePeer by engine.peer.collectAsStateWithLifecycle()
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(invitation) { if (invitation != null) showSettings = true }
     val sessionId by engine.sessionId.collectAsStateWithLifecycle()
     var secondaryOn by remember(sessionId) { mutableStateOf(false) }
     val lanDevices by engine.lanDevices.collectAsStateWithLifecycle()
@@ -172,15 +173,15 @@ private fun Root() {
     val startedServer by engine.startedServer.collectAsStateWithLifecycle()
     var preparedServer by remember { mutableStateOf<String?>(null) }
     val starting = preparedServer != server || startedServer != server
-    LaunchedEffect(server) {
+    LaunchedEffect(server, nodePlan.mode, nodePlan.lockedSignal, nodePlan.forcedRelay) {
         preparedServer = null
         // 接收文件落到 App 自己的外部目录，不需要存储权限，卸载时随之清理
         withContext(Dispatchers.IO) {
             val dl = File(ctx.getExternalFilesDir(null), "Downloads").apply { mkdirs() }
             engine.setDownloadDir(dl.absolutePath)
         }
-        engine.codecPreference = prefs.codecPref
-        engine.start(server, prefs.deviceId, prefs.deviceName, ctx.filesDir.absolutePath)
+        engine.codecPreference = Prefs(ctx, peer.trim()).codecPref
+        engine.start(server, prefs.deviceId, prefs.deviceName, ctx.filesDir.absolutePath, ctx.noBackupFilesDir.absolutePath, nodePlan.lockedSignal, nodePlan.forcedRelay, nodePlan.mode == "automatic")
         preparedServer = server
     }
 
@@ -191,8 +192,16 @@ private fun Root() {
         }
         engine.events.collect { e ->
             when (e) {
+                is Event.Connected -> {
+                    val target = engine.connectionTarget
+                    if (target.isNotBlank()) withContext(Dispatchers.IO) {
+                        val snapshot = com.qingzhou.remote.core.NativeBridge.nativeRouteDiagnostics(engine.handle())
+                        val route = runCatching { org.json.JSONObject(snapshot).getJSONArray("history").getJSONObject(0) }.getOrNull()
+                        if (route != null) Prefs(ctx, target).lastRoute = route.toString()
+                    }
+                }
                 is Event.Online -> notify("已连上服务器 · ${e.server}")
-                is Event.Offline -> notify("服务器断开：${e.reason}（${e.retry} 秒后重试）")
+                is Event.Offline -> if (e.retry > 0) notify("服务器断开：${e.reason}（${e.retry} 秒后重试）")
                 is Event.Failed -> if (progress.stages.isEmpty()) notify(e.reason)
                 is Event.Ended -> {
                     secondaryOn = false
@@ -251,7 +260,9 @@ private fun Root() {
                     SessionScreen(
                         snack = snack,
                         peer = activePeer.ifBlank { peer },
+                        deviceKey = engine.connectionTarget,
                         path = progress.path,
+                        plan = nodePlan,
                         onBack = { engine.disconnect() },
                         secondaryOn = secondaryOn,
                         onToggleSecondary = { view ->
@@ -274,13 +285,15 @@ private fun Root() {
                     onLeave = progress::leave, onRetry = { progress.connect(peer.trim(), pwd) })
             } else if (showSettings) {
                 SettingsScreen(prefs, nodePlan, activeServer.takeIf { online }.orEmpty(),
-                    onClose = { showSettings = false }, onApply = ::applyPlan)
+                    onClose = { clearInvitation(); showSettings = false }, onApply = ::applyPlan,
+                    invitation = invitation, clearInvitation = clearInvitation)
             } else {
                 HomeScreen(
                     deviceId = prefs.deviceId,
                     online = online,
                     lanDevices = lanDevices,
-                    server = activeServer.takeIf { online && it.isNotBlank() } ?: nodePlan.selected.first(),
+                    plan = nodePlan,
+                    server = activeServer.takeIf { online && it.isNotBlank() } ?: nodePlan.selected.firstOrNull().orEmpty(),
                     peer = peer,
                     onPeerChange = {
                         peer = it
@@ -298,6 +311,7 @@ private fun Root() {
                         if (target.isBlank() || (!lanDirect && server.isBlank())) {
                             scope.launch { snack.showSnackbar(if (lanDirect) "请填写局域网 IP:端口" else "请先填服务器地址") }
                         } else {
+                            engine.setCodecPref(Prefs(ctx, target).codecPref)
                             progress.connect(target, pwd)
                         }
                     },
@@ -317,6 +331,7 @@ private fun HomeScreen(
     online: Boolean,
     lanDevices: List<Event.LanDevice>,
     server: String,
+    plan: com.qingzhou.remote.NodePlan,
     peer: String,
     onPeerChange: (String) -> Unit,
     pwd: String,
@@ -345,11 +360,25 @@ private fun HomeScreen(
         ) {
             Text("轻舟远程", fontSize = 22.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.width(8.dp))
-            StatusChip(online)
+            StatusChip(online, server.isBlank())
             Spacer(Modifier.weight(1f))
             IconButton(onClick = onOpenSettings) {
                 Icon(Icons.Default.Settings, contentDescription = "设置", tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+        }
+
+        if (server.isBlank()) {
+            Card { Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Text("选择连接节点", style = MaterialTheme.typography.titleMedium)
+                Text("通过邀请、配置文件或手动添加节点连接设备 ID。局域网地址可以直接连接。")
+                TextButton(onClick = onOpenSettings) { Text("配置节点") }
+            } }
+        }
+
+        if (server.isNotBlank()) {
+            TextButton(onClick = onOpenSettings) { Text("节点配置 · " + plan.name + " · " + when (plan.mode) {
+                "automatic" -> "自动"; "ordered" -> "顺序"; "locked_signal" -> "锁定信令"; else -> "指定中继"
+            }) }
         }
 
         // ── 连接其他设备 ──────────────────────────────────────────
@@ -400,6 +429,13 @@ private fun HomeScreen(
                     Text(if (connecting == null) "连接设备" else "连接中…", fontSize = 15.sp)
                 }
             }
+        }
+
+        MoonlightSessionButton(0L, plan.sunshineHosts, plan.mode)
+        if (plan.lockedSignal.isEmpty() && plan.forcedRelay.isEmpty()) {
+            TextButton(onClick = { openMoonlight(ctx).onFailure {
+                Toast.makeText(ctx, it.message, Toast.LENGTH_LONG).show()
+            } }) { Text("打开本机 Moonlight") }
         }
 
         // ── 最近连接：一条就够，省得每次重新输 ──────────────────────
@@ -460,7 +496,7 @@ private fun HomeScreen(
                     Text("本机 ID", style = MaterialTheme.typography.labelMedium)
                     Text(deviceId.chunked(3).joinToString(" "), style = MaterialTheme.typography.titleLarge,
                         fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                    Text(if (server == Prefs.OFFICIAL_SERVER) "官方服务器" else "自定义服务器",
+                    Text(when (server) { "" -> "仅局域网"; Prefs.OFFICIAL_SERVER -> "官方服务器"; else -> server },
                         style = MaterialTheme.typography.bodySmall)
                 }
                 IconButton(onClick = { clip.setText(AnnotatedString(deviceId)) }) {
@@ -473,7 +509,7 @@ private fun HomeScreen(
 
 /** 顶部状态胶囊 */
 @Composable
-private fun StatusChip(online: Boolean) {
+private fun StatusChip(online: Boolean, lanOnly: Boolean) {
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = if (online) Color(0xFF18A058).copy(alpha = 0.12f) else Color(0xFF9AA0AC).copy(alpha = 0.15f),
@@ -492,7 +528,7 @@ private fun StatusChip(online: Boolean) {
             )
             Spacer(Modifier.width(5.dp))
             Text(
-                if (online) "在线" else "离线",
+                if (online) "在线" else if (lanOnly) "局域网" else "信令离线",
                 fontSize = 11.sp,
                 color = if (online) Color(0xFF18A058) else Color(0xFF9AA0AC),
             )

@@ -96,7 +96,9 @@ import kotlinx.coroutines.withContext
 internal fun SessionScreen(
     snack: SnackbarHostState,
     peer: String,
+    deviceKey: String,
     path: String,
+    plan: com.qingzhou.remote.NodePlan,
     onBack: () -> Unit,
     secondaryOn: Boolean,
     onToggleSecondary: (RemoteView?) -> Unit,
@@ -104,7 +106,9 @@ internal fun SessionScreen(
     val ctx = LocalContext.current
     val engine = Engine.instance
     val scope = rememberCoroutineScope()
-    val prefs = remember { Prefs(ctx) }
+    val prefs = remember(deviceKey) { Prefs(ctx, deviceKey) }
+    var mode by remember(deviceKey) { mutableStateOf(prefs.videoMode) }
+    var encodingQuality by remember(mode) { mutableStateOf(prefs.encodingQuality) }
 
     var view by remember { mutableStateOf<RemoteView?>(null) }
     val metrics by engine.stats.collectAsStateWithLifecycle()
@@ -120,18 +124,20 @@ internal fun SessionScreen(
     var confirmExit by rememberSaveable { mutableStateOf(false) }
     var computerKeyboard by rememberSaveable { mutableStateOf(false) }
 
-    var maxEdge by remember { mutableStateOf(prefs.maxEdge) }
-    var bitrate by remember { mutableStateOf(prefs.bitrate) }
+    var maxEdge by remember(mode) { mutableStateOf(prefs.maxEdge) }
+    var bitrate by remember(mode) { mutableStateOf(prefs.bitrate) }
     var fitFill by remember { mutableStateOf(false) }
     var tx by remember { mutableStateOf<Tx?>(null) }
 
 
-    var fps by remember { mutableStateOf(prefs.fps) }
+    var fps by remember(mode) { mutableStateOf(prefs.fps) }
     var touchpad by remember { mutableStateOf(prefs.touchpad) }
-    var codecPref by remember { mutableStateOf(prefs.codecPref) }
+    var codecPref by remember(mode) { mutableStateOf(prefs.codecPref) }
 
-    LaunchedEffect(fps, maxEdge, bitrate) {
+    LaunchedEffect(mode, encodingQuality, fps, maxEdge, bitrate) {
+        engine.videoPref(encodingQuality, fps)
         engine.videoCustom(maxEdge, bitrate, fps)
+        engine.videoMode(mode)
     }
 
     LaunchedEffect(Unit) {
@@ -307,6 +313,17 @@ internal fun SessionScreen(
 
                     SheetRow(if (showMetrics) "隐藏画面上的实时指标" else "在画面上显示实时指标") { showMetrics = !showMetrics }
                     Spacer(Modifier.height(14.dp))
+                    SheetLabel("此设备的画面模式")
+                    SegRow(listOf("低延迟", "均衡", "高画质"), mode) {
+                        prefs.videoMode = it
+                        mode = it
+                        engine.setCodecPref(prefs.codecPref)
+                    }
+                    SheetLabel("编码质量")
+                    SegRow(listOf("低", "中", "高"), encodingQuality) {
+                        prefs.encodingQuality = it
+                        encodingQuality = it
+                    }
                     VideoOptions("分辨率（最长边）", listOf(1280, 1920, 2560, 3840, 7680), maxEdge,
                         listOf("720p", "1080p", "1440p", "4K", "8K"), false) {
                         maxEdge = it
@@ -384,6 +401,14 @@ internal fun SessionScreen(
                     )
 
                 } else {
+                    val grants by engine.permissions.collectAsStateWithLifecycle()
+                    SheetLabel("被控端授权")
+                    for ((key, label) in mapOf("input" to "键鼠输入", "clipboard" to "剪贴板", "files" to "文件传输",
+                        "terminal" to "终端", "sunshine_stream" to "Sunshine 串流", "port_forward" to "端口转发")) {
+                        InfoLine(label, when (grants?.get(key)) { true -> "允许"; false -> "未授权"; null -> "主机未通告" })
+                    }
+                    MoonlightSessionButton(engine.handle(), plan.sunshineHosts, plan.mode)
+                    RouteDiagnostics(deviceKey)
                     SheetRow("重新请求画面") {
                         engine.control(0)
                         showSheet = false
