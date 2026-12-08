@@ -79,6 +79,7 @@ internal fun ProfileImport(plan: NodePlan, invitation: String?, clearInvitation:
                 .setPrompt("扫描轻舟节点配置二维码").setBeepEnabled(false)) }) { Text("扫码") }
             TextButton(onClick = { file.launch(arrayOf("*/*")) }) { Text("选择文件") }
         }
+        if (plan.selected.isNotEmpty()) ProfileShare(plan)
         if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
     } }
     if (preview != null) AlertDialog(onDismissRequest = { previewText = "" }, title = { Text("使用「${preview.name}」？") },

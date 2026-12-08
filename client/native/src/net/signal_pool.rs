@@ -146,7 +146,7 @@ mod tests {
     use crate::net::transport::{Conn, Path};
     use std::net::TcpListener;
 
-    fn fixture() -> (String, mpsc::Receiver<Kind>, mpsc::Sender<()>, thread::JoinHandle<()>) {
+    fn fixture(online: bool, mut first_query_gate: Option<mpsc::Receiver<()>>) -> (String, mpsc::Receiver<Kind>, mpsc::Sender<()>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let (events, receive) = mpsc::channel();
@@ -167,7 +167,8 @@ mod tests {
                 match kind {
                     Kind::Query => {
                         let request = decode::<Query>(&bytes).unwrap();
-                        let _ = conn.send(&Msg::QueryAck(QueryAck {id:request.id, online:true, name:"host".into(), platform:Platform::Windows}));
+                        if let Some(gate) = first_query_gate.take() { gate.recv_timeout(Duration::from_secs(15)).unwrap(); }
+                        let _ = conn.send(&Msg::QueryAck(QueryAck {id:request.id, online, name:"host".into(), platform:Platform::Windows}));
                     }
                     _ => (),
                 }
@@ -188,29 +189,45 @@ mod tests {
 
     #[test]
     fn dual_signals_send_one_approval_and_survive_primary_loss() {
-        let (a, a_events, stop_a, a_worker) = fixture();
-        let (b, b_events, stop_b, b_worker) = fixture();
+        let (answer, wait_for_answer) = mpsc::channel();
+        let (a, a_events, stop_a, a_worker) = fixture(false, None);
+        let (b, b_events, stop_b, b_worker) = fixture(true, Some(wait_for_answer));
         let client = SignalClient::connect(&NodeConfig { nodes:vec![a,b.clone()], parallel:true },
             Hello {id:"111111111".into(), name:"controller".into(), platform:Platform::Windows, version:"fixture".into()},
             egui::Context::default(), &AtomicBool::new(false), false, true).unwrap();
         poll_until(&client, || client.state.borrow().links.len() == 2);
         let request = |session| Msg::Connect(ConnectReq {session, target:"222222222".into(), from_name:"controller".into(), from_platform:Platform::Windows, ask_confirm:true, pwd:"fixture".into()});
+        let preferred = client.state.borrow().links.iter().find(|link| link.signal.addr == b).unwrap().generation;
         client.prefer_signal(Some(b));
         client.send(request(1));
-        poll_until(&client, || client.state.borrow().outgoing.is_some());
-        thread::sleep(Duration::from_millis(100));
-        assert!(!a_events.try_iter().any(|kind| kind == Kind::Query || kind == Kind::Connect));
-        assert_eq!(b_events.try_iter().filter(|kind| *kind == Kind::Connect).count(), 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let kind = b_events.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("preferred node received no query");
+            if kind == Kind::Query { break; }
+            assert_ne!(kind, Kind::Connect);
+        }
+        // send() schedules the first query synchronously. Hold its real wire reply while
+        // advancing only the history preference deadline, independently of CPU scheduling.
+        {
+            let mut state = client.state.borrow_mut();
+            let lookup = state.lookup.as_mut().unwrap();
+            assert_eq!(lookup.sent, [preferred]);
+            lookup.preferred_until = Instant::now();
+        }
+        poll_until(&client, || a_events.try_iter().any(|kind| kind == Kind::Query));
+        answer.send(()).unwrap();
+        poll_until(&client, || client.state.borrow().outgoing == Some((1, preferred)));
+        poll_until(&client, || b_events.try_iter().any(|kind| kind == Kind::Connect));
         stop_a.send(()).unwrap();
         a_worker.join().unwrap();
         poll_until(&client, || client.state.borrow().links.len() == 1);
         client.cancel_pending(1);
         client.send(request(2));
         poll_until(&client, || client.state.borrow().outgoing.is_some_and(|(id,_)| id == 2));
-        thread::sleep(Duration::from_millis(100));
-        assert_eq!(b_events.try_iter().filter(|kind| *kind == Kind::Connect).count(), 1);
+        poll_until(&client, || b_events.try_iter().any(|kind| kind == Kind::Connect));
         stop_b.send(()).unwrap();
         b_worker.join().unwrap();
+        assert!(!a_events.try_iter().chain(b_events.try_iter()).any(|kind| kind == Kind::Connect));
     }
 }
 
@@ -248,7 +265,7 @@ impl Pool {
                     self.lookup = Some(Lookup { request, deadline: now + QUERY_TIMEOUT, preferred, preferred_until: now + Duration::from_millis(650),
                         fallback_at: now + REGISTERED_QUERY_WINDOW, fallback: None, fallback_started: false,
                         cancel: Arc::new(AtomicBool::new(false)), sent: Vec::new(), negative: Vec::new() });
-                    self.send_queries();
+                    self.send_queries(now);
                 }
             }
             Msg::Answer(ref answer) => if let Some(&(generation, _)) = self.routes.get(&answer.session) { self.send_on(generation, msg); },
@@ -264,10 +281,10 @@ impl Pool {
         }
     }
 
-    fn send_queries(&mut self) {
+    fn send_queries(&mut self, now: Instant) {
         let Some(lookup) = &mut self.lookup else { return };
         let configured = configured_nodes(&self.config, self.directory.as_ref());
-        if Instant::now() >= lookup.preferred_until || self.links.iter().any(|l| Some(&l.signal.addr) == lookup.preferred.as_ref() && lookup.negative.contains(&l.generation)) { lookup.preferred = None; }
+        if now >= lookup.preferred_until || self.links.iter().any(|l| Some(&l.signal.addr) == lookup.preferred.as_ref() && lookup.negative.contains(&l.generation)) { lookup.preferred = None; }
         let parallel = configured.parallel;
         if !parallel && lookup.sent.iter().any(|generation| !lookup.negative.contains(generation)) { return; }
         for link in &self.links {
@@ -313,7 +330,7 @@ impl Pool {
             || self.routes.values().any(|(source, _)| *source == link.generation));
         if had_links && self.links.is_empty() { self.events.push_back(SignalEvent::Lost("信令节点清单已失效".into())); }
         self.start_standby();
-        self.send_queries();
+        self.send_queries(Instant::now());
         self.poll_fallback();
         if self.lookup.as_ref().is_some_and(|q| Instant::now() >= q.deadline ||
             (q.fallback_started && q.fallback.is_none() && self.links.len() >= 2

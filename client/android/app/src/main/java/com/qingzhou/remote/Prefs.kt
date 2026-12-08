@@ -34,6 +34,16 @@ data class NodePlan(
             else -> JSONObject().put("nodes", JSONArray(signals)).put("parallel", parallel).toString()
         }
     }
+    fun exportProfile(): String {
+        val policy = JSONObject().put("mode", mode)
+        if (lockedSignal.isNotEmpty()) policy.put("address", lockedSignal)
+        if (forcedRelay.isNotEmpty()) policy.put("address", forcedRelay)
+        val profile = JSONObject().put("version", 1).put("name", name)
+            .put("signals", JSONArray(selected)).put("relays", JSONArray(relays))
+            .put("sunshine_hosts", JSONArray(sunshineHosts)).put("policy", policy)
+        return com.qingzhou.remote.core.NativeBridge.nativeImportProfile(profile.toString())
+    }
+
     fun stored(): JSONObject {
         val rows = JSONArray()
         nodes.forEach { rows.put(JSONObject().put("address", it.address).put("selected", it.selected)) }
