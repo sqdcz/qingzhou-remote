@@ -98,6 +98,23 @@ def check_signal_registration(stack, port, device_id):
     require(registered_id == device_id, "synthetic device registration on port " + str(port))
 
 
+def wait_for_accounting_schema(process, db_path):
+    deadline = time.monotonic() + 15
+    uri = db_path.as_uri() + "?mode=ro"
+    while process.poll() is None and time.monotonic() < deadline:
+        try:
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as db:
+                table = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                                   ("community_relay_usage",)).fetchone()
+                if table is not None:
+                    return True
+        except sqlite3.OperationalError:
+            # The worker may still be creating or migrating its database.
+            pass
+        time.sleep(0.05)
+    return False
+
+
 def check_processes(binary):
     ports = available_ports(4)
     with tempfile.TemporaryDirectory(prefix="qz-mesh-private-") as temp:
@@ -115,11 +132,10 @@ def check_processes(binary):
                                  {"QZOJ_RELAY_ID": config["id"], "QZOJ_RELAY_KEY": config["key"],
                                   "QZOJ_RELAY_MAX_SESSIONS": "1", "QZOJ_RELAY_MAX_KBPS": "128"})
                       for i, (port, config) in enumerate(zip(ports[2:], relays_config))]
-            for i in range(2):
-                with contextlib.closing(sqlite3.connect(str(directory / ("relay-" + str(i) + ".db")))) as db:
-                    table = db.execute("SELECT name FROM sqlite_master WHERE name = ?",
-                                       ("community_relay_usage",)).fetchone()
-                    require(table is not None, "community accounting table initialized in relay " + str(i))
+            for i, relay in enumerate(relays):
+                db_path = directory / ("relay-" + str(i) + ".db")
+                require(wait_for_accounting_schema(relay, db_path),
+                        "community accounting table initialized in relay " + str(i))
             require(len({process.pid for process in signals + relays}) == 4,
                     "four distinct private server processes")
             require(all(reachable(port) for port in ports), "four local listeners ready")
