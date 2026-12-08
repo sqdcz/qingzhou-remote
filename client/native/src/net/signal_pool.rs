@@ -139,15 +139,19 @@ mod tests {
         let (events, receive) = mpsc::channel();
         let (stop, halt) = mpsc::channel();
         let worker = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut conn = Conn::adopt(stream, Path::Unknown);
+            let mut conn = loop {
+                let (stream, _) = listener.accept().unwrap();
+                let mut candidate = Conn::adopt(stream, Path::Unknown);
+                if matches!(candidate.recv_timeout(Duration::from_secs(5)), Ok((Kind::Hello, _))) {
+                    let _ = candidate.send(&Msg::HelloAck(HelloAck {ok:true, reason:String::new(), server_time:0, observed:None}));
+                    break candidate;
+                }
+                candidate.close();
+            };
             while halt.try_recv().is_err() && conn.alive() {
                 let Ok((kind, bytes)) = conn.recv_timeout(Duration::from_millis(40)) else { continue };
                 let _ = events.send(kind);
                 match kind {
-                    Kind::Hello => {
-                        let _ = conn.send(&Msg::HelloAck(HelloAck {ok:true, reason:String::new(), server_time:0, observed:None}));
-                    }
                     Kind::Query => {
                         let request = decode::<Query>(&bytes).unwrap();
                         let _ = conn.send(&Msg::QueryAck(QueryAck {id:request.id, online:true, name:"host".into(), platform:Platform::Windows}));
