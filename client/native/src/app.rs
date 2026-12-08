@@ -46,7 +46,7 @@ impl View {
             View::Recent => "最近连接",
             View::Devices => "我的设备",
             View::Transfer => "文件传输",
-            View::Usage => "用量与套餐",
+            View::Usage => "用量与捐赠",
             View::Settings => "设置",
         }
     }
@@ -544,7 +544,9 @@ impl State {
    App
    ========================================================================== */
 
-pub struct App {
+pub struct App(std::sync::Arc<Mutex<Desktop>>);
+
+struct Desktop {
     pub st: State,
     /// 实际用到的中文字体路径，设置页「关于」要用
     #[allow(dead_code)]
@@ -569,6 +571,47 @@ pub struct App {
 }
 
 impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::drive(Desktop::new(cc), cc.egui_ctx.clone())
+    }
+
+    fn drive(desktop: Desktop, ctx: egui::Context) -> Self {
+        let desktop = std::sync::Arc::new(Mutex::new(desktop));
+        let weak = std::sync::Arc::downgrade(&desktop);
+        std::thread::Builder::new().name("qz-session-tick".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(100));
+            let Some(desktop) = weak.upgrade() else { break };
+            let mut desktop = desktop.lock().unwrap();
+            let Desktop { st, net, .. } = &mut *desktop;
+            if net.needs_session_tick(st) { net.tick(st, &ctx, false); }
+        }).expect("启动会话维护线程");
+        Self(desktop)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_window(st: State, net: crate::net_task::NetTask) -> Self {
+        Self::drive(Desktop::with_state(st, None, net), egui::Context::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_network<R>(&self, f: impl FnOnce(&mut crate::net_task::NetTask, &mut State) -> R) -> R {
+        let mut desktop = self.0.lock().unwrap();
+        let Desktop { net, st, .. } = &mut *desktop;
+        f(net, st)
+    }
+}
+
+impl eframe::App for App {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        self.0.lock().unwrap().clear_color(visuals)
+    }
+
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.0.lock().unwrap().update(ctx, frame);
+    }
+}
+
+impl Desktop {
     /// 把主窗口叫出来：先显示、再取消最小化、再置顶抢焦点。
     ///
     /// 「点了显示主界面没反应」的根因是只发了 `Visible(true)`：
@@ -625,14 +668,18 @@ impl App {
         #[cfg(windows)]
         crate::tray::attach_window(cc);
         crate::tray::attach_context(cc.egui_ctx.clone());
-        App {
+        Self::with_state(st, font_path, crate::net_task::NetTask::new())
+    }
+
+    fn with_state(st: State, font_path: Option<String>, net: crate::net_task::NetTask) -> Self {
+        Desktop {
             st,
             font_path,
             theme_applied: false,
             first_frame: true,
             boot_connected: false,
             lock_start_checked: false,
-            net: crate::net_task::NetTask::new(),
+            net,
             last_query: None,
             last_usage: None,
             start_hidden: START_HIDDEN.load(std::sync::atomic::Ordering::Relaxed),
@@ -645,7 +692,7 @@ impl App {
     }
 }
 
-impl eframe::App for App {
+impl Desktop {
     fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
         let c = self.st.pal().bg;
         [
@@ -871,12 +918,6 @@ impl eframe::App for App {
             self.net.reconnect_signal(&mut self.st, ctx);
         }
 
-        // 未连上服务器时，每 6 秒自动重试一次，不用用户手点
-        if self.st.status.auto_retry_at.map(|t| Instant::now() >= t).unwrap_or(false) {
-            self.st.status.auto_retry_at = None;
-            self.net.reconnect_signal(&mut self.st, ctx);
-        }
-
         // 连接进度卡上的取消 / 重试
         if self.st.cancel_connect {
             self.st.cancel_connect = false;
@@ -918,7 +959,7 @@ impl eframe::App for App {
         self.st.transfers = crate::file_transfer::ui_progress();
 
         // 网络状态机：收事件、推进连接流程、刷新画面纹理
-        self.net.tick(&mut self.st, ctx);
+        self.net.tick(&mut self.st, ctx, true);
         if self.st.status.online {
             self.st.status.rtt = self.net.signal_rtt();
         }

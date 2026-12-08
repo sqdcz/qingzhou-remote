@@ -31,7 +31,7 @@ def render(host, port, upstream, cert, key):
         proxy_read_timeout 1h;
         proxy_send_timeout 1h;
     }}
-    location ~ ^/(viewer/?|viewer[.]html|viewer/vendor/LICENSE|providers/(?:nodes|crossdesk)/(?:icons/)?[a-zA-Z0-9_.-]+|web/?|web/index[.]html|(?:viewer|host)/(?:vendor/)?[a-zA-Z0-9_.-]+[.](?:mjs|css))$ {{
+    location ~ ^/(viewer/?|viewer[.]html|viewer/vendor/LICENSE|donation[.]png|providers/(?:nodes|crossdesk)/(?:icons/)?[a-zA-Z0-9_.-]+|web/?|web/index[.]html|(?:viewer|host)/(?:vendor/)?[a-zA-Z0-9_.-]+[.](?:mjs|css))$ {{
         proxy_pass http://127.0.0.1:{upstream};
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-Proto https;

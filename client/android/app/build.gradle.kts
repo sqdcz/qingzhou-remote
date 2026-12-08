@@ -50,12 +50,14 @@ android {
         }
     }
     // 把 Rust 编出来的 .so 直接收进来，不需要手工拷贝
+    sourceSets["main"].assets.srcDir("../../../web/providers")
     sourceSets["main"].jniLibs.srcDirs("src/main/jniLibs")
 }
 
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.09.03")
     implementation(composeBom)
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")

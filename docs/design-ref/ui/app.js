@@ -209,7 +209,7 @@ const VIEW_TITLES = {
   recent: "最近连接",
   devices: "我的设备",
   transfer: "文件传输",
-  usage: "用量与套餐",
+  usage: "自愿捐赠",
   settings: "设置",
 };
 

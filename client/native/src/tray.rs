@@ -65,6 +65,12 @@ pub fn attach_window(cc: &eframe::CreationContext<'_>) {
 }
 
 #[cfg(windows)]
+pub fn show_consent_request() {
+    ACTIVATE.store(true, Ordering::Release);
+    wake();
+}
+
+#[cfg(windows)]
 fn reveal_window() {
     if let Some(&handle) = MAIN_WINDOW.get() {
         unsafe {

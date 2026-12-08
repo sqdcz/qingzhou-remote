@@ -122,7 +122,9 @@ impl CursorState {
             || next.source_w == 0 || next.source_h == 0
             || (next.visible && (next.x >= next.source_w || next.y >= next.source_h))
             || next.shape.as_ref().is_some_and(|s| !s.valid()) { return; }
-        if self.latest.is_none() { self.clean_frame = frame; }
+        if next.shape.is_some() || self.latest.as_ref().map(|c| (c.source_w, c.source_h)) != Some((next.source_w, next.source_h)) {
+            self.clean_frame = frame;
+        }
         if next.shape.is_some() { self.shape_seq = next.seq; }
         else if let Some(old) = self.latest.as_mut() { next.shape = old.shape.take(); }
         self.latest = Some(next);

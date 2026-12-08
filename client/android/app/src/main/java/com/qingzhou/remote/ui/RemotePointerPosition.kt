@@ -14,6 +14,12 @@ internal class RemotePointerPosition(private val sink: PointerSink) {
     private var height = 0
     private val ready get() = width > 0 && height > 0
 
+    private fun source(pixel: Int, encoded: Int, captured: Int): Int = if (encoded <= 1) 0 else
+        ((pixel.toLong() * (captured - 1) + (encoded - 1) / 2) / (encoded - 1)).toInt()
+
+    fun sourceX(sourceWidth: Int) = source(x, width, sourceWidth)
+    fun sourceY(sourceHeight: Int) = source(y, height, sourceHeight)
+
     fun reset(width: Int, height: Int) {
         this.width = width
         this.height = height

@@ -536,6 +536,8 @@ pub struct CursorShape {
     pub height: u16,
     pub hot_x: u16,
     pub hot_y: u16,
+    /// Straight RGBA. Zero alpha carries a Win32 destination XOR mask in RGB
+    /// (all zero is transparent). Older viewers safely skip these pixels.
     pub rgba: Vec<u8>,
 }
 

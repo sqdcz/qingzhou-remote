@@ -2,6 +2,7 @@ package com.qingzhou.remote.ui
 
 import android.app.Activity
 import android.content.Context
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
@@ -20,7 +21,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -61,7 +62,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.AbsoluteAlignment
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -185,21 +188,21 @@ internal fun SessionScreen(
     }
 
     BackHandler { if (showPad) showPad = false else confirmExit = true }
-    BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
         val cutout = WindowInsets.displayCutout.asPaddingValues()
-        val dockWidth = 76.dp + cutout.calculateEndPadding(LocalLayoutDirection.current)
+        val dockWidth = DockRailWidth + cutout.calculateRightPadding(LayoutDirection.Ltr)
+        val dockHeight = DockBarHeight + cutout.calculateBottomPadding()
+        val reservedRight = if (controls && landscape) dockWidth else 0.dp
+        val reservedBottom = if (controls && !landscape) dockHeight else 0.dp
         AndroidView(
             factory = { c ->
                 RemoteView(c).also {
                     view = it
                     it.setTouchpad(touchpad)
-                    it.startLoop()
-                    engine.control(0)
                 }
             },
-            modifier = Modifier.fillMaxSize().padding(
-                end = if (controls) dockWidth else 0.dp,
-            ),
+            modifier = Modifier.fillMaxSize().absolutePadding(right = reservedRight, bottom = reservedBottom),
             onReset = null,
             onRelease = { released ->
                 released.stopLoop()
@@ -217,21 +220,32 @@ internal fun SessionScreen(
                 Triple("工具", Icons.Default.MoreHoriz, { showSheet = true }),
                 Triple("收起", Icons.Default.UnfoldLess, { controls = false; showPad = false }),
             )
-            Column(Modifier.align(Alignment.CenterEnd).fillMaxHeight().background(DockColor)
-                .width(dockWidth).padding(end = dockWidth - 76.dp, top = cutout.calculateTopPadding(), bottom = cutout.calculateBottomPadding()).verticalScroll(rememberScrollState()),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center) {
+            val buttons: @Composable () -> Unit = {
                 items.forEach { (label, icon, click) -> DockItem(label, icon, label == "鼠标" && showPad, click) }
             }
+            if (landscape) {
+                Column(Modifier.align(AbsoluteAlignment.CenterRight).fillMaxHeight().width(dockWidth)
+                    .background(DockColor).absolutePadding(right = cutout.calculateRightPadding(LayoutDirection.Ltr),
+                        top = cutout.calculateTopPadding(), bottom = cutout.calculateBottomPadding())
+                    .verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center) { buttons() }
+            } else {
+                Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(dockHeight)
+                    .background(DockColor).absolutePadding(left = cutout.calculateLeftPadding(LayoutDirection.Ltr),
+                        right = cutout.calculateRightPadding(LayoutDirection.Ltr), bottom = cutout.calculateBottomPadding())
+                    .horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically) { buttons() }
+            }
         } else {
-            IconButton(onClick = { controls = true }, modifier = Modifier.align(Alignment.TopEnd)
+            IconButton(onClick = { controls = true }, modifier = Modifier.align(if (landscape) AbsoluteAlignment.CenterRight else Alignment.BottomCenter)
                 .then(chrome).padding(6.dp).background(DockColor, RoundedCornerShape(16.dp))) {
                 Icon(Icons.Default.Menu, contentDescription = "展开会话工具", tint = Color.White)
             }
         }
         if (showPad && controls) {
             Row(Modifier.align(Alignment.BottomCenter).then(chrome)
-                .padding(end = 76.dp, bottom = 8.dp)
+                .absolutePadding(right = if (landscape) DockRailWidth else 0.dp,
+                    bottom = 8.dp + if (landscape) 0.dp else DockBarHeight)
                 .background(DockColor, RoundedCornerShape(14.dp)).horizontalScroll(rememberScrollState())
                 .padding(4.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                 PadBtn("左键") { view?.clickButton(0) }
@@ -242,7 +256,8 @@ internal fun SessionScreen(
             }
         }
         if (showMetrics || tx != null) {
-            Column(Modifier.align(Alignment.TopStart).then(chrome).padding(start = 8.dp, top = 8.dp, end = 80.dp)
+            Column(Modifier.align(Alignment.TopStart).then(chrome)
+                .absolutePadding(left = 8.dp, top = 8.dp, right = 8.dp + if (landscape && controls) DockRailWidth else 0.dp)
                 .background(DockColor, RoundedCornerShape(12.dp)).padding(10.dp)) {
                 if (showMetrics) Text(stats, color = Color.White, fontSize = 12.sp)
                 tx?.let { transfer ->
@@ -259,12 +274,12 @@ internal fun SessionScreen(
         dismissButton = { TextButton(onClick = { confirmExit = false }) { Text("继续会话") } })
 
     if (computerKeyboard) {
-        SessionPanel(onDismiss = { computerKeyboard = false }) {
+        SessionPanel(landscape, onDismiss = { computerKeyboard = false }) {
             ComputerKeyboard(view?.ime?.keyboard) { computerKeyboard = false }
         }
     }
 
-    if (showSheet) SessionPanel(onDismiss = { showSheet = false }) {
+    if (showSheet) SessionPanel(landscape, onDismiss = { showSheet = false }) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(peer.ifBlank { "远程设备" }, color = Color.White, fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -430,12 +445,11 @@ private fun ImmersiveSession() {
 }
 
 @Composable
-private fun SessionPanel(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+private fun SessionPanel(landscape: Boolean, onDismiss: () -> Unit, content: @Composable () -> Unit) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
-            val landscape = maxWidth > maxHeight
             Spacer(Modifier.fillMaxSize().clickable(onClick = onDismiss))
-            val panel = if (landscape) Modifier.align(androidx.compose.ui.AbsoluteAlignment.CenterRight).fillMaxWidth(0.5f).fillMaxHeight()
+            val panel = if (landscape) Modifier.align(AbsoluteAlignment.CenterRight).fillMaxWidth(0.5f).fillMaxHeight()
                 else Modifier.align(Alignment.BottomCenter).fillMaxWidth().heightIn(max = maxHeight * 0.78f)
             Column(panel.background(DockColor).windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 10.dp, vertical = 8.dp)) {
@@ -494,6 +508,8 @@ private fun ComputerKeyboard(keyboard: RemoteKeyboard?, close: () -> Unit) {
 
 private val BrandColor = Color(0xFF4C8DFF)
 
+private val DockRailWidth = 76.dp
+private val DockBarHeight = 60.dp
 private val DockColor = Color(0xFF192532)
 
 @Composable

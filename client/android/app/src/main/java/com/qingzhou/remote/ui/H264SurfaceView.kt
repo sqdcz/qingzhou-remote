@@ -3,6 +3,7 @@ package com.qingzhou.remote.ui
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Matrix
+import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaFormat
@@ -27,7 +28,7 @@ class H264SurfaceView @JvmOverloads constructor(context: Context, private val bi
     enum class FitMode { FILL, FIT }
 
     private val texture = TextureView(context)
-    private val cursors = SessionCursors(resources.displayMetrics.density, binding)
+    private val cursors = SessionCursors(binding::cursorAfter)
     private var presentedFrame = 0L
     private val cursor = CursorView(context)
     private val sessions = DecoderSessions()
@@ -63,6 +64,7 @@ class H264SurfaceView @JvmOverloads constructor(context: Context, private val bi
                 val surface = Surface(st)
                 outputSurface = surface
                 sessions.attach { run -> decodeLoop(run, surface) }
+                if (looping) binding.refresh()
             }
             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
@@ -318,6 +320,22 @@ class H264SurfaceView @JvmOverloads constructor(context: Context, private val bi
     private val drag = RemoteDrag(pointer, ViewConfiguration.get(context).scaledTouchSlop.toFloat())
 
 
+    override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): android.view.PointerIcon? {
+        if (cursors.ready(presentedFrame)) return android.view.PointerIcon.getSystemIcon(context, android.view.PointerIcon.TYPE_NULL)
+        return super.onResolvePointerIcon(event, pointerIndex)
+    }
+
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        if (videoW <= 0 || videoH <= 0) return super.onHoverEvent(event)
+        val t = transform()
+        if (event.actionMasked == MotionEvent.ACTION_HOVER_MOVE || event.actionMasked == MotionEvent.ACTION_HOVER_ENTER) {
+            pointer.sendAt((event.x - t[1]) / t[0], (event.y - t[2]) / t[0], 0)
+            updateCursor()
+            return true
+        }
+        return super.onHoverEvent(event)
+    }
+
     override fun onTouchEvent(e: MotionEvent): Boolean {
         if (videoW <= 0 || videoH <= 0) return true
         if (viewport.handleTouch(e, width, height)) {
@@ -346,8 +364,47 @@ class H264SurfaceView @JvmOverloads constructor(context: Context, private val bi
     }
 
     private inner class CursorView(context: Context) : View(context) {
+        private var snapshot: Bitmap? = null
+        private var snapshotFrame = -1L
+        private var snapshotTransform: FloatArray? = null
+
         override fun onDraw(c: Canvas) {
-            if (videoW > 0 && videoH > 0) cursors.draw(c, transform(), pointer, presentedFrame)
+            if (videoW <= 0 || videoH <= 0) return
+            val t = transform()
+            var needsReadback = false
+            var background: Bitmap? = null
+            cursors.draw(c, t, pointer, presentedFrame) { x, y ->
+                // Rare colored XOR masks and pre-29 monochrome inversion need the video underneath.
+                if (!needsReadback) {
+                    needsReadback = true
+                    if (texture.isAvailable && width > 0 && height > 0) {
+                        var bmp = snapshot
+                        if (bmp == null || bmp.width != width || bmp.height != height) {
+                            bmp?.recycle()
+                            bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                            snapshot = bmp
+                            snapshotFrame = -1
+                        }
+                        if (snapshotFrame != presentedFrame || !t.contentEquals(snapshotTransform)) {
+                            background = texture.getBitmap(bmp)
+                            if (background != null) { snapshotFrame = presentedFrame; snapshotTransform = t }
+                        } else background = bmp
+                    }
+                }
+                background?.let { it.getPixel(x.toInt().coerceIn(0, it.width - 1), y.toInt().coerceIn(0, it.height - 1)) } ?: 0
+            }
+            if (!needsReadback) releaseSnapshot()
+        }
+
+        private fun releaseSnapshot() {
+            snapshot?.recycle()
+            snapshot = null
+            snapshotFrame = -1
+        }
+
+        override fun onDetachedFromWindow() {
+            releaseSnapshot()
+            super.onDetachedFromWindow()
         }
     }
 }

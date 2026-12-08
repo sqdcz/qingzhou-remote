@@ -36,6 +36,9 @@
             </intent-filter>
         </activity>
 
+        <activity android:name=".ProviderActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|density|uiMode" />
+
         <!-- 默认禁用：用户打开「开机自启」时才由 BootHelper 启用 -->
         <receiver
             android:name=".BootReceiver"

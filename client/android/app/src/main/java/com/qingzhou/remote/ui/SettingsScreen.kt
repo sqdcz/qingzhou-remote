@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -13,14 +14,24 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import com.qingzhou.remote.R
 import androidx.compose.ui.unit.dp
+import com.qingzhou.remote.ProviderActivity
+import com.qingzhou.remote.WebProvider
 import com.qingzhou.remote.BootHelper
 import com.qingzhou.remote.Prefs
 import com.qingzhou.remote.NodePlan
 import com.qingzhou.remote.ServerNode
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -28,7 +39,6 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DragHandle
-import kotlin.math.abs
 
 private const val WEBSITE = "http://120.220.76.234:81/"
 private fun openPage(context: Context, url: String) {
@@ -43,7 +53,7 @@ internal fun SettingsScreen(prefs: Prefs, plan: NodePlan, activeServer: String, 
     var autostart by remember { mutableStateOf(prefs.autostart) }
     var methods by remember { mutableStateOf(prefs.methodOrder) }
     var expanded by remember { mutableStateOf(prefs.expandedMethods) }
-    val bounds = remember { mutableMapOf<String, Rect>() }
+    val drag = remember { OrderDrag() }
     val version = remember { context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty() }
     val debug = context.packageName.endsWith(".debug")
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -58,24 +68,23 @@ internal fun SettingsScreen(prefs: Prefs, plan: NodePlan, activeServer: String, 
                 "qingzhou" -> "轻舟节点"
                 "tailscale" -> "Tailscale"
                 "osmium" -> "Osmium"
+                "crossdesk" -> "CrossDesk"
                 else -> "RustDesk"
             }
-            Card { Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
-                Row(Modifier.onGloballyPositioned { bounds[method] = it.boundsInWindow() }, verticalAlignment = Alignment.CenterVertically) {
+            Card(modifier = drag.row(method)) { Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(modifier = Modifier.weight(1f), onClick = {
                         expanded = if (method in expanded) expanded - method else expanded + method
                         prefs.expandedMethods = expanded
                     }) { Text("$title  " + if (method in expanded) "收起 ▴" else "展开 ▾") }
-                    OrderHandle(method, methods, bounds) { order -> methods = order; prefs.methodOrder = order }
+                    OrderHandle(method, methods, drag) { order -> methods = order; prefs.methodOrder = order }
                 }
                 if (method in expanded) when (method) {
                     "qingzhou" -> NodeEditor(plan, activeServer, onApply)
                     "tailscale" -> TailnetPanel(prefs, plan)
-                    "osmium" -> {
-                        Text("在 Osmium 官方客户端或网页版中登录并连接设备。")
-                        TextButton(onClick = { launchOfficial(context, "com.osmium.osmium_mobile", "Osmium") }) { Text("打开 Osmium") }
-                        TextButton(onClick = { openPage(context, "https://web.osmiumremote.org/") }) { Text("使用 Osmium 网页版 ↗") }
-                        TextButton(onClick = { openPage(context, "https://www.osmiumremote.org/") }) { Text("Osmium 官网 ↗") }
+                    "osmium", "crossdesk" -> {
+                        val provider = if (method == "osmium") WebProvider.OSMIUM else WebProvider.CROSSDESK
+                        TextButton(onClick = { ProviderActivity.open(context, provider) }) { Text("选择节点并连接") }
                     }
                     else -> RustDeskPanel()
                 }
@@ -95,6 +104,18 @@ internal fun SettingsScreen(prefs: Prefs, plan: NodePlan, activeServer: String, 
             TextButton(onClick = { openPage(context, WEBSITE + "?installed=" + Uri.encode(version) + "#updates") }) {
                 Text(if (debug) "查看官方正式版" else "检查软件更新")
             }
+            var showDonation by rememberSaveable { mutableStateOf(false) }
+            TextButton(onClick = { showDonation = !showDonation }) {
+                Text(if (showDonation) "收起捐赠二维码" else "自愿捐赠")
+            }
+            if (showDonation) {
+                Text("你可以自愿扫码支持轻舟的开发与维护。")
+                Image(
+                    painter = painterResource(R.drawable.donation),
+                    contentDescription = "自愿捐赠收款二维码",
+                    modifier = Modifier.align(Alignment.CenterHorizontally).sizeIn(maxWidth = 300.dp, maxHeight = 300.dp)
+                )
+            }
             TextButton(onClick = { openPage(context, WEBSITE) }) { Text("轻舟官网 ↗") }
             TextButton(onClick = { openPage(context, "https://github.com/sqdcz/qingzhou-remote") }) { Text("GitHub 源码 ↗") }
             TextButton(onClick = { openPage(context, "https://space.bilibili.com/1219488529") }) { Text("B 站主页 ↗") }
@@ -109,8 +130,66 @@ private fun launchOfficial(context: Context, pkg: String, name: String): Boolean
     return false
 }
 
+private class OrderDrag {
+    private val bounds = mutableMapOf<String, Rect>()
+    private var source by mutableStateOf<String?>(null)
+    private var delta by mutableFloatStateOf(0f)
+    private var order = emptyList<String>()
+    private var slots = emptyMap<String, Rect>()
+    private var from = -1
+    private var target by mutableIntStateOf(-1)
+
+    fun start(id: String, items: List<String>) {
+        order = items
+        slots = bounds.toMap()
+        from = items.indexOf(id)
+        target = from
+        delta = 0f
+        source = id
+    }
+
+    fun move(dy: Float) {
+        val original = slots[source] ?: return
+        delta += dy
+        val center = original.center.y + delta
+        target = from
+        for ((i, id) in order.withIndex()) {
+            val other = slots[id] ?: continue
+            if (i < from && center <= other.center.y) { target = i; break }
+            if (i > from && center >= other.center.y) target = i
+        }
+    }
+
+    fun finish(): Int {
+        source = null
+        return target
+    }
+
+    @Composable
+    fun row(id: String): Modifier {
+        val i = order.indexOf(id)
+        val original = slots[source]
+        val shift = when {
+            original == null || id == source -> 0f
+            i > from && i <= target -> original.top - (slots[order[from + 1]]?.top ?: original.top)
+            i < from && i >= target -> original.bottom - (slots[order[from - 1]]?.bottom ?: original.bottom)
+            else -> 0f
+        }
+        val neighborShift by animateFloatAsState(shift, tween(110), label = "行让位")
+        return Modifier.onGloballyPositioned { coordinates ->
+            bounds[id] = Rect(coordinates.positionInRoot(), Size(coordinates.size.width.toFloat(), coordinates.size.height.toFloat()))
+        }.zIndex(if (source == id) 1f else 0f).graphicsLayer {
+            translationY = when (source) {
+                null -> 0f
+                id -> delta
+                else -> neighborShift
+            }
+        }
+    }
+}
+
 @Composable
-private fun OrderHandle(id: String, order: List<String>, bounds: Map<String, Rect>, onChange: (List<String>) -> Unit) {
+private fun OrderHandle(id: String, order: List<String>, drag: OrderDrag, onChange: (List<String>) -> Unit) {
     val applyOrder by rememberUpdatedState(onChange)
     fun move(target: Int): Boolean {
         val from = order.indexOf(id)
@@ -118,20 +197,15 @@ private fun OrderHandle(id: String, order: List<String>, bounds: Map<String, Rec
         applyOrder(order.toMutableList().apply { removeAt(from); add(target, id) })
         return true
     }
-    var dragging by remember { mutableStateOf(false) }
     Box(Modifier.size(48.dp).semantics {
         customActions = listOf(CustomAccessibilityAction("上移") { move(order.indexOf(id) - 1) },
             CustomAccessibilityAction("下移") { move(order.indexOf(id) + 1) })
     }.pointerInput(id, order) {
-        var y = 0f
-        detectDragGesturesAfterLongPress(onDragStart = { dragging = true; y = bounds[id]?.center?.y ?: 0f },
-            onDrag = { change, delta -> change.consume(); y += delta.y }, onDragCancel = { dragging = false }, onDragEnd = {
-                dragging = false
-                val nearest = order.indices.minByOrNull { abs((bounds[order[it]]?.center?.y ?: Float.MAX_VALUE) - y) }
-                if (nearest != null) move(nearest)
-            })
+        detectDragGesturesAfterLongPress(onDragStart = { drag.start(id, order) },
+            onDrag = { change, delta -> change.consume(); drag.move(delta.y) },
+            onDragCancel = { drag.finish() }, onDragEnd = { move(drag.finish()) })
     }, contentAlignment = Alignment.Center) {
-        Icon(Icons.Default.DragHandle, "长按拖动排序", tint = if (dragging) MaterialTheme.colorScheme.primary else LocalContentColor.current)
+        Icon(Icons.Default.DragHandle, "长按拖动排序")
     }
 }
 
@@ -139,12 +213,12 @@ private fun OrderHandle(id: String, order: List<String>, bounds: Map<String, Rec
 private fun NodeEditor(plan: NodePlan, activeServer: String, onApply: (NodePlan) -> Unit) {
     var address by rememberSaveable { mutableStateOf("") }
     val endpoint = serverEndpoint(address)
-    val bounds = remember { mutableMapOf<String, Rect>() }
+    val drag = remember { OrderDrag() }
     Text(if (activeServer.isBlank()) "尚未连上节点" else "已连接 · $activeServer", style = MaterialTheme.typography.bodySmall)
     val canSelectMore = plan.selected.size < 16
     if (!canSelectMore) Text("已勾选最多 16 个节点", style = MaterialTheme.typography.bodySmall)
     plan.nodes.forEach { node -> key(node.address) {
-        Row(Modifier.fillMaxWidth().onGloballyPositioned { bounds[node.address] = it.boundsInWindow() },
+        Row(drag.row(node.address).fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerHighest),
             verticalAlignment = Alignment.CenterVertically) {
             Checkbox(checked = node.selected, enabled = if (node.selected) plan.selected.size > 1 else canSelectMore,
                 onCheckedChange = { check -> onApply(plan.copy(nodes = plan.nodes.map { if (it == node) it.copy(selected = check) else it })) })
@@ -152,7 +226,7 @@ private fun NodeEditor(plan: NodePlan, activeServer: String, onApply: (NodePlan)
             if (!node.selected && node.address != Prefs.OFFICIAL_SERVER) TextButton(onClick = {
                 onApply(plan.copy(nodes = plan.nodes - node))
             }) { Text("移除") }
-            OrderHandle(node.address, plan.nodes.map { it.address }, bounds) { order ->
+            OrderHandle(node.address, plan.nodes.map { it.address }, drag) { order ->
                 val nodes = plan.nodes.associateBy { it.address }
                 onApply(plan.copy(nodes = order.map(nodes::getValue)))
             }

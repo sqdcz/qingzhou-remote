@@ -53,7 +53,7 @@ class RemoteCanvasView @JvmOverloads constructor(context: Context, private val b
     private var sw = 0
     private var sh = 0
 
-    private val cursors = SessionCursors(resources.displayMetrics.density, binding)
+    private val cursors = SessionCursors(binding::cursorAfter)
     private var presentedFrame = 0L
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
 
@@ -230,7 +230,10 @@ class RemoteCanvasView @JvmOverloads constructor(context: Context, private val b
 
         canvas.drawColor(Color.BLACK)
         canvas.drawBitmap(bmp, null, RectF(left, top, left + dw, top + dh), paint)
-        cursors.draw(canvas, t, pointer, presentedFrame)
+        cursors.draw(canvas, t, pointer, presentedFrame) { x, y ->
+            bmp.getPixel(((x - left) * bmp.width / dw).toInt().coerceIn(0, bmp.width - 1),
+                ((y - top) * bmp.height / dh).toInt().coerceIn(0, bmp.height - 1))
+        }
     }
 
     /* ---------------- 触摸 ---------------- */
@@ -245,6 +248,22 @@ class RemoteCanvasView @JvmOverloads constructor(context: Context, private val b
         if (on != touchpadMode) drag.cancel()
         touchpadMode = on
         invalidate()
+    }
+
+    override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): android.view.PointerIcon? {
+        if (cursors.ready(presentedFrame)) return android.view.PointerIcon.getSystemIcon(context, android.view.PointerIcon.TYPE_NULL)
+        return super.onResolvePointerIcon(event, pointerIndex)
+    }
+
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        val bmp = screen ?: return super.onHoverEvent(event)
+        val t = transform(bmp)
+        if (event.actionMasked == MotionEvent.ACTION_HOVER_MOVE || event.actionMasked == MotionEvent.ACTION_HOVER_ENTER) {
+            pointer.sendAt((event.x - t[1]) / t[0], (event.y - t[2]) / t[0], 0)
+            invalidate()
+            return true
+        }
+        return super.onHoverEvent(event)
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {

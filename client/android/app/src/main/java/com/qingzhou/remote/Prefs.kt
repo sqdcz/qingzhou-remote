@@ -75,8 +75,8 @@ class Prefs(ctx: Context) {
         }
 
     var methodOrder: List<String>
-        get() = (sp.getString("method_order", "").orEmpty().split(',') + listOf("qingzhou", "tailscale", "osmium", "rustdesk"))
-            .filter { it in setOf("qingzhou", "tailscale", "osmium", "rustdesk") }.distinct()
+        get() = (sp.getString("method_order", "").orEmpty().split(',') + listOf("qingzhou", "tailscale", "osmium", "crossdesk", "rustdesk"))
+            .filter { it in setOf("qingzhou", "tailscale", "osmium", "crossdesk", "rustdesk") }.distinct()
         set(value) = sp.edit().putString("method_order", value.joinToString(",")).apply()
     var expandedMethods: Set<String>
         get() = sp.getStringSet("expanded_methods", setOf("qingzhou"))!!.toSet()

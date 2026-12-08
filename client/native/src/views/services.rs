@@ -4,7 +4,7 @@ use qzoj_proto::nodes::NodeConfig;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 
-const EXTERNAL: [&str; 3] = ["Tailscale", "RustDesk", "Osmium"];
+const EXTERNAL: [&str; 4] = ["Tailscale", "RustDesk", "Osmium", "CrossDesk"];
 
 #[derive(Clone)]
 struct Entry {
@@ -13,7 +13,15 @@ struct Entry {
     open: bool,
 }
 
+struct Drag {
+    key: String,
+    origin_y: f32,
+    slots: Vec<egui::Rect>,
+    from: usize,
+}
+
 pub struct Services {
+    drag: Option<Drag>,
     entries: Vec<Entry>,
     parallel: bool,
     new_addr: String,
@@ -52,7 +60,7 @@ impl Services {
                 entries.push(Entry { key, enabled, open: false });
             }
         }
-        Self { entries, parallel: config.parallel, new_addr: String::new(), reconnect: false }
+        Self { drag: None, entries, parallel: config.parallel, new_addr: String::new(), reconnect: false }
     }
 
     fn config(&self) -> NodeConfig {
@@ -86,47 +94,81 @@ impl Services {
 pub fn show(ui: &mut Ui, st: &mut State) {
     ui.collapsing("服务器与第三方服务", |ui| {
         ui.label("勾选启用的服务，拖动左侧手柄调整顺序。");
-        let mut reorder = None;
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        if let (Some(drag), Some(pos)) = (&st.services.drag, pointer) {
+            let center = drag.slots[drag.from].center().y + pos.y - drag.origin_y;
+            let mut target = drag.from;
+            for (i, slot) in drag.slots.iter().enumerate() {
+                if i < drag.from && center <= slot.center().y { target = i; break; }
+                if i > drag.from && center >= slot.center().y { target = i; }
+            }
+            if let Some(current) = st.services.entries.iter().position(|e| e.key == drag.key) {
+                if current != target {
+                    let entry = st.services.entries.remove(current);
+                    st.services.entries.insert(target, entry);
+                }
+            }
+        }
+        if !ui.input(|i| i.pointer.primary_down()) { st.services.drag = None; }
+        let mut started = None;
+        let mut slots = Vec::new();
         let mut remove = None;
         for index in 0..st.services.entries.len() {
             let key = st.services.entries[index].key.clone();
             let title = if key == crate::net::DEFAULT_SIGNAL { format!("轻舟官方 · {key}") } else { key.clone() };
-            let row = ui.push_id(&key, |ui| ui.horizontal(|ui| {
-                ui.dnd_drag_source(ui.id().with("handle"), index, |ui| ui.label("☰")).response.on_hover_text("拖动排序");
-                let entry = &mut st.services.entries[index];
-                ui.checkbox(&mut entry.enabled, "");
-                if ui.button(format!("{}  {title}", if entry.open { "▾" } else { "▸" })).clicked() { entry.open = !entry.open; }
-            })).inner.response;
-            if let Some(from) = row.dnd_release_payload::<usize>() { reorder = Some((*from, index)); }
-            let entry = &st.services.entries[index];
-            if !entry.open { continue; }
-            let enabled = entry.enabled;
-            ui.indent((&key, "details"), |ui| {
-                ui.add_enabled_ui(enabled, |ui| match key.as_str() {
-                    "RustDesk" => super::settings::rustdesk(ui, st),
-                    "Tailscale" => tailscale(ui, st),
-                    "Osmium" => {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("打开 Osmium").clicked() {
-                                if let Err(e) = crate::osmium::launch_installed() { st.toast(e); }
+            let dragging = st.services.drag.as_ref().is_some_and(|drag| drag.key == key);
+            let layer = egui::LayerId::new(egui::Order::Tooltip, ui.id().with("moving-service"));
+            let mut builder = egui::UiBuilder::new().id_salt(&key);
+            if dragging { builder = builder.layer_id(layer); }
+            let row = ui.scope_builder(builder, |ui| {
+                let frame = egui::Frame::NONE.fill(if dragging { ui.visuals().panel_fill } else { egui::Color32::TRANSPARENT });
+                let top = ui.next_widget_position().y;
+                let duration = if st.services.drag.is_some() { ui.style().animation_time } else { 0.0 };
+                let eased = ui.ctx().animate_value_with_time(ui.id().with("row-top"), top, duration);
+                let offset = if dragging || duration == 0.0 { 0.0 } else { eased - top };
+                let shift = egui::emath::TSTransform::from_translation(egui::vec2(0.0, offset));
+                ui.with_visual_transform(shift, |ui| frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let handle = ui.add(egui::Label::new("☰").sense(egui::Sense::drag())).on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("拖动排序");
+                        if handle.drag_started() { started = Some(index); }
+                        let entry = &mut st.services.entries[index];
+                        ui.checkbox(&mut entry.enabled, "");
+                        if ui.button(format!("{}  {title}", if entry.open { "▾" } else { "▸" })).clicked() { entry.open = !entry.open; }
+                    });
+                    let entry = &st.services.entries[index];
+                    if !entry.open { return; }
+                    let enabled = entry.enabled;
+                    ui.indent((&key, "details"), |ui| {
+                        ui.add_enabled_ui(enabled, |ui| match key.as_str() {
+                            "RustDesk" => super::settings::rustdesk(ui, st),
+                            "Tailscale" => tailscale(ui, st),
+                            name @ ("CrossDesk" | "Osmium") => {
+                                if ui.button(format!("打开 {name} 节点")).clicked() {
+                                    if let Err(error) = crate::provider_host::open(&name.to_ascii_lowercase()) { st.toast(error); }
+                                }
                             }
-                            ui.hyperlink_to("Osmium 网页主控", "https://web.osmiumremote.org/");
-                            ui.hyperlink_to("下载", "https://www.osmiumremote.org/");
+                            _ => { ui.label(format!("轻舟信令节点 · {key}")); }
                         });
-                    }
-                    _ => { ui.label(format!("轻舟信令节点 · {key}")); }
-                });
-                if !EXTERNAL.contains(&key.as_str()) && key != crate::net::DEFAULT_SIGNAL && ui.small_button("移除节点").clicked() {
-                    remove = Some(index);
+                        if !EXTERNAL.contains(&key.as_str()) && key != crate::net::DEFAULT_SIGNAL && ui.small_button("移除节点").clicked() {
+                            remove = Some(index);
+                        }
+                    });
+                }));
+            }).response;
+            slots.push(row.rect);
+            if dragging {
+                if let (Some(drag), Some(pos)) = (&st.services.drag, pointer) {
+                    let y = drag.slots[drag.from].top() + pos.y - drag.origin_y - row.rect.top();
+                    ui.ctx().transform_layer_shapes(layer, egui::emath::TSTransform::from_translation(egui::vec2(0.0, y)));
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 }
-            });
-        }
-        if let Some((from, to)) = reorder {
-            if from != to && from < st.services.entries.len() {
-                let entry = st.services.entries.remove(from);
-                st.services.entries.insert(to, entry);
             }
-        } else if let Some(i) = remove { st.services.entries.remove(i); }
+        }
+        if let (Some(from), Some(origin)) = (started, ui.input(|i| i.pointer.press_origin())) {
+            st.services.drag = Some(Drag { key: st.services.entries[from].key.clone(), slots, from, origin_y: origin.y });
+            ui.ctx().request_repaint();
+        }
+        if let Some(i) = remove { st.services.entries.remove(i); }
         ui.horizontal_wrapped(|ui| {
             ui.add(egui::TextEdit::singleline(&mut st.services.new_addr).id_salt("server-addr-input")
                 .hint_text("轻舟信令地址 · 默认端口 21116").desired_width(220.0));
@@ -201,9 +243,69 @@ mod tests {
         click("服务器与第三方服务");
         for service in EXTERNAL { click(&format!("▸  {service}")); }
         let output = frame(vec![]);
-        for action in ["登录 Tailscale", "刷新设备", "打开本机 RustDesk", "打开 Osmium", "Osmium 网页主控", "保存选择与顺序"] {
+        for action in ["登录 Tailscale", "刷新设备", "打开本机 RustDesk", "打开 Osmium 节点", "打开 CrossDesk 节点", "保存选择与顺序"] {
             locate(&output, action);
         }
+    }
+
+    #[test]
+    fn normal_settings_drag_moves_row_and_neighbor_before_release() {
+        const CHILD: &str = "QZ_SETTINGS_DRAG_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("qz-drag-test-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "views::services::tests::normal_settings_drag_moves_row_and_neighbor_before_release", "--nocapture"])
+                .env(CHILD, "1").env("LOCALAPPDATA", &dir).env("XDG_DATA_HOME", &dir).env("HOME", &dir)
+                .status().unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(result.success());
+            return;
+        }
+        let mut state = State::default();
+        let config = NodeConfig { nodes: vec![crate::net::DEFAULT_SIGNAL.into(), "localhost:39867".into()], parallel: false };
+        state.services = Services::restore(&config, &Value::Null, None);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut frame = |events| ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO, egui::vec2(900.0, 2200.0))), events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| super::super::settings::show(ui, &mut state));
+        });
+        let labels = |output: &egui::FullOutput, label: &str| output.shapes.iter().filter_map(|item| match &item.shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => Some(item.shape.visual_bounding_rect().center()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE };
+        let header = labels(&frame(vec![]), "服务器与第三方服务")[0];
+        frame(vec![egui::Event::PointerMoved(header), button(header, true)]);
+        frame(vec![button(header, false)]);
+        for (index, moving, neighbor) in [
+            (2, "▸  Tailscale".to_owned(), "▸  RustDesk".to_owned()),
+            (0, format!("▸  轻舟官方 · {}", crate::net::DEFAULT_SIGNAL), "▸  localhost:39867".to_owned()),
+        ] {
+            let initial = frame(vec![]);
+            let handles = labels(&initial, "☰");
+            let origin = handles[index];
+            let initial_y = labels(&initial, &moving)[0].y;
+            let neighbor_y = labels(&initial, &neighbor)[0].y;
+            let dest = egui::pos2(origin.x, handles[index + 1].y + 5.0);
+            frame(vec![egui::Event::PointerMoved(origin), button(origin, true)]);
+            frame(vec![egui::Event::PointerMoved(dest)]);
+            let held = frame(vec![]);
+            assert!((labels(&held, &moving)[0].y - initial_y - (dest.y - origin.y)).abs() < 1.0);
+            assert!((labels(&held, &neighbor)[0].y - initial_y).abs() < 1.0);
+            frame(vec![button(dest, false)]);
+            let dropped = frame(vec![]);
+            assert!((labels(&dropped, &moving)[0].y - neighbor_y).abs() < 1.0);
+        }
+        let save = labels(&frame(vec![]), "保存选择与顺序")[0];
+        frame(vec![egui::Event::PointerMoved(save), button(save, true)]);
+        frame(vec![button(save, false)]);
+        let restored = Services::default();
+        assert_eq!(restored.config().nodes, ["localhost:39867", crate::net::DEFAULT_SIGNAL]);
+        assert_eq!((&restored.entries[2].key[..], &restored.entries[3].key[..]), ("RustDesk", "Tailscale"));
     }
 
     #[test]

@@ -63,11 +63,10 @@ button:disabled { opacity: .55; cursor: default; }
 .quality-form input[type=range] { accent-color: var(--accent); padding: 0; }
 #video-stats { color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums; }
 .quality-form output { width: 100%; color: var(--muted); font-size: .85rem; }
-#screen-layer { position: relative; max-width: 100%; min-width: 0; overflow: hidden; }
-#remote-pointer, #remote-buttons, #touch-pointer { position: absolute; pointer-events: none; }
-#remote-pointer { max-width: none; max-height: none; }
-#remote-buttons { transform: translate(5px, 6px); background: #173534; color: white; padding: 0 3px; font-size: .7rem; border-radius: 3px; }
-#touch-pointer { width: 14px; height: 14px; border-radius: 50%; border: 2px solid white; background: #087a71; box-shadow: 0 0 0 1px #16433f; transform: translate(-50%, -50%); }
+#screen-layer { isolation: isolate; position: relative; max-width: 100%; min-width: 0; overflow: hidden; }
+#remote-pointer, #touch-pointer, .inverse-pointer { position: absolute; pointer-events: none; max-width: none; max-height: none; image-rendering: pixelated; }
+.inverse-pointer { mix-blend-mode: difference; }
+#remote-buttons { position: absolute; top: 4px; right: 4px; pointer-events: none; background: #173534; color: white; padding: 0 3px; font-size: .7rem; border-radius: 3px; }
 #screen { touch-action: none; user-select: none; }
 .bar, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
 .bar { min-height: 3.6rem; padding: .6rem 1.1rem; justify-content: space-between; }

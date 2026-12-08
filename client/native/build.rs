@@ -10,6 +10,7 @@ fn main() {
     }
 
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("missing OUT_DIR"));
+    embed_provider_assets(&out);
     let mut compilers: Vec<OsString> = Vec::new();
     let resource;
     let args;
@@ -60,6 +61,24 @@ fn main() {
         }
     }
     panic!("no Windows resource compiler found: {compilers:?}. Set RC (MSVC) or WINDRES (MinGW) to the compiler path");
+}
+
+// Embed the provider pages in portable and installed clients alike.
+fn embed_provider_assets(out: &Path) {
+    fn collect(dir: &Path, root: &Path, rows: &mut Vec<String>) {
+        println!("cargo:rerun-if-changed={}", dir.display());
+        for entry in std::fs::read_dir(dir).expect("read provider resources") {
+            let path = entry.unwrap().path();
+            if path.is_dir() { collect(&path, root, rows); continue; }
+            let name = path.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/");
+            rows.push(format!("(\"/providers/{}\", include_bytes!({:?}) as &[u8]),", name, path.canonicalize().unwrap()));
+        }
+    }
+    let root = Path::new("../../web/providers");
+    let mut rows = Vec::new();
+    for module in ["nodes", "crossdesk"] { collect(&root.join(module), root, &mut rows); }
+    rows.sort();
+    std::fs::write(out.join("provider_assets.rs"), format!("&[{}]", rows.join("\n"))).unwrap();
 }
 
 // OpenH264's cc build requests -lstdc++. rustc inserts -Bdynamic before that

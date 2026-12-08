@@ -2,16 +2,16 @@ package com.qingzhou.remote.ui
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
+import android.graphics.BlendMode
+import android.os.Build
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.RectF
 import java.nio.ByteBuffer
 
 internal fun frameNumber(frame: ByteArray): Long = ByteBuffer.wrap(frame, 4, 4).int.toLong() and 0xffffffffL
 
 /** Both coordinates use the video rectangle after local zoom and pan. */
-internal class SessionCursors(private val density: Float, private val binding: SessionBinding) {
+internal class SessionCursors(private val cursorAfter: (Long) -> ByteArray?) {
     private var sequence = 0L
     private var cleanFrame = 0L
     private var remoteX = 0
@@ -23,20 +23,14 @@ internal class SessionCursors(private val density: Float, private val binding: S
     private var hotX = 0
     private var hotY = 0
     private var icon: Bitmap? = null
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-    private val localArrow = Path().apply {
-        moveTo(0f, 0f)
-        lineTo(0f, 13f)
-        lineTo(4f, 9f)
-        lineTo(7f, 15f)
-        lineTo(9f, 14f)
-        lineTo(6f, 8f)
-        lineTo(12f, 8f)
-        close()
-    }
+    private var inverse: Bitmap? = null
+    private var masks = IntArray(0)
+    private var maskIndices = IntArray(0)
+    private val paint = Paint().apply { isFilterBitmap = false }
+    fun ready(frame: Long) = sequence > 0 && frame > 0 && frame >= cleanFrame
 
     fun poll(): Boolean {
-        val bytes = binding.cursorAfter(sequence) ?: return false
+        val bytes = cursorAfter(sequence) ?: return false
         val b = ByteBuffer.wrap(bytes)
         sequence = b.long
         cleanFrame = b.int.toLong() and 0xffffffffL
@@ -56,57 +50,53 @@ internal class SessionCursors(private val density: Float, private val binding: S
                 (rgba ushr 8) or (rgba shl 24)
             }
             icon = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+            masks = pixels
+            maskIndices = pixels.indices.filter { pixels[it] ushr 24 == 0 && pixels[it] != 0 }.toIntArray()
+            inverse = if (Build.VERSION.SDK_INT >= 29 && maskIndices.isNotEmpty() && maskIndices.all { pixels[it] == 0xffffff }) {
+                Bitmap.createBitmap(IntArray(w * h).apply { for (i in maskIndices) this[i] = -1 }, w, h, Bitmap.Config.ARGB_8888)
+            } else null
         }
         return true
     }
 
-    fun draw(canvas: Canvas, transform: FloatArray, pointer: RemotePointerPosition, presented: Long) {
-        val left = transform[1]
-        val top = transform[2]
-        val width = transform[3]
-        val height = transform[4]
+    fun draw(canvas: Canvas, t: FloatArray, pointer: RemotePointerPosition, presented: Long,
+             background: (Float, Float) -> Int) {
+        val bmp = icon ?: return
+        if (!visible || !ready(presented)) return
+        val sx = t[3] / sourceW
+        val sy = t[4] / sourceH
         canvas.save()
-        canvas.clipRect(left, top, left + width, top + height)
-        if (visible && presented >= cleanFrame && presented > 0 && sourceW > 0 && sourceH > 0) {
-            val sx = width / sourceW
-            val sy = height / sourceH
-            val x = left + remoteX * sx
-            val y = top + remoteY * sy
-            icon?.let { bmp ->
-                val dx = x - hotX * sx
-                val dy = y - hotY * sy
-                paint.color = Color.WHITE
-                canvas.drawBitmap(bmp, null, RectF(dx, dy, dx + bmp.width * sx, dy + bmp.height * sy), paint)
-            }
-            if (buttons != 0) {
-                val pressed = buildString {
-                    if (buttons and 1 != 0) append("左")
-                    if (buttons and 2 != 0) append("中")
-                    if (buttons and 4 != 0) append("右")
+        canvas.clipRect(t[1], t[2], t[1] + t[3], t[2] + t[4])
+        fun drawAt(x: Int, y: Int) {
+            val dx = t[1] + (x - hotX) * sx
+            val dy = t[2] + (y - hotY) * sy
+            val rect = RectF(dx, dy, dx + bmp.width * sx, dy + bmp.height * sy)
+            val mask = inverse
+            if (mask != null && Build.VERSION.SDK_INT >= 29) {
+                canvas.drawBitmap(bmp, null, rect, paint)
+                paint.blendMode = BlendMode.DIFFERENCE
+                canvas.drawBitmap(mask, null, rect, paint)
+                paint.blendMode = null
+            } else if (maskIndices.isNotEmpty()) {
+                val resolved = masks.copyOf()
+                for (i in maskIndices) {
+                    val color = background(dx + (i % bmp.width + .5f) * sx, dy + (i / bmp.width + .5f) * sy)
+                    resolved[i] = (color xor masks[i]) or 0xff000000.toInt()
                 }
-                paint.textSize = 12 * density
-                val labelWidth = paint.measureText(pressed)
-                val dx = (x + 10 * density).coerceIn(left, (left + width - labelWidth - 6 * density).coerceAtLeast(left))
-                val dy = (y - 6 * density).coerceIn((top + 15 * density).coerceAtMost(top + height), top + height)
-                paint.color = 0xDD22334A.toInt()
-                canvas.drawRoundRect(dx, dy - 14 * density, dx + labelWidth + 6 * density, dy + 2 * density, 3 * density, 3 * density, paint)
-                paint.color = Color.WHITE
-                canvas.drawText(pressed, dx + 3 * density, dy, paint)
-            }
+                canvas.drawBitmap(Bitmap.createBitmap(resolved, bmp.width, bmp.height, Bitmap.Config.ARGB_8888), null, rect, paint)
+            } else canvas.drawBitmap(bmp, null, rect, paint)
         }
-        // Outline leaves the remote shape visible when both hotspots coincide.
-        val x = left + pointer.x * transform[0]
-        val y = top + pointer.y * transform[0]
-        canvas.translate(x, y)
-        canvas.scale(density, density)
-        paint.style = Paint.Style.STROKE
-        paint.color = Color.BLACK
-        paint.strokeWidth = 2.8f
-        canvas.drawPath(localArrow, paint)
-        paint.color = 0xFF67E8F9.toInt()
-        paint.strokeWidth = 1.4f
-        canvas.drawPath(localArrow, paint)
-        paint.style = Paint.Style.FILL
+        drawAt(remoteX, remoteY)
+        val localX = pointer.sourceX(sourceW)
+        val localY = pointer.sourceY(sourceH)
+        if (localX != remoteX || localY != remoteY) drawAt(localX, localY)
+        if (buttons != 0) {
+            val label = listOf("左", "中", "右").filterIndexed { i, _ -> buttons and (1 shl i) != 0 }.joinToString("+")
+            val clip = canvas.clipBounds
+            paint.color = -1
+            paint.textSize = 14f * canvas.density.coerceAtLeast(160) / 160f
+            canvas.drawText(label, clip.right - paint.measureText(label) - 4, clip.top + paint.textSize, paint)
+        }
         canvas.restore()
     }
 }

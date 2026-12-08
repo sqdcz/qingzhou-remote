@@ -18,17 +18,18 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" { fn GetAsyncKeyState(key: i32) -> i16; }
 
-pub fn sample_cursor(previous: usize) -> (SystemPointer, Option<CursorShape>) {
+pub fn sample_cursor(previous: usize, previous_buttons: u8) -> (SystemPointer, Option<CursorShape>) {
     unsafe {
         let mut info: CursorInfo = std::mem::zeroed();
         info.size = std::mem::size_of::<CursorInfo>() as u32;
         if GetCursorInfo(&mut info) == 0 { return (SystemPointer::default(), None); }
         let handle = info.cursor as usize;
-        let shape = if handle != 0 && handle != previous { read_shape(info.cursor) } else { None };
         let mut buttons = 0;
         for (bit, vk) in [1, 4, 2].iter().enumerate() {
             if GetAsyncKeyState(*vk) < 0 { buttons |= 1 << bit; }
         }
+        let changed = handle != previous || buttons != previous_buttons;
+        let shape = if handle != 0 && changed { read_shape(info.cursor) } else { None };
         (SystemPointer {
             x: info.x.saturating_sub(GetSystemMetrics(SM_XVIRTUALSCREEN)),
             y: info.y.saturating_sub(GetSystemMetrics(SM_YVIRTUALSCREEN)),
@@ -77,18 +78,78 @@ pub(super) unsafe fn read_shape(handle: *mut c_void) -> Option<CursorShape> {
     };
     let black = render(0);
     let white = render(255);
+    let probe = render(0x5a);
     SelectObject(dc, old);
     DeleteObject(dib);
     DeleteDC(dc);
     let mut rgba = black?;
-    for (dark, light) in rgba.chunks_exact_mut(4).zip(white?.chunks_exact(4)) {
+    for ((dark, light), mid) in rgba.chunks_exact_mut(4).zip(white?.chunks_exact(4)).zip(probe?.chunks_exact(4)) {
+        if (0..3).all(|i| light[i] == !dark[i] && mid[i] == (dark[i] ^ 0x5a)) {
+            dark.swap(0, 2);
+            dark[3] = 0;
+            continue;
+        }
         let alpha = 255 - light[0].saturating_sub(dark[0]);
         for ch in &mut dark[..3] {
-            *ch = if alpha == 0 { 0 } else { ((u32::from(*ch) * 255) / u32::from(alpha)).min(255) as u8 };
+            *ch = if alpha == 0 { 0 } else { ((u32::from(*ch) * 255 + u32::from(alpha) / 2) / u32::from(alpha)).min(255) as u8 };
         }
         dark.swap(0, 2);
         dark[3] = alpha;
     }
     let shape = CursorShape { width: width as u16, height: height as u16, hot_x: icon.hotspot_x as u16, hot_y: icon.hotspot_y as u16, rgba };
     shape.valid().then_some(shape)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_cursor_preserves_straight_alpha_and_hotspot() {
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn CreateBitmap(w: i32, h: i32, planes: u32, depth: u32, pixels: *const u8) -> *mut c_void;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateIconIndirect(info: *const IconInfo) -> *mut c_void;
+            fn DestroyCursor(cursor: *mut c_void) -> i32;
+        }
+        unsafe {
+            let mut info: BitmapInfo = std::mem::zeroed();
+            info.header.size = std::mem::size_of::<BitmapInfoHeader>() as u32;
+            info.header.width = 2;
+            info.header.height = -2;
+            info.header.planes = 1;
+            info.header.bit_count = 32;
+            let mut bits = std::ptr::null_mut();
+            let color = CreateDIBSection(std::ptr::null_mut(), &info, 0, &mut bits, std::ptr::null_mut(), 0);
+            assert!(!color.is_null());
+            let bgra = [30,60,90,255, 16,32,64,128, 0,0,0,0, 127,127,127,254];
+            std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits, bgra.len());
+            let mask = CreateBitmap(2, 2, 1, 1, [0u8;4].as_ptr());
+            let icon = CreateIconIndirect(&IconInfo { is_icon: 0, hotspot_x: 1, hotspot_y: 0, mask, color });
+            DeleteObject(mask);
+            assert!(!icon.is_null());
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            let old = SelectObject(dc, color);
+            std::ptr::write_bytes(bits, 0, bgra.len());
+            assert_ne!(DrawIconEx(dc, 0, 0, icon, 2, 2, 0, std::ptr::null_mut(), 3), 0);
+            GdiFlush();
+            let rendered = std::slice::from_raw_parts(bits, bgra.len()).to_vec();
+            SelectObject(dc, old);
+            DeleteDC(dc);
+            DeleteObject(color);
+            let shape = read_shape(icon).expect("color cursor");
+            DestroyCursor(icon);
+            assert_eq!((shape.width, shape.height, shape.hot_x, shape.hot_y), (2,2,1,0));
+            for ((rgba, source), reference) in shape.rgba.chunks_exact(4).zip(bgra.chunks_exact(4)).zip(rendered.chunks_exact(4)) {
+                assert_eq!(rgba[3], source[3]);
+                for c in 0..3 {
+                    let premultiplied = (u32::from(rgba[c]) * u32::from(rgba[3]) + 127) / 255;
+                    assert_eq!(premultiplied, u32::from(reference[2-c]), "rgba={rgba:?} channel={c}");
+                }
+            }
+        }
+    }
 }

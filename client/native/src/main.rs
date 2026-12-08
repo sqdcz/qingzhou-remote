@@ -1,7 +1,6 @@
 //! 轻舟远程 · 原生客户端
 //!
-//! 纯 Rust + egui 自绘，不用 WebView、不嵌浏览器。
-//! 窗口、控件、图标全部在 CPU/GPU 上直接画出来。
+//! 轻舟主界面使用 Rust + egui 自绘。Windows 的第三方控制页使用隔离的 WebView2 窗口。
 
 // Windows 双击运行时不弹黑色命令行窗口
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -16,7 +15,7 @@ mod graphics;
 mod identity;
 mod net;
 mod net_task;
-mod osmium;
+mod provider_host;
 mod platform;
 mod single_instance;
 mod store;
@@ -118,6 +117,11 @@ fn install_hard_exit_fallback() {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    if let Some(result) = provider_host::run_child() {
+        if let Err(message) = result { show_error_box(&message); }
+        return Ok(());
+    }
     START.get_or_init(std::time::Instant::now);
     #[cfg(windows)]
     {

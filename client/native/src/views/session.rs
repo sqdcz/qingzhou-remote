@@ -121,14 +121,33 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
             let size = vec2(w as f32, h as f32);
             let img = fit_inside(size, stage);
             p.image(t.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            if let Some(Active::Viewing { viewer, uploaded, .. }) = net.active.as_ref() {
-                if let Some(cursor) = viewer.with_canvas(|c| c.cursor.clone()) {
-                    draw_feedback(&ctx, &p, img, *uploaded, cursor, drawer_id.with("remote-pointer"));
-                }
-            }
             let local_dialog = st.term_open || st.dialog.is_some() || st.incoming.is_some() || st.lock_guide;
             let interactive = !local_dialog && !ctx.memory(|m| m.any_popup_open());
-            capture_input(ui, img, size, drawer_id.with("pointer"), interactive && !st.sec_picking, net);
+            let local = capture_input(ui, img, size, drawer_id.with("pointer"), interactive && !st.sec_picking, net);
+            if let Some(Active::Viewing { viewer, uploaded, .. }) = net.active.as_ref() {
+                viewer.with_canvas(|canvas| {
+                    let cursor = &canvas.cursor;
+                    if cursor.clean_version == 0 || *uploaded < cursor.clean_version { return; }
+                    if local.is_some() { ctx.set_cursor_icon(egui::CursorIcon::None); }
+                    if !cursor.visible { return; }
+                    if cursor.buttons != 0 {
+                        let keys: Vec<_> = ["左", "中", "右"].into_iter().enumerate()
+                            .filter_map(|(i, label)| (cursor.buttons & (1 << i) != 0).then_some(label)).collect();
+                        p.text(img.right_top() + vec2(-4., 4.), Align2::RIGHT_TOP, keys.join("+"),
+                            egui::FontId::proportional(13.), Color32::WHITE);
+                    }
+                    let id = drawer_id.with("cursor");
+                    draw_feedback(&ctx, &p, img, canvas, (cursor.x, cursor.y), id.with("remote"));
+                    if let Some(pos) = local {
+                        let (px, py) = image_pixel(img, size, pos);
+                        let x = crate::net::session::source_coordinate(px, w, cursor.source.0, 0);
+                        let y = crate::net::session::source_coordinate(py, h, cursor.source.1, 0);
+                        if (x as u32, y as u32) != (cursor.x, cursor.y) {
+                            draw_feedback(&ctx, &p, img, canvas, (x as u32, y as u32), id.with("local"));
+                        }
+                    }
+                });
+            }
             if interactive && st.sec_picking {
                 secondary_picker(ui, img, st, &pal);
             }
@@ -203,26 +222,42 @@ fn fit_inside(content: Vec2, stage: Rect) -> Rect {
     Rect::from_center_size(stage.center(), size)
 }
 
-fn draw_feedback(ctx: &egui::Context, painter: &egui::Painter, img: Rect, uploaded: u64,
-    cursor: crate::net::session::RemoteCursor, id: egui::Id) {
-    if !cursor.visible || uploaded < cursor.clean_version { return; }
-    let Some(shape) = cursor.shape else { return };
-    type Cached = (std::sync::Arc<qzoj_proto::CursorShape>, egui::TextureHandle);
+fn draw_feedback(ctx: &egui::Context, painter: &egui::Painter, img: Rect,
+    canvas: &crate::net::session::Canvas, (x, y): (u32, u32), id: egui::Id) {
+    let cursor = &canvas.cursor;
+    let Some(shape) = &cursor.shape else { return };
+    let origin = (x as i64 - shape.hot_x as i64, y as i64 - shape.hot_y as i64);
+    type Cached = (std::sync::Arc<qzoj_proto::CursorShape>, Option<(u64, u32, u32)>, egui::TextureHandle);
+    let stamp = (canvas.version, x, y);
     let texture = ctx.data(|d| d.get_temp::<Cached>(id))
-        .filter(|(s, _)| std::sync::Arc::ptr_eq(s, &shape)).map(|(_, tex)| tex)
-        .unwrap_or_else(|| {
-            let image = egui::ColorImage::from_rgba_unmultiplied([shape.width as usize, shape.height as usize], &shape.rgba);
-            let tex = ctx.load_texture("remote-cursor", image, egui::TextureOptions::LINEAR);
-            ctx.data_mut(|d| d.insert_temp(id, (shape.clone(), tex.clone())));
+        .filter(|(s, key, _)| std::sync::Arc::ptr_eq(s, shape) && key.map_or(true, |k| k == stamp))
+        .map(|(_, _, tex)| tex).unwrap_or_else(|| {
+            let mut rgba = shape.rgba.clone();
+            let mut depends_on_frame = false;
+            for (index, px) in rgba.chunks_exact_mut(4).enumerate() {
+                if px[3] != 0 || px[..3] == [0, 0, 0] { continue; }
+                depends_on_frame = true;
+                let sx = origin.0 + (index % shape.width as usize) as i64;
+                let sy = origin.1 + (index / shape.width as usize) as i64;
+                if sx < 0 || sy < 0 || sx >= cursor.source.0 as i64 || sy >= cursor.source.1 as i64 { continue; }
+                let bx = (sx as u64 * canvas.width as u64 / cursor.source.0 as u64) as usize;
+                let by = (sy as u64 * canvas.height as u64 / cursor.source.1 as u64) as usize;
+                let offset = (by * canvas.width as usize + bx) * 4;
+                if let Some(bg) = canvas.pixels.get(offset..offset + 3) {
+                    for i in 0..3 { px[i] ^= bg[i]; }
+                    px[3] = 255;
+                }
+            }
+            let image = egui::ColorImage::from_rgba_unmultiplied([shape.width as usize, shape.height as usize], &rgba);
+            let tex = ctx.load_texture("session-cursor", image, egui::TextureOptions::NEAREST);
+            ctx.data_mut(|d| d.insert_temp(id, (shape.clone(), depends_on_frame.then_some(stamp), tex.clone())));
             tex
         });
     let scale = img.size() / vec2(cursor.source.0 as f32, cursor.source.1 as f32);
-    let hotspot = img.min + vec2(cursor.x as f32 + 0.5, cursor.y as f32 + 0.5) * scale;
-    let top_left = hotspot - vec2(shape.hot_x as f32 + 0.5, shape.hot_y as f32 + 0.5) * scale;
-    let rect = Rect::from_min_size(top_left, vec2(shape.width as f32, shape.height as f32) * scale);
-    let p = painter.with_clip_rect(img.intersect(painter.clip_rect()));
-    p.image(texture.id(), rect, Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
-    if cursor.buttons != 0 { p.circle_stroke(hotspot, 6.0, egui::Stroke::new(1.5, Color32::LIGHT_BLUE)); }
+    let rect = Rect::from_min_size(img.min + vec2(origin.0 as f32, origin.1 as f32) * scale,
+        vec2(shape.width as f32, shape.height as f32) * scale);
+    painter.with_clip_rect(img.intersect(painter.clip_rect())).image(texture.id(), rect,
+        Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
 }
 
 #[derive(Clone, Default)]
@@ -274,8 +309,9 @@ fn image_pixel(img: Rect, size: Vec2, pos: egui::Pos2) -> (i32, i32) {
     (pixel.x.floor().clamp(0.0, size.x - 1.0) as i32, pixel.y.floor().clamp(0.0, size.y - 1.0) as i32)
 }
 
-fn capture_input(ui: &egui::Ui, img: Rect, size: Vec2, id: egui::Id, enabled: bool, net: &crate::net_task::NetTask) {
-    let Some(Active::Viewing { viewer, .. }) = net.active.as_ref() else { return };
+fn capture_input(ui: &egui::Ui, img: Rect, size: Vec2, id: egui::Id, enabled: bool, net: &crate::net_task::NetTask) -> Option<egui::Pos2> {
+    let Some(Active::Viewing { viewer, .. }) = net.active.as_ref() else { return None };
+    let mut local = None;
     let ctx = ui.ctx();
     let mut state = ctx.data(|d| d.get_temp::<StagePointer>(id)).unwrap_or_default();
     let mut emit = |event| viewer.input(event);
@@ -283,7 +319,7 @@ fn capture_input(ui: &egui::Ui, img: Rect, size: Vec2, id: egui::Id, enabled: bo
         let response = ui.interact(img, id.with("stage"), Sense::click_and_drag());
         let over_stage = response.contains_pointer();
         let stage_keyboard = ctx.memory(|m| m.focused().map_or(true, |focus| focus == response.id));
-        if over_stage { ctx.set_cursor_icon(egui::CursorIcon::Default); }
+        if over_stage { local = ctx.input(|i| i.pointer.hover_pos()); }
         ctx.input(|i| {
             for event in &i.events {
                 state.event(event, img, size, &mut emit);
@@ -304,6 +340,7 @@ fn capture_input(ui: &egui::Ui, img: Rect, size: Vec2, id: egui::Id, enabled: bo
         });
     } else { state.cancel(&mut emit); }
     ctx.data_mut(|d| d.insert_temp(id, state));
+    local
 }
 
 /// 等待首帧

@@ -29,7 +29,7 @@ export function keyPayload(code, down) {
   return new Writer().u32(1).u32(code).bool(down).finish();
 }
 
-export function installInput(canvas, session, getScreen, leaveControl, touchPointer) {
+export function installInput(canvas, session, getScreen, leaveControl, localPointer) {
   const scope = new AbortController();
   const keys = new Map();
   const buttons = new Set();
@@ -51,11 +51,11 @@ export function installInput(canvas, session, getScreen, leaveControl, touchPoin
     ];
   }
 
-  function markTouch(event, next) {
-    if (!touchPointer || event.pointerType === 'mouse') return;
-    touchPointer.style.left = (next[0] + 0.5) * 100 / canvas.width + '%';
-    touchPointer.style.top = (next[1] + 0.5) * 100 / canvas.height + '%';
-    touchPointer.hidden = false;
+  function showPointer(event) {
+    const rect = canvas.getBoundingClientRect();
+    const x = (event.clientX - rect.left) / rect.width;
+    const y = (event.clientY - rect.top) / rect.height;
+    localPointer?.(x >= 0 && x < 1 && y >= 0 && y < 1 ? [x, y] : undefined);
   }
 
   function sendMove() {
@@ -76,7 +76,7 @@ export function installInput(canvas, session, getScreen, leaveControl, touchPoin
     buttons.clear();
     if (captured !== undefined && canvas.hasPointerCapture(captured)) canvas.releasePointerCapture(captured);
     captured = undefined;
-    if (touchPointer) touchPointer.hidden = true;
+    localPointer?.();
     for (const button of held) session.input(mousePayload(...lastPoint, 2, button));
   }
 
@@ -104,18 +104,20 @@ export function installInput(canvas, session, getScreen, leaveControl, touchPoin
     const next = point(event);
     if (!event.isPrimary || !next || !(event.buttons & 7) || captured !== undefined) return;
     event.preventDefault();
-    markTouch(event, next);
+    showPointer(event);
     canvas.focus({ preventScroll: true });
     canvas.setPointerCapture(event.pointerId);
     captured = event.pointerId;
     updateButtons(event.buttons, next);
   });
+  listen(canvas, 'pointerleave', () => localPointer?.());
+  listen(canvas, 'pointerenter', event => { if (event.isPrimary) showPointer(event); });
   listen(canvas, 'pointermove', event => {
+    if (event.isPrimary) showPointer(event);
     if (!event.isPrimary || document.activeElement !== canvas ||
         (captured !== undefined && event.pointerId !== captured)) return;
     const next = point(event);
     if (!next) return;
-    if (captured === event.pointerId) markTouch(event, next);
     if (captured === event.pointerId) updateButtons(event.buttons, next);
     pendingMove = next;
     if (!moveAnimation) moveAnimation = requestAnimationFrame(sendMove);
@@ -124,6 +126,7 @@ export function installInput(canvas, session, getScreen, leaveControl, touchPoin
     if (event.pointerId !== captured) return;
     updateButtons(0, point(event) ?? lastPoint);
     releaseButtons();
+    if (event.pointerType === 'mouse') showPointer(event);
   });
   for (const type of ['pointercancel', 'lostpointercapture']) {
     listen(canvas, type, event => { if (event.pointerId === captured) releaseButtons(); });

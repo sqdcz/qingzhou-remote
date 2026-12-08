@@ -18,9 +18,6 @@ use crate::app::State;
 use crate::theme;
 use crate::widgets::{button, draw_icon, text, BtnKind, Icon};
 
-/// 请求超过这个时间就自动关掉，免得弹窗挂在那儿无人处理
-const AUTO_DISMISS: std::time::Duration = std::time::Duration::from_secs(180);
-
 // 高度必须容得下：标题(40) + 身份(40) + ID(20) + 提示条(32) + 信任行(26) + 按钮(30) + 间距。
 // 之前 208 时信任行底 = top+166，按钮顶 = top+160，重叠 6px，视觉上「拒绝」压在信任文字下。
 const DIALOG: Vec2 = Vec2::new(360.0, 232.0);
@@ -29,13 +26,6 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
     let Some(req) = st.incoming.clone() else { return };
     let pal = st.pal();
     let screen = ctx.screen_rect();
-
-    // 超时自动取消
-    if req.at.elapsed() > AUTO_DISMISS {
-        crate::net_task::pending_accept(st, false);
-        st.toast("连接请求已超时");
-        return;
-    }
 
     let rect = Rect::from_center_size(screen.center(), DIALOG);
 
@@ -99,7 +89,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
             );
 
             // 倒计时
-            let left = AUTO_DISMISS.saturating_sub(req.at.elapsed()).as_secs();
+            let left = crate::net_task::CONSENT_TIMEOUT.saturating_sub(req.at.elapsed()).as_secs();
             text(
                 &p,
                 pos2(rect.right() - 20.0, rect.top() + 30.0),

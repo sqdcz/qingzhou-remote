@@ -12,7 +12,7 @@
 - [x] 中继流量计量与配额扣减逻辑（纯函数 + 9 项单元测试）
 - [x] **完整远控链路**：两实例互通，画面实时传输 + 鼠标 + 键盘
 - [x] **客户端界面原型**：双主题、六页面、可交互，见 [docs/客户端界面说明.md](docs/客户端界面说明.md)
-- [x] **原生客户端**：Rust + egui 自绘，无 WebView、单进程，二进制 4.8 MB、冷启动 58 ms，见 [docs/原生客户端.md](docs/原生客户端.md)
+- [x] **原生客户端**：Rust + egui 主界面。第三方会话使用 Microsoft Edge WebView2 Runtime，见 [docs/原生客户端.md](docs/原生客户端.md)
 - [ ] 内核接入真实远控（当前连接与画面是模拟的，接口位置已留好）
 - [ ] Windows 客户端首版构建（需 Windows 构建机，见 [docs/Windows首版构建方案.md](docs/Windows首版构建方案.md)）
 - [ ] 小范围内测

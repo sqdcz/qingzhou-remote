@@ -226,7 +226,7 @@ pub struct SystemPointer {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn sample_cursor(_: usize) -> (SystemPointer, Option<qzoj_proto::CursorShape>) {
+pub fn sample_cursor(_: usize, _: u8) -> (SystemPointer, Option<qzoj_proto::CursorShape>) {
     (SystemPointer::default(), None)
 }
 

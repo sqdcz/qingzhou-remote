@@ -186,7 +186,8 @@ relay.on('connection', socket => {
       feedback = (seq, x, y, visible, buttons, shape) => {
         const msg = new Writer().u32(12).u64(seq).u32(x).u32(y).u32(64).u32(48)
           .bool(visible).u8(buttons).bool(shape);
-        if (shape) msg.u16(4).u16(4).u16(1).u16(2).u64(64).bytes(new Uint8Array(64).fill(255));
+        if (shape) msg.u16(4).u16(4).u16(1).u16(2).u64(64).bytes(Uint8Array.from(
+          Array.from({length: 4}, (_, row) => [224,32,160,255, 0,0,0,0, 255,255,255,0, 0,0,0,row === 3 ? 128 : 255]).flat()));
         socket.send(frame(Kind.Control, hostEncrypt(key, wireSequence++, msg.finish())));
       };
       tamper = () => {
@@ -402,7 +403,8 @@ try {
   await page.mouse.click(mouseX, mouseY);
   await page.mouse.move(mouseX, mouseY);
   await page.mouse.wheel(0, 120);
-  assert.notEqual(await page.locator('#screen').evaluate(el => getComputedStyle(el).cursor), 'none');
+  assert.equal(await page.locator('#screen').evaluate(el => getComputedStyle(el).cursor), 'none');
+  assert.equal(await page.locator('#touch-pointer').isVisible(), false);
   await page.mouse.down();
   await page.mouse.move(canvas.x + canvas.width + 40, canvas.y + canvas.height + 20, {steps: 4});
   await page.mouse.up();
@@ -419,9 +421,38 @@ try {
   assert(input.some(event => event.join(',') === '1,65,true'));
   assert(input.some(event => event.join(',') === '1,65,false'));
   assert.equal(await page.locator('#disconnect').evaluate(element => document.activeElement === element), true);
+  feedback(5, 2, 3, true, 0, false);
+  await pointer.waitFor();
+  // Enlarge the desktop to one CSS pixel per source pixel, at an integral raster origin.
+  await page.evaluate(() => {
+    Object.assign(document.querySelector('#screen-layer').style,{position:'fixed',top:'100px',left:'100px',width:'64px',height:'48px',zIndex:100});
+    Object.assign(document.querySelector('#screen').style,{width:'64px',height:'48px',maxWidth:'none',maxHeight:'none'});
+  });
+  await page.mouse.move(141, 132);
+  const local = page.locator('#touch-pointer');
+  await local.waitFor();
+  assert.deepEqual(await local.evaluate(el => [el.style.left, el.style.top]), ['62.5%', '64.5833%']);
+  // Read the compositor output, including the actual decoded JPEG underneath the two icons.
+  const screenshot = (await page.screenshot({clip:{x:100,y:100,width:64,height:48}})).toString('base64');
+  const pixels = await page.evaluate(async b64 => {
+    const bmp = await createImageBitmap(new Blob([Uint8Array.from(atob(b64), c => c.charCodeAt(0))], {type:'image/png'}));
+    const c = document.createElement('canvas'); c.width=64; c.height=48;
+    const ctx=c.getContext('2d'); ctx.drawImage(bmp,0,0);
+    const result=[];
+    for (const [x,y] of [[1,1],[40,31]]) {
+      const bg = Array.from(ctx.getImageData(x+1,y,1,1).data);
+      for(let j=0;j<4;j++) {
+        const black = j === 3 ? bg.slice(0,3).map(v => Math.round(v*127/255)) : [0,0,0];
+        const expected = [224,32,160,255,...bg,255-bg[0],255-bg[1],255-bg[2],255,...black,255];
+        result.push([Array.from(ctx.getImageData(x,y+j,4,1).data),expected]);
+      }
+    }
+    return result;
+  }, screenshot);
+  for (const [actual, expected] of pixels) assert.deepEqual(actual,expected);
   const cdp = await page.context().newCDPSession(page);
   await cdp.send('Emulation.setTouchEmulationEnabled', {enabled: true});
-  await cdp.send('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: [{x: mouseX, y: mouseY}]});
+  await cdp.send('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: [{x: 141, y: 132}]});
   await page.locator('#touch-pointer').waitFor();
   await cdp.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: []});
   await page.locator('#touch-pointer').waitFor({state: 'hidden'});

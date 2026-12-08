@@ -62,7 +62,7 @@ pub struct Host {
 }
 
 /// Map an encoded image coordinate back to the captured source rectangle.
-fn source_coordinate(pixel: i32, encoded: u32, captured: u32, origin: u32) -> i32 {
+pub(crate) fn source_coordinate(pixel: i32, encoded: u32, captured: u32, origin: u32) -> i32 {
     let last = encoded.saturating_sub(1) as u64;
     let position = (pixel.max(0) as u64).min(last);
     let offset = if last == 0 { 0 } else {
@@ -103,6 +103,7 @@ impl Host {
                     while !stop.load(Ordering::Relaxed) {
                         match in_rx.recv_timeout(Duration::from_millis(120)) {
                             Ok(ev) => {
+                                if stop.load(Ordering::Relaxed) { break; }
                                 if let Err(e) = inj.inject(&ev) {
                                     *status.lock().unwrap() = e;
                                 }
@@ -342,12 +343,20 @@ impl Host {
 }
 
 fn route_host_packets(
-    conn: Conn,
+    mut conn: Conn,
     stop: &AtomicBool,
     geometry: &Mutex<FrameGeometry>,
     inputs: &Sender<InputKind>,
     others: &Sender<(Kind, Vec<u8>)>,
 ) {
+    // A blocked TCP writer must not delay input delivery or a remote disconnect.
+    let (pings, pending) = mpsc::sync_channel::<u64>(1);
+    let out = conn.outbox();
+    thread::spawn(move || {
+        while let Ok(timestamp) = pending.recv() {
+            if out.send_raw(Kind::Control, &serialize(&Control::Pong(timestamp))).is_err() { break; }
+        }
+    });
     while !stop.load(Ordering::Relaxed) && conn.alive() {
         match conn.recv_timeout(Duration::from_millis(120)) {
             Ok((Kind::Input, payload)) => {
@@ -360,11 +369,19 @@ fn route_host_packets(
                     if inputs.send(event.kind).is_err() { break; }
                 }
             }
+            Ok((Kind::Bye, _)) => break,
+            Ok((Kind::Control, payload)) => match decode::<Control>(&payload) {
+                Ok(Control::Disconnect) => break,
+                Ok(Control::Ping(t)) => { let _ = pings.try_send(t); }
+                Ok(_) => if others.send((Kind::Control, payload)).is_err() { break; },
+                Err(_) => {}
+            },
             Ok(packet) => if others.send(packet).is_err() { break; },
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    conn.close();
 }
 
 /// 被控端：处理一条从主控端发来的报文（输入、控制、文件、终端、转发）。
@@ -409,10 +426,7 @@ fn dispatch_to_host(
                         enc.fps = u32::from(fps.clamp(10, 60));
                         *force_key = true;
                     }
-                    Control::Ping(t) => {
-                        let pong = qzoj_proto::serialize(&Control::Pong(t));
-                        let _ = out.send_raw(Kind::Control, &pong);
-                    }
+                    Control::Ping(_) => {}
                     Control::SwitchDisplay(_) | Control::Privacy(_) => {}
                     Control::Secondary(a) => {
                         // 副屏：只换采集区域。区域变了必须强制关键帧——
@@ -831,6 +845,7 @@ impl Viewer {
                             }
                             Some((Kind::Control, payload)) => {
                                 let control = decode::<Control>(&payload);
+                                if matches!(control, Ok(Control::Disconnect)) { break; }
                                 if matches!(control, Ok(Control::CursorEmbedded)) {
                                     let mut c = canvas.lock().unwrap();
                                     c.cursor_embedded = true;
@@ -889,6 +904,7 @@ impl Viewer {
                             last_stat = Instant::now();
                         }
                     }
+                    conn.close();
                     canvas.lock().unwrap().cursor = RemoteCursor::default();
                     stop.store(true, Ordering::Relaxed);
                 })
@@ -1351,6 +1367,48 @@ mod session_e2e_tests {
         let c = TcpStream::connect(addr).unwrap();
         let s = t.join().unwrap();
         (Conn::adopt(c, Path::Lan), Conn::adopt(s, Path::Lan))
+    }
+
+    #[test]
+    fn authorized_session_survives_without_window_frames() {
+        use crate::net_task::{Active, NetTask};
+        let (mut client, mut host) = pair();
+        let screen = (96, 64);
+        let timeout = Duration::from_secs(3);
+        let (inputs, received) = mpsc::channel();
+        let (controls, commands) = mpsc::channel();
+        let host_worker = thread::spawn(move || {
+            handshake_host(&mut host, Some(31), "loopback", screen, timeout).unwrap();
+            let frame = platform::RawFrame { width: screen.0, height: screen.1, pixels: vec![127; 96 * 64 * 4] };
+            let mut enc = Encoder::with_codec(CODEC_JPEG, 1);
+            for part in enc.encode(frame, true) {
+                host.send_raw(Kind::Video, &serialize(&part)).unwrap();
+            }
+            let geometry = Mutex::new(FrameGeometry { origin: (0, 0), source: screen, encoded: screen });
+            route_host_packets(host, &AtomicBool::new(false), &geometry, &inputs, &controls);
+        });
+        let (w, h, codec) = handshake_viewer(&mut client, 31, "loopback", "fixture", CODEC_JPEG, timeout).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let viewer = Viewer::start(client, (w, h), codec, stop.clone());
+        let mut net = NetTask::new();
+        net.active = Some(Active::Viewing { viewer, stop, texture: None, uploaded: 0, source_size: (0, 0),
+            opened_at: Instant::now(), via_direct: true, sent_video_limits: None });
+        let app = crate::app::App::without_window(crate::app::State::default(), net);
+        // Run past the ten-second first-frame deadline, with no eframe updates or system input injection.
+        for x in 1..=12 {
+            thread::sleep(Duration::from_secs(1));
+            app.with_network(|net, _| {
+                let Some(Active::Viewing { viewer, texture, .. }) = &net.active else { panic!("background session stopped") };
+                assert!(texture.is_none());
+                if x > 2 { assert!(viewer.rtt_ms().is_some()); }
+                viewer.input(InputKind::Mouse { x, y: 1, action: MouseKind::Move });
+            });
+            assert!(matches!(received.recv_timeout(timeout).unwrap(), InputKind::Mouse { x: n, .. } if n == x));
+        }
+        assert!(commands.try_iter().any(|(kind, bytes)| kind == Kind::Control && matches!(decode::<Control>(&bytes), Ok(Control::VideoPref { .. } | Control::VideoCustom { .. }))));
+        app.with_network(|net, state| net.disconnect(state));
+        assert!(matches!(received.recv_timeout(timeout), Err(mpsc::RecvTimeoutError::Disconnected)));
+        host_worker.join().unwrap();
     }
 
     #[test]

@@ -43,7 +43,9 @@ class RemoteView(context: Context) : FrameLayout(context) {
         if (!hasWindowFocus) {
             canvas.cancelPointer()
             surface.cancelPointer()
-            ime.keyboard.release()
+            ime.release()
+        } else if (isFocused) {
+            context.getSystemService(InputMethodManager::class.java)?.restartInput(this)
         }
     }
 
@@ -110,15 +112,34 @@ class RemoteView(context: Context) : FrameLayout(context) {
         if (useSurface) surface.scroll(dir) else canvas.scroll(dir)
     }
 
-    fun startLoop() {
-        if (useSurface) surface.startLoop() else canvas.startLoop()
+    private val rendering = RendererLifecycle(
+        resume = {
+            if (useSurface) surface.startLoop() else canvas.startLoop()
+            binding.refresh()
+        },
+        pause = {
+            ime.release()
+            canvas.stopLoop()
+            surface.stopLoop()
+        },
+    )
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        rendering.update(true, windowVisibility == VISIBLE)
     }
 
-    fun stopLoop() {
-        ime.release()
-        canvas.stopLoop()
-        surface.stopLoop()
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        rendering.update(isAttachedToWindow, visibility == VISIBLE)
     }
+
+    override fun onDetachedFromWindow() {
+        rendering.update(false, false)
+        super.onDetachedFromWindow()
+    }
+
+    fun stopLoop() = rendering.release()
 
     companion object {
         val sentEvents = RemoteCanvasView.sentEvents
@@ -131,6 +152,7 @@ class SessionBinding {
     private val id = engine.sessionId.value
     private val active get() = engine.inSession.value && engine.sessionId.value == id
 
+    fun refresh() { if (active) engine.control(0) }
     fun frame(): ByteArray? = if (active) engine.takeFrame() else null
     fun cursorAfter(sequence: Long): ByteArray? = if (active) NativeBridge.nativeCursorAfter(engine.handle(), sequence) else null
     fun key(code: Int, down: Boolean) { if (active) engine.key(code, down) }

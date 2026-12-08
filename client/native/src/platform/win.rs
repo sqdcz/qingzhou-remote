@@ -407,6 +407,7 @@ mod pointer_tests {
         #[link(name = "gdi32")]
         extern "system" {
             fn PatBlt(dc: *mut c_void, x: i32, y: i32, w: i32, h: i32, rop: u32) -> i32;
+            fn SetPixelV(dc: *mut c_void, x: i32, y: i32, color: u32) -> i32;
             fn GetPixel(dc: *mut c_void, x: i32, y: i32) -> u32;
         }
         unsafe {
@@ -414,7 +415,8 @@ mod pointer_tests {
             let mut xor_mask = [0; 128];
             // (5, 7) in a 32x32 one-bit bitmap.
             and_mask[7 * 4] &= !0x04;
-            xor_mask[7 * 4] = 0x04;
+            xor_mask[7 * 4] = 0x06; // white at (5,7), invert at (6,7)
+            and_mask[7 * 4] &= !0x01; // black at (7,7)
             let cursor = CreateCursor(std::ptr::null_mut(), 5, 7, 32, 32, and_mask.as_ptr(), xor_mask.as_ptr());
             assert!(!cursor.is_null());
             let extracted = cursor::read_shape(cursor).expect("extract private GDI cursor");
@@ -428,6 +430,19 @@ mod pointer_tests {
             let old = SelectObject(dc, bitmap);
             let cleared = PatBlt(dc, 0, 0, 64, 64, 0x42); // BLACKNESS
             draw_cursor_icon(dc, cursor, 26, 33);
+            // Compare all 1024 pixels over a nonuniform color background against GDI.
+            let background = |x: u32, y: u32| (x * 7) | ((y * 5) << 8) | (((x + y) * 3) << 16);
+            for y in 0..32 { for x in 0..32 {
+                assert_ne!(SetPixelV(dc, 21+x, 26+y, background(x as u32,y as u32)), 0);
+            }}
+            draw_cursor_icon(dc, cursor, 26, 33);
+            for y in 0..32 { for x in 0..32 {
+                let i = ((y * 32 + x) * 4) as usize;
+                let rgba = &extracted.rgba[i..i+4];
+                let rgb = u32::from_le_bytes([rgba[0],rgba[1],rgba[2],0]);
+                let expected = if rgba[3] == 0 { background(x,y) ^ rgb } else { rgb };
+                assert_eq!(GetPixel(dc, 21+x as i32, 26+y as i32), expected, "({x},{y})");
+            }}
             let hotspot = GetPixel(dc, 26, 33);
             let beside = GetPixel(dc, 25, 33);
             SelectObject(dc, old);
@@ -436,7 +451,7 @@ mod pointer_tests {
             ReleaseDC(std::ptr::null_mut(), screen);
             DestroyCursor(cursor);
             assert_ne!(cleared, 0);
-            assert_eq!((hotspot, beside), (0x00ff_ffff, 0));
+            assert_eq!((hotspot, beside), (0x00ff_ffff, background(4, 7)));
         }
     }
 

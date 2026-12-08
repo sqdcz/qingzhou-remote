@@ -1,7 +1,6 @@
 //! 网络任务：把信令、会话、UI 状态缝在一起。
 //!
-//! 这个模块是整个客户端的"业务状态机"。它运行在 UI 线程里，
-//! 每帧被调用一次，做三件事：
+//! 窗口与后台线程串行推进同一个状态机，只有渲染帧更新纹理：
 //!
 //! 1. 从信令队列取事件，改 `State`
 //! 2. 检查有没有"该连了""该断了"的动作
@@ -20,6 +19,8 @@ use crate::app::{ConnectPhase, Session, State};
 use crate::net::session::{Host, Viewer};
 use crate::net::signal::{SignalClient, SignalEvent};
 use crate::net::transport::{self, Conn};
+
+pub const CONSENT_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// 连接一个设备的完整流程
 ///
@@ -480,8 +481,15 @@ impl NetTask {
         }
     }
 
-    /// 每帧调用：收事件、推进状态
-    pub fn tick(&mut self, st: &mut State, ctx: &egui::Context) {
+    pub fn needs_session_tick(&self, st: &State) -> bool {
+        (self.listener.is_some() || self.signal.is_some() || self.signal_attempt.is_some()
+            || st.status.auto_retry_at.is_some() || self.active.is_some() || st.incoming.is_some()
+            || st.host_wait.is_some() || st.answer_now.is_some()
+            || st.session_retry.is_some() || matches!(st.phase, Some(ConnectPhase::Connecting { .. })))
+            && self.last_tick.map_or(true, |at| at.elapsed() >= Duration::from_millis(90))
+    }
+
+    pub fn tick(&mut self, st: &mut State, ctx: &egui::Context, render: bool) {
         // 看门狗：UI 参考帧间隔应当 < 100ms。超过 1 秒说明某一帧卡住了，
         // 打一条日志方便定位（界面冻住时用户看不到任何提示，只能翻日志）。
         let t0 = std::time::Instant::now();
@@ -490,8 +498,32 @@ impl NetTask {
             crate::app::log_line(&format!("界面停顿 {:.1} 秒", gap.as_secs_f32()));
         }
         self.last_tick = Some(t0);
-        self.ensure_lan(st);
-        self.pump_lan(st);
+        if render {
+            self.ensure_lan(st);
+            self.pump_lan(st);
+        }
+        if st.status.auto_retry_at.is_some_and(|at| Instant::now() >= at) {
+            st.status.auto_retry_at = None;
+            self.reconnect_signal(st, ctx);
+        }
+        if st.incoming.as_ref().is_some_and(|r| r.at.elapsed() > CONSENT_TIMEOUT) {
+            pending_accept(st, false);
+            st.toast("连接请求已超时");
+        }
+        // 等待接入超时才报失败，别无限转圈。
+        // 40 秒：要给「假直连 7 秒检测 → 自动切中继 → 双方配对」留足时间，
+        // 太短会在中继还没配对好时就误报「对方已取消」，正是用户看到的错象。
+        let wait_timeout = st
+            .host_wait
+            .as_ref()
+            .map(|w| w.started.elapsed() > Duration::from_secs(40))
+            .unwrap_or(false);
+        if self.active.is_none() && self.host_session.is_some() && st.incoming.is_none()
+            && (wait_timeout || st.host_wait.is_none()) { self.clear_host_offer(); }
+        if wait_timeout {
+            st.host_wait = None;
+            st.status.err = "等待对方接入超时，对方可能已取消".into();
+        }
         self.pump_answer(st);
         self.pump_registration(st);
         self.pump_signal(st, ctx);
@@ -512,22 +544,8 @@ impl NetTask {
             || self.connect_rx.is_some()
             || self.nat_rx.is_some()
             || st.host_wait.is_some();
-        ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 900 }));
-        // 等待接入超时才报失败，别无限转圈。
-        // 40 秒：要给「假直连 7 秒检测 → 自动切中继 → 双方配对」留足时间，
-        // 太短会在中继还没配对好时就误报「对方已取消」，正是用户看到的错象。
-        let wait_timeout = st
-            .host_wait
-            .as_ref()
-            .map(|w| w.started.elapsed() > Duration::from_secs(40))
-            .unwrap_or(false);
-        if self.active.is_none() && self.host_session.is_some() && st.incoming.is_none()
-            && (wait_timeout || st.host_wait.is_none()) { self.clear_host_offer(); }
-        if wait_timeout {
-            st.host_wait = None;
-            st.status.err = "等待对方接入超时，对方可能已取消".into();
-        }
-        self.pump_session(st, ctx);
+        if render { ctx.request_repaint_after(Duration::from_millis(if busy { 100 } else { 900 })); }
+        self.pump_session(st, ctx, render);
         self.pump_tools(st);
         self.pump_connect(st);
         // 会话意外断开后的自动重连
@@ -619,6 +637,8 @@ impl NetTask {
                         at: Instant::now(),
                         pwd_ok: ok,
                     });
+                    #[cfg(windows)]
+                    crate::tray::show_consent_request();
                     ctx.request_repaint();
                 }
                 SignalEvent::DataPortQuery(q) => {
@@ -789,7 +809,7 @@ impl NetTask {
 
     /* ---------------- 会话画面 ---------------- */
 
-    fn pump_session(&mut self, st: &mut State, ctx: &egui::Context) {
+    fn pump_session(&mut self, st: &mut State, ctx: &egui::Context, render: bool) {
         // 用一个标记控制"要不要销毁会话"，避免在借用 active 的同时改 self.active
         let mut end_reason: Option<&'static str> = None;
         let mut switch_relay = false;
@@ -806,7 +826,7 @@ impl NetTask {
                 }
                 let stats = viewer.stats();
                 let ver = viewer.version();
-                if ver != *uploaded {
+                if render && ver != *uploaded {
                     if let Some((v, w, h, px)) = viewer.snapshot() {
                         // 换画布尺寸时必须重建纹理：set() 不会改纹理大小，
                         // 分辨率一变，新帧会被按旧尺寸裁剪，画面就成了拖影。
@@ -862,7 +882,7 @@ impl NetTask {
                     } else {
                         end_reason = Some("中继已连接但收不到画面");
                     }
-                } else {
+                } else if render {
                     // 30 fps 的画面，请求重绘才能跟上
                     ctx.request_repaint_after(Duration::from_millis(16));
                 }
@@ -875,7 +895,7 @@ impl NetTask {
             Active::Hosting { host, stop } => {
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
                     end_reason = Some("远程会话已结束");
-                } else {
+                } else if render {
                     ctx.request_repaint_after(Duration::from_millis(100));
                 }
                 let _ = host;
@@ -1678,7 +1698,7 @@ mod video_settings_ui_tests {
         let mut frame = |session: bool, events| {
             ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(950.0, 2400.0))),
                 events, ..Default::default() }, |ctx| {
-                net.pump_session(&mut state, ctx);
+                net.pump_session(&mut state, ctx, true);
                 egui::CentralPanel::default().show(ctx, |ui| {
                     if session { crate::views::session::show(ui, &mut state, &mut net); }
                     else { crate::views::settings::show(ui, &mut state); }
@@ -1768,6 +1788,26 @@ mod registration_tests {
     use std::io::Read;
     use std::net::TcpListener;
     use std::sync::mpsc::TryRecvError;
+
+    #[test]
+    fn background_tick_rejects_expired_consent_and_releases_accepted_offer() {
+        let mut task = NetTask::new();
+        let mut state = State::default();
+        let ctx = egui::Context::default();
+        task.host_session = Some(71);
+        state.incoming = Some(IncomingReq { session: 71, from: "fixture".into(), from_name: "fixture".into(),
+            platform: "Windows".into(), can_trust: true, at: Instant::now() - CONSENT_TIMEOUT, pwd_ok: true });
+        assert!(task.needs_session_tick(&state));
+        task.tick(&mut state, &ctx, false);
+        assert!(state.incoming.is_none() && task.host_session.is_none() && task.active.is_none());
+
+        task.host_session = Some(72);
+        state.host_wait = Some(crate::app::HostWait { peer: "fixture".into(), id: "fixture".into(),
+            stage: String::new(), started: Instant::now() - Duration::from_secs(41), failed: None });
+        task.tick(&mut state, &ctx, false);
+        assert!(state.host_wait.is_none() && task.host_session.is_none() && task.active.is_none());
+        assert!(state.status.err.contains("超时"));
+    }
 
     #[test]
     fn answer_schedules_candidate_lookup_and_cancel_discards_it() {

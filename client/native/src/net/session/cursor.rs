@@ -18,7 +18,7 @@ impl RemoteCursor {
         if version == 0 || update.seq <= self.seq || update.source_w == 0 || update.source_h == 0
             || update.x >= update.source_w || update.y >= update.source_h || update.buttons > 7
             || update.shape.as_ref().is_some_and(|s| !s.valid()) { return false; }
-        if self.seq == 0 || self.source != (update.source_w, update.source_h) {
+        if self.seq == 0 || self.source != (update.source_w, update.source_h) || update.shape.is_some() {
             self.clean_version = version;
         }
         self.seq = update.seq;
@@ -48,17 +48,31 @@ fn cropped_state(pointer: SystemPointer, g: FrameGeometry) -> CursorFeedback {
 pub(super) fn start_feedback(geometry: Arc<Mutex<FrameGeometry>>, out: super::super::transport::Outbox, stop: Arc<AtomicBool>) -> std::io::Result<()> {
     thread::Builder::new().name("qz-cursor".into()).spawn(move || {
         let mut previous = None;
+        let mut previous_crop = None;
         let mut last_handle = 0;
+        let mut last_buttons = 0;
+        let mut last_shape = None;
+        let mut probe = Instant::now();
         let mut seq = 0;
         while !stop.load(Ordering::Relaxed) {
             // Sample when the writer has room, avoiding a trail of stale moves.
             if !out.capture_backpressured() {
-                let (pointer, shape) = platform::sample_cursor(last_handle);
+                // SetSystemCursor can replace a bitmap in place. Press/release also rechecks the handle.
+                let refresh = probe.elapsed() >= Duration::from_millis(250);
+                if refresh { probe = Instant::now(); }
+                let (pointer, sampled) = platform::sample_cursor(if refresh { 0 } else { last_handle }, last_buttons);
+                last_buttons = pointer.buttons;
+                if sampled.is_some() || pointer.handle == 0 { last_handle = pointer.handle; }
+                let mut shape = sampled.filter(|new| last_shape.as_ref() != Some(new));
+                if let Some(new) = &shape { last_shape = Some(new.clone()); }
                 let current = geometry.lock().unwrap();
                 let state = cropped_state(pointer, *current);
-                if previous.as_ref() != Some(&state) || shape.is_some() {
+                let crop = (current.origin, current.source);
+                let crop_changed = previous_crop.replace(crop) != Some(crop);
+                // A same-size pan also needs a presentation barrier at each viewer.
+                if crop_changed && shape.is_none() { shape = last_shape.clone(); }
+                if crop_changed || previous.as_ref() != Some(&state) || shape.is_some() {
                     previous = Some(state.clone());
-                    if shape.is_some() || pointer.handle == 0 { last_handle = pointer.handle; }
                     seq += 1;
                     let update = CursorFeedback { seq, shape, ..state };
                     if out.send_raw(Kind::Control, &serialize(&Control::CursorFeedback(update))).is_err() { break; }
