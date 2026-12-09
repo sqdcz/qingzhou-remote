@@ -398,7 +398,9 @@ mod tests {
                         assert_eq!(list.devices[0].id, id);
                     }
                     if std::env::var_os("QZ_TEST_UNCONFIGURED_TAILSCALE").is_some() {
-                        assert!(!restored.tailscale_devices().unwrap().configured);
+                        let source = restored.tailscale_devices().unwrap();
+                        assert!(!source.configured);
+                        assert!(source.devices.is_empty());
                     }
                     restored.logout().unwrap();
                     assert!(!c.has_token().unwrap());
