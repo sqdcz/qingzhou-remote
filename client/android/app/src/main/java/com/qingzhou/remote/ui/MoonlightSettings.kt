@@ -80,7 +80,12 @@ internal fun MoonlightSessionButton(handle: Long, hosts: List<String>, policy: S
 }
 
 @Composable
-private fun MoonlightLaunch(handle: Long, hosts: List<String>, policy: String, identity: String) = key(handle, hosts, policy, identity) {
+private fun MoonlightLaunch(handle: Long, hosts: List<String>, policy: String, identity: String) {
+    key(handle, hosts, policy, identity) { MoonlightLaunchContent(handle, hosts, policy, identity) }
+}
+
+@Composable
+private fun MoonlightLaunchContent(handle: Long, hosts: List<String>, policy: String, identity: String) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var target by remember { mutableStateOf("") }
@@ -88,7 +93,7 @@ private fun MoonlightLaunch(handle: Long, hosts: List<String>, policy: String, i
     var busy by remember { mutableStateOf(false) }
     if (!directAllowed(policy)) {
         Text("强制指定中继时已禁用 Moonlight。官方应用自行选择连接地址，可继续使用轻舟会话。")
-        return@key
+        return
     }
     var installed by remember { mutableStateOf(context.packageManager.getLaunchIntentForPackage("com.limelight") != null) }
     LifecycleResumeEffect(context) {
@@ -101,7 +106,7 @@ private fun MoonlightLaunch(handle: Long, hosts: List<String>, policy: String, i
                 .onFailure { message = "无法打开官方下载页面" }
         }) { Text("前往 Moonlight 官方下载页") }
         if (message.isNotEmpty()) Text(message)
-        return@key
+        return
     }
     OutlinedButton(enabled = !busy, onClick = {
         busy = true; message = "正在选择串流线路…"; target = ""
