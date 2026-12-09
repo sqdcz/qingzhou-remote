@@ -1958,6 +1958,21 @@ mod tests {
         assert_ne!(first, second);
         core.on_answer_back(AnswerBack { session: first, accept: false, reason: "late".into(),
             peer_name: String::new(), peer_platform: Platform::Android, candidates: vec![] });
+        let deadline = Instant::now() + timeout;
+        while core.phase != Phase::Viewing {
+            assert!(Instant::now() < deadline, "retry did not authenticate");
+            core.tick();
+            thread::sleep(Duration::from_millis(2));
+        }
+        // The fixture withholds video through the old LAN first-frame timeout.
+        let delayed_approval = Instant::now() + Duration::from_millis(7_200);
+        while Instant::now() < delayed_approval {
+            core.tick();
+            assert!(core.phase == Phase::Viewing && !core.announced_connected);
+            thread::sleep(Duration::from_millis(20));
+        }
+        core.tick();
+        assert!(core.phase == Phase::Viewing && !core.announced_connected);
         host.send(&Msg::Video(VideoFrame { seq: 1, x: 0, y: 0, w: 8, h: 8,
             screen_w: 8, screen_h: 8, key: true, data: vec![0xff, 0xd8, 0xff] })).unwrap();
         let deadline = Instant::now() + timeout;
