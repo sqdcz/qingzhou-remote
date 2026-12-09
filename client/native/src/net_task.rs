@@ -1022,11 +1022,13 @@ impl NetTask {
                 if !viewer_alive(viewer) {
                     end_reason = Some("数据通道已断开");
                     switch_relay = !self.resume_used && !viewer.peer_closed.load(Ordering::Acquire);
-                } else if stats.frames == 0 && opened_at.elapsed() > Duration::from_secs(10) {
+                } else if stats.frames == 0 && opened_at.elapsed() > if self.connect_lan { CONSENT_TIMEOUT + Duration::from_secs(10) } else { Duration::from_secs(10) } {
                     // 握手过了、链路也活着，但十秒一帧画面都没有——不是画面慢，
                     // 而是这条路上根本没人推流（典型：中继配对上了但被控端没起来，
                     // 或者握手通过后被控端立刻关了会话）。
-                    if *via_direct {
+                    if self.connect_lan {
+                        end_reason = Some("局域网连接未收到画面，请确认被控端是否批准及屏幕共享状态");
+                    } else if *via_direct {
                         end_reason = Some("直连已建立但收不到画面，切换中继");
                         switch_relay = true;
                     } else {
@@ -1063,6 +1065,7 @@ impl NetTask {
         }
         if let Some(msg) = end_reason {
             let was_hosting = matches!(self.active, Some(Active::Hosting { .. }));
+            let lan_first_frame_failed = !was_hosting && self.connect_lan && st.session.as_ref().is_some_and(|s| s.frames == 0);
             // 会话结束，恢复"自己能被抓"的状态（否则截图/录屏里永远少这个窗口）
             crate::platform::exclude_self_from_capture(false);
             crate::file_transfer::clear_current_outbox();
@@ -1087,7 +1090,10 @@ impl NetTask {
                 st.host_grant = None;
                 self.clear_host_offer();
                 self.clear_dial(st);
-                st.toast(msg);
+                if lan_first_frame_failed {
+                    self.diagnostics.stage = "局域网授权或首帧";
+                    self.connection_failed(st, msg.into());
+                } else { st.toast(msg); }
             }
         }
     }

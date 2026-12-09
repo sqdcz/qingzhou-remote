@@ -91,6 +91,7 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
     DisposableEffect(lifecycle) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                engine.refreshLanDevices()
                 prefs.pendingTailnet?.let { endpoint ->
                     prefs.pendingTailnet = null
                     val current = prefs.nodePlan
@@ -105,6 +106,10 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
     }
     var peer by remember { mutableStateOf(prefs.lastPeer) }
     var pwd by remember { mutableStateOf(prefs.lastPwd) }
+    var connectMethod by rememberSaveable {
+        mutableStateOf(if (peer.isBlank() && server.isBlank()) ConnectionMethod.LanAddress else ConnectionMethod.forTarget(peer))
+    }
+    var formError by rememberSaveable { mutableStateOf<String?>(null) }
     val inSession by engine.inSession.collectAsStateWithLifecycle()
     val progress = ConnectionProgressState
     val activePeer by engine.peer.collectAsStateWithLifecycle()
@@ -131,6 +136,15 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
         engine.codecPreference = Prefs(ctx, peer.trim()).codecPref
         engine.start(server, prefs.deviceId, prefs.deviceName, ctx.filesDir.absolutePath, ctx.noBackupFilesDir.absolutePath, nodePlan.lockedSignal, nodePlan.forcedRelay, nodePlan.mode == "automatic")
         preparedServer = server
+    }
+
+    fun connect(): Boolean {
+        val target = peer.trim()
+        formError = connectionFormError(connectMethod, target, server.isNotBlank())
+        if (formError != null || starting) return false
+        engine.setCodecPref(Prefs(ctx, target).codecPref)
+        progress.connect(target, pwd)
+        return true
     }
 
     // 事件 → 界面
@@ -231,6 +245,7 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
             } else if (progress.stages.isNotEmpty()) {
                 BackHandler { progress.leave() }
                 ConnectionProgress(peer, progress.stages, progress.failure, progress.cancelling,
+                    direct = ConnectionMethod.forTarget(peer) == ConnectionMethod.LanAddress,
                     onLeave = progress::leave, onRetry = { progress.connect(peer.trim(), pwd) })
             } else if (showSettings) {
                 SettingsScreen(directory, prefs, nodePlan, activeServer.takeIf { online }.orEmpty(),
@@ -248,6 +263,7 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
                     server = activeServer.takeIf { online && it.isNotBlank() } ?: nodePlan.selected.firstOrNull().orEmpty(),
                     peer = peer,
                     onPeerChange = {
+                        if (peer != it) formError = null
                         peer = it
                         prefs.lastPeer = it
                     },
@@ -256,17 +272,15 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
                         pwd = it
                         prefs.lastPwd = it
                     },
-                    connecting = if (starting) "正在连接服务器" else null,
-                    onConnect = {
-                        val target = peer.trim()
-                        val lanDirect = serverEndpoint(target, requirePort = true) != null
-                        if (target.isBlank() || (!lanDirect && server.isBlank())) {
-                            scope.launch { snack.showSnackbar(if (lanDirect) "请填写局域网 IP:端口" else "请先填服务器地址") }
-                        } else {
-                            engine.setCodecPref(Prefs(ctx, target).codecPref)
-                            progress.connect(target, pwd)
-                        }
+                    connecting = if (starting) "正在初始化连接" else null,
+                    method = connectMethod,
+                    onMethodChange = {
+                        connectMethod = it
+                        formError = null
                     },
+                    hasNode = server.isNotBlank(),
+                    error = formError,
+                    onConnect = ::connect,
                     onOpenSettings = { showSettings = true },
                 )
             }

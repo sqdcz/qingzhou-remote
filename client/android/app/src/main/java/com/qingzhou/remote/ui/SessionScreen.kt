@@ -28,17 +28,22 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.KeyboardAlt
+import androidx.compose.material.icons.filled.KeyboardHide
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Mouse
@@ -64,9 +69,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -195,12 +203,22 @@ internal fun SessionScreen(
 
     BackHandler { if (showPad) showPad = false else confirmExit = true }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    fun openSpecialKeys() {
+        view?.hideKeyboard()
+        showPad = false
+        computerKeyboard = true
+    }
+    Box(Modifier.fillMaxSize().background(Color.Black).imePadding()) {
         val cutout = WindowInsets.displayCutout.asPaddingValues()
         val dockWidth = DockRailWidth + cutout.calculateRightPadding(LayoutDirection.Ltr)
         val dockHeight = DockBarHeight + cutout.calculateBottomPadding()
-        val reservedRight = if (controls && landscape) dockWidth else 0.dp
-        val reservedBottom = if (controls && !landscape) dockHeight else 0.dp
+        val reservedRight = if (controls && landscape && !imeVisible) dockWidth else 0.dp
+        val reservedBottom = when {
+            imeVisible -> ImeBarHeight
+            controls && !landscape -> dockHeight
+            else -> 0.dp
+        }
         AndroidView(
             factory = { c ->
                 RemoteView(c).also {
@@ -218,10 +236,31 @@ internal fun SessionScreen(
         )
 
         val chrome = Modifier.windowInsetsPadding(WindowInsets.displayCutout)
-        if (controls) {
+        if (imeVisible) {
+            Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(ImeBarHeight)
+                .background(DockColor).absolutePadding(left = cutout.calculateLeftPadding(LayoutDirection.Ltr),
+                    right = cutout.calculateRightPadding(LayoutDirection.Ltr)),
+                verticalAlignment = Alignment.CenterVertically) {
+                val keyboard = view?.ime?.keyboard
+                Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    ImeKey("Esc", "退出键", keyboard, 27)
+                    ImeKey("Tab", "制表键", keyboard, 9)
+                    ImeKey("回车", "回车键", keyboard, 13)
+                    ImeKey("←", "左方向键", keyboard, 37)
+                    ImeKey("→", "右方向键", keyboard, 39)
+                }
+                IconButton(onClick = ::openSpecialKeys, enabled = keyboard != null) {
+                    Icon(Icons.Default.KeyboardAlt, "更多特殊键", tint = Color.White)
+                }
+                IconButton(onClick = { view?.hideKeyboard() }) {
+                    Icon(Icons.Default.KeyboardHide, "收起输入法", tint = Color.White)
+                }
+            }
+        } else if (controls) {
             val items = listOf(
-                Triple("手机键盘", Icons.Default.Keyboard, { showPad = false; view?.showKeyboard(); Unit }),
-                Triple("电脑键盘", Icons.Default.Keyboard, { view?.hideKeyboard(); computerKeyboard = true }),
+                Triple("输入文字", Icons.Default.Keyboard, { showPad = false; view?.showKeyboard(); Unit }),
+                Triple("特殊键", Icons.Default.KeyboardAlt, ::openSpecialKeys),
                 Triple("鼠标", Icons.Default.Mouse, { showPad = !showPad }),
                 Triple("工具", Icons.Default.MoreHoriz, { showSheet = true }),
                 Triple("收起", Icons.Default.UnfoldLess, { controls = false; showPad = false }),
@@ -243,12 +282,17 @@ internal fun SessionScreen(
                     verticalAlignment = Alignment.CenterVertically) { buttons() }
             }
         } else {
-            IconButton(onClick = { controls = true }, modifier = Modifier.align(if (landscape) AbsoluteAlignment.CenterRight else Alignment.BottomCenter)
+            Row(Modifier.align(if (landscape) AbsoluteAlignment.CenterRight else Alignment.BottomCenter)
                 .then(chrome).padding(6.dp).background(DockColor, RoundedCornerShape(16.dp))) {
-                Icon(Icons.Default.Menu, contentDescription = "展开会话工具", tint = Color.White)
+                IconButton(onClick = { view?.showKeyboard() }, enabled = view != null) {
+                    Icon(Icons.Default.Keyboard, contentDescription = "输入文字", tint = Color.White)
+                }
+                IconButton(onClick = { controls = true }) {
+                    Icon(Icons.Default.Menu, contentDescription = "展开会话工具", tint = Color.White)
+                }
             }
         }
-        if (showPad && controls) {
+        if (showPad && controls && !imeVisible) {
             Row(Modifier.align(Alignment.BottomCenter).then(chrome)
                 .absolutePadding(right = if (landscape) DockRailWidth else 0.dp,
                     bottom = 8.dp + if (landscape) 0.dp else DockBarHeight)
@@ -491,8 +535,8 @@ private fun ComputerKeyboard(keyboard: RemoteKeyboard?, close: () -> Unit) {
         onDispose { keyboard?.modifiers = emptySet() }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("电脑键盘", Modifier.weight(1f), color = Color.White, fontSize = 18.sp)
-        IconButton(onClick = close) { Icon(Icons.Default.Close, "关闭电脑键盘", tint = Color.White) }
+        Text("特殊键", Modifier.weight(1f), color = Color.White, fontSize = 18.sp)
+        IconButton(onClick = close) { Icon(Icons.Default.Close, "关闭特殊键", tint = Color.White) }
     }
     val groups = remember {
         listOf(
@@ -512,14 +556,26 @@ private fun ComputerKeyboard(keyboard: RemoteKeyboard?, close: () -> Unit) {
                 for (row in keys.chunked(columns)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                         row.forEach { (label, code) ->
+                            val selected = code in modifiers
+                            val action = if (index == 0) {
+                                Modifier.toggleable(value = selected, enabled = keyboard != null, role = Role.Checkbox) { checked ->
+                                    modifiers = if (checked) modifiers + code else modifiers - code
+                                    keyboard?.modifiers = modifiers
+                                }
+                            } else {
+                                Modifier.clickable(enabled = keyboard != null, role = Role.Button) { keyboard?.tap(code) }
+                            }
+                            val description = when (label) {
+                                "←" -> "左方向键"
+                                "↑" -> "上方向键"
+                                "↓" -> "下方向键"
+                                "→" -> "右方向键"
+                                else -> label
+                            }
                             Box(Modifier.weight(1f).heightIn(min = 48.dp)
-                                .background(if (code in modifiers) BrandColor else Color(0xFF344962), RoundedCornerShape(8.dp))
-                                .clickable {
-                                    if (index == 0) {
-                                        modifiers = if (code in modifiers) modifiers - code else modifiers + code
-                                        keyboard?.modifiers = modifiers
-                                    } else keyboard?.tap(code)
-                                }, contentAlignment = Alignment.Center) {
+                                .background(if (selected) BrandColor else Color(0xFF344962), RoundedCornerShape(8.dp))
+                                .then(action).then(if (description != label) Modifier.semantics { contentDescription = description } else Modifier),
+                                contentAlignment = Alignment.Center) {
                                 Text(label, color = Color.White, fontSize = 12.sp, maxLines = 1)
                             }
                         }
@@ -533,6 +589,16 @@ private fun ComputerKeyboard(keyboard: RemoteKeyboard?, close: () -> Unit) {
 
 private val BrandColor = Color(0xFF4C8DFF)
 
+@Composable
+private fun ImeKey(label: String, description: String, keyboard: RemoteKeyboard?, code: Int) {
+    Box(Modifier.size(ImeBarHeight)
+        .clickable(enabled = keyboard != null, role = Role.Button) { keyboard?.tap(code) }
+        .semantics { contentDescription = description }, contentAlignment = Alignment.Center) {
+        Text(label, color = Color.White, maxLines = 1)
+    }
+}
+
+private val ImeBarHeight = 48.dp
 private val DockRailWidth = 76.dp
 private val DockBarHeight = 60.dp
 private val DockColor = Color(0xFF192532)
@@ -541,7 +607,7 @@ private val DockColor = Color(0xFF192532)
 private fun DockItem(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, selected: Boolean, onClick: () -> Unit) {
     Column(Modifier.width(62.dp).heightIn(min = 52.dp)
         .background(if (selected) Color(0xFF344962) else Color.Transparent, RoundedCornerShape(12.dp))
-        .clickable(onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally,
+        .clickable(role = Role.Button, onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center) {
         Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(21.dp))
         Text(label, color = Color.White, fontSize = 11.sp)

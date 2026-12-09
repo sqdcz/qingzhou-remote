@@ -686,7 +686,9 @@ impl Core {
         // 起 viewer 后给一段时间等首帧。TCP 连上不代表对端真在发画面——
         // 跨网时服务端报的公网地址可能打到 NAT 上别的端口，连上了却永远没帧。
         // 这段时间没首帧就判定假连接，直连的自动切中继，中继的判失败。
-        self.first_frame_deadline = Some(Instant::now() + Duration::from_secs(7));
+        // LAN authentication can complete before the host displays its consent dialog.
+        // Keep waiting through the existing 180-second approval window.
+        self.first_frame_deadline = Some(Instant::now() + Duration::from_secs(if self.lan_mode { 190 } else { 7 }));
         // 加密器已经在握手（transport::handshake_viewer）里装好了。
         // 这里再传 Some 会用一个全新的 Cipher 覆盖掉，序号从 0 重来，双方立刻对不上，
         // 症状是一帧都解不出来——所以必须传 None。
@@ -918,7 +920,9 @@ impl Core {
                     if let Some(v) = self.viewer.take() { v.stop(); }
                     self.announced_connected = false;
                     self.first_frame_deadline = None;
-                    if !was_direct || !self.resume() {
+                    if self.lan_mode {
+                        self.fail("局域网连接未收到画面，请确认被控端是否批准及屏幕共享状态");
+                    } else if !was_direct || !self.resume() {
                         self.fail("已连接，但收不到对方画面");
                     }
                 }
@@ -1078,7 +1082,10 @@ impl Core {
             }
         }
         if let Some(reason) = ended {
-            if reason == "对方结束了会话" || !self.resume() { self.end_session(&reason); }
+            if self.lan_mode && !self.announced_connected {
+                self.diagnostics.stage = "局域网授权或首帧";
+                self.fail(&reason);
+            } else if reason == "对方结束了会话" || !self.resume() { self.end_session(&reason); }
         }
         if let Some(grants) = grants_json {
             self.ev("permissions", &format!("\"grants\":{grants}"));

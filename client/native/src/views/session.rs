@@ -22,6 +22,8 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
     let ctx = ui.ctx().clone();
     let pal = st.pal();
     let hosting = matches!(net.active, Some(Active::Hosting { .. }));
+    let waiting_for_approval = net.connect_lan && !sess.has_image
+        && matches!(&net.active, Some(Active::Viewing { viewer, .. }) if viewer.host_permissions().is_none());
     #[cfg(windows)]
     if let Some((started, pair, rx)) = &st.stream_launch {
         if *started != sess.started { st.stream_launch = None; }
@@ -65,7 +67,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
                         viewer.video_bitrate_kbps() as f64 / 1000.0));
                     ui.small(format!("{:.1} 次更新/秒", sess.fps));
                 } else {
-                    ui.small("实际：等待首帧");
+                    ui.small(if waiting_for_approval { "等待对方批准或开始共享" } else { "等待首帧" });
                 }
             });
         }
@@ -111,7 +113,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
                         ui.label(format!("上次画面更新  {:.1} 秒前", age.as_secs_f32()));
                     });
                 } else {
-                    ui.label("正在等待首帧");
+                    ui.label(if waiting_for_approval { "请让对方在轻舟中批准连接" } else { "正在等待首帧" });
                 }
                 ui.label(match viewer.rtt_ms() {
                     None => "往返延迟  待测".to_owned(),
@@ -191,7 +193,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
                 secondary_picker(ui, img, st, &pal);
             }
         }
-        _ => waiting(&p, stage, &pal, ctx.input(|i| i.time)),
+        _ => waiting(&p, stage, &pal, ctx.input(|i| i.time), waiting_for_approval),
     }
 
 
@@ -383,10 +385,11 @@ fn capture_input(ui: &egui::Ui, img: Rect, size: Vec2, id: egui::Id, enabled: bo
 }
 
 /// 等待首帧
-fn waiting(p: &egui::Painter, stage: Rect, pal: &Palette, time: f64) {
+fn waiting(p: &egui::Painter, stage: Rect, pal: &Palette, time: f64, waiting_for_approval: bool) {
     let center = stage.center();
     widgets::spinner(p, center - vec2(0.0, 20.0), 12.0, pal.brand, time);
-    text(p, center + vec2(0.0, 12.0), Align2::CENTER_CENTER, "已连接，正在等待首帧", theme::FONT_BODY, Color32::WHITE);
+    let message = if waiting_for_approval { "已建立直连，请让对方批准连接" } else { "已连接，正在等待首帧" };
+    text(p, center + vec2(0.0, 12.0), Align2::CENTER_CENTER, message, theme::FONT_BODY, Color32::WHITE);
 }
 
 /// 被控端画面区：告诉用户屏幕正在被谁看着

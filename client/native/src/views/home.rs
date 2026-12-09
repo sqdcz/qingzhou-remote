@@ -26,7 +26,7 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     let account_status = super::account::workspace_status(ui.ctx(), st);
     responsive_pair(ui, 480.0, |ui, left| {
         if left {
-            let detail = if count == 0 { "尚未发现局域网设备".into() } else { format!("已发现 {count} 台局域网设备") };
+            let detail = if count == 0 { "自动发现或输入地址连接".into() } else { format!("已发现 {count} 台 · 支持地址直连") };
             if device_entry(ui, &pal, Icon::Devices, "附近设备", &detail) {
                 super::devices::open_nearby(st);
             }
@@ -247,17 +247,12 @@ fn connect_card(ui: &mut Ui, st: &mut State) {
             let mut child = ui.new_child(
                 egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)),
             );
+            let id = egui::Id::new("remote-id-input");
+            let had_focus = ui.memory(|memory| memory.has_focus(id));
             let edit = egui::TextEdit::singleline(&mut st.remote_input)
-                // 显式固定 id。不指定的话 egui 用 "上一个控件 id + auto_id_salt" 推，
-                // 而给 TextEdit 预留内部控件又会消耗 salt，id 在帧之间来回变，
-                // 上一帧的文本就被当成"新输入"再插一遍（683176280 -> 683176280683176280）。
-                .id(egui::Id::new("remote-id-input"))
+                .id(id)
                 .hint_text(
-                    egui::RichText::new(if st.mode == IdentityMode::Id {
-                        "设备 ID、协助码或主机:端口"
-                    } else {
-                        "输入对方的协助码"
-                    })
+                    egui::RichText::new("设备 ID、协助码或 IP 地址")
                     .size(theme::FONT_BODY)
                     .color(pal.text_tertiary),
                 )
@@ -267,13 +262,15 @@ fn connect_card(ui: &mut Ui, st: &mut State) {
                 .text_color(pal.text)
                 .margin(Margin::ZERO);
             let r = child.add(edit);
-            if r.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
+            if (had_focus || r.lost_focus()) && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 connect = true;
             }
 
             ui.add_space(10.0);
 
-            let valid = st.remote_input.replace(' ', "").len() >= 6 || st.remote_input.trim().parse::<std::net::IpAddr>().is_ok() || qzoj_proto::endpoint::parse(&st.remote_input, None).is_some();
+            let raw = st.remote_input.trim();
+            let valid = raw.replace(' ', "").len() >= 6
+                || (raw.contains(['.', ':', '[', ']']) && super::devices::direct_address(raw).is_some());
             let br = Rect::from_min_size(pos2(outer.right() + 10.0, outer.top() + 3.0), vec2(74.0, 30.0));
             let mut child2 = ui.new_child(
                 egui::UiBuilder::new().max_rect(br).layout(Layout::top_down(Align::LEFT)),
@@ -299,17 +296,27 @@ fn connect_card(ui: &mut Ui, st: &mut State) {
                 "locked_signal" => "仅使用配置中指定的信令",
                 _ => "支持局域网 IP 直连",
             }).size(theme::FONT_SMALL).color(pal.text_secondary));
+            if ui.link("附近设备与地址直连").clicked() {
+                super::devices::open_nearby(st);
+            }
             if ui.link("连接选项").clicked() {
                 st.view = View::Settings;
             }
         });
 
         if connect {
-            let raw = st.remote_input.replace(' ', "");
-            let id = raw.parse::<std::net::IpAddr>().map(|ip| std::net::SocketAddr::new(ip, crate::net::DATA_PORT).to_string()).unwrap_or(raw);
-            if id.len() >= 6 || qzoj_proto::endpoint::parse(&id, None).is_some() {
-                let name = id.clone();
-                crate::views::ask_connect(st, &id, &name);
+            let raw = st.remote_input.trim();
+            if raw.contains(['.', ':', '[', ']']) {
+                if let Some(address) = super::devices::direct_address(raw) {
+                    super::ask_connect(st, &address, &address);
+                } else {
+                    st.toast("地址格式无效，请检查 IP 和端口");
+                }
+            } else {
+                let id = raw.replace(' ', "");
+                if id.len() >= 6 {
+                    super::ask_connect(st, &id, &id);
+                }
             }
         }
     });
@@ -387,7 +394,8 @@ fn outgoing_page(ui: &mut Ui, pal: &Palette, phase: &crate::app::ConnectPhase, t
         }
         ui.add_space(10.0);
         ui.heading(if failed { "连接失败" } else { "正在连接" });
-        if let Some(id) = target { ui.weak(format!("目标设备 · {id}")); }
+        let direct = target.is_some_and(|id| qzoj_proto::endpoint::parse(id, None).is_some());
+        if let Some(id) = target { ui.weak(format!("{} · {id}", if direct { "直连地址" } else { "目标设备" })); }
         ui.add_space(12.0);
         ui.separator();
         ui.add_space(8.0);
@@ -395,6 +403,7 @@ fn outgoing_page(ui: &mut Ui, pal: &Palette, phase: &crate::app::ConnectPhase, t
             ConnectPhase::Connecting { peer, stage, started } => {
                 if Some(peer.as_str()) != target { ui.strong(peer); }
                 ui.label(stage);
+                if direct { ui.label("请让对方在轻舟中批准本次连接。"); }
                 ui.weak(format!("当前阶段已用 {} 秒", started.elapsed().as_secs()));
                 ui.add_space(16.0);
                 if button(ui, pal, "取消连接", BtnKind::Ghost, vec2(92.0, 32.0)).clicked() { action = Some(PhaseAction::Cancel); }

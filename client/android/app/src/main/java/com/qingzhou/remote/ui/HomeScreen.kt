@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -41,22 +42,32 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -71,7 +82,7 @@ internal enum class HomePage(val label: String, val icon: ImageVector) {
     Account("账号", Icons.Default.AccountCircle),
 }
 
-private val deviceIdPattern = Regex("[0-9]{9}")
+private enum class ConnectFocus { Target, Password }
 
 @Composable
 internal fun HomeScreen(
@@ -88,7 +99,11 @@ internal fun HomeScreen(
     pwd: String,
     onPwdChange: (String) -> Unit,
     connecting: String?,
-    onConnect: () -> Unit,
+    method: ConnectionMethod,
+    onMethodChange: (ConnectionMethod) -> Unit,
+    hasNode: Boolean,
+    error: String?,
+    onConnect: () -> Boolean,
     onOpenSettings: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -103,10 +118,20 @@ internal fun HomeScreen(
         HomePage.Devices -> devicesScroll
         HomePage.Account -> accountScroll
     }
-    fun fillTarget(target: String) {
+    var requestedFocus by remember { mutableStateOf<ConnectFocus?>(null) }
+    fun fillTarget(target: String, focus: ConnectFocus? = null) {
+        if (target != peer) onPwdChange("")
+        onMethodChange(ConnectionMethod.forTarget(target))
         onPeerChange(target)
+        requestedFocus = focus
         onPageChange(HomePage.Connect)
         scope.launch { connectScroll.scrollTo(0) }
+    }
+    fun selectMethod(next: ConnectionMethod) {
+        if (next == method) return
+        onMethodChange(next)
+        onPeerChange("")
+        onPwdChange("")
     }
 
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -145,8 +170,12 @@ internal fun HomeScreen(
         ) {
             when (page) {
                 HomePage.Connect -> {
+                    ConnectForm(peer, onPeerChange, pwd, onPwdChange, connecting, method, ::selectMethod,
+                        hasNode, error, requestedFocus, { requestedFocus = null }, onConnect)
+                    if (method == ConnectionMethod.LanAddress) {
+                        TargetRow(Icons.Default.Wifi, "查找局域网设备", "查看已发现的设备") { onPageChange(HomePage.Devices) }
+                    }
                     LocalDevice(deviceId, online, connecting, server, plan, onOpenSettings)
-                    ConnectForm(peer, onPeerChange, pwd, onPwdChange, connecting, server.isBlank(), onConnect)
                     if (recent.isNotBlank()) {
                         DeviceCard("最近连接") {
                             TargetRow(Icons.Default.History, recent, "填入连接信息") { fillTarget(recent) }
@@ -163,20 +192,30 @@ internal fun HomeScreen(
                 }
                 HomePage.Devices -> {
                     DeviceCard("局域网发现") {
+                        TextButton(onClick = {
+                            selectMethod(ConnectionMethod.LanAddress)
+                            requestedFocus = ConnectFocus.Target
+                            onPageChange(HomePage.Connect)
+                            scope.launch { connectScroll.scrollTo(0) }
+                        }) { Text("手工输入局域网地址") }
                         if (lanDevices.isEmpty()) {
-                            Text("尚未发现局域网设备。请确认两台设备连接到同一局域网。")
+                            Text(if (connecting != null) "正在启动客户端…"
+                                else "尚未收到设备广播。确认电脑端轻舟正在运行，且两台设备在同一局域网。")
+                        } else {
+                            Text("选择设备以填入地址，再使用电脑端显示的临时密码连接。",
+                                style = MaterialTheme.typography.bodySmall)
                         }
-                        lanDevices.forEachIndexed { index, device ->
+                        lanDevices.sortedWith(compareBy({ it.name }, { it.addr })).forEachIndexed { index, device ->
                             if (index > 0) HorizontalDivider()
                             TargetRow(
                                 Icons.Default.Wifi,
                                 device.name.ifBlank { device.addr },
                                 listOf(device.platform, device.addr).filter(String::isNotBlank).joinToString(" · "),
-                            ) { fillTarget(device.addr) }
+                            ) { fillTarget(device.addr, ConnectFocus.Password) }
                         }
                     }
                     pageState.SaveableStateProvider(HomePage.Devices.name) {
-                        AccountDevices(directory, { onPageChange(HomePage.Account) }, ::fillTarget)
+                        AccountDevices(directory, { onPageChange(HomePage.Account) }) { fillTarget(it) }
                     }
                 }
                 HomePage.Account -> {
@@ -270,44 +309,80 @@ private fun ConnectForm(
     pwd: String,
     onPwdChange: (String) -> Unit,
     connecting: String?,
-    needsNode: Boolean,
-    onConnect: () -> Unit,
+    method: ConnectionMethod,
+    onMethodChange: (ConnectionMethod) -> Unit,
+    hasNode: Boolean,
+    error: String?,
+    requestedFocus: ConnectFocus?,
+    onFocusHandled: () -> Unit,
+    onConnect: () -> Boolean,
 ) {
+    val targetFocus = remember { FocusRequester() }
+    val passwordFocus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val direct = method == ConnectionMethod.LanAddress
+    LaunchedEffect(requestedFocus) {
+        when (requestedFocus) {
+            ConnectFocus.Target -> targetFocus.requestFocus()
+            ConnectFocus.Password -> passwordFocus.requestFocus()
+            null -> return@LaunchedEffect
+        }
+        keyboard?.show()
+        onFocusHandled()
+    }
+    fun submit() {
+        if (connecting == null && onConnect()) keyboard?.hide()
+    }
     OutlinedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("连接电脑", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-            if (needsNode) {
-                Text("设备 ID 连接需要节点。局域网地址可以直接连接。", style = MaterialTheme.typography.bodyMedium)
+            TabRow(selectedTabIndex = method.ordinal) {
+                ConnectionMethod.entries.forEach { option ->
+                    Tab(selected = method == option, onClick = { onMethodChange(option) }, text = { Text(option.label) })
+                }
+            }
+            if (direct || !hasNode) {
+                Text(if (direct) "填写电脑端的主机名或 IP 和端口。局域网直连无需节点。"
+                    else "通过设备 ID 连接需要配置节点。", style = MaterialTheme.typography.bodyMedium)
             }
             OutlinedTextField(
                 value = peer,
-                onValueChange = { onPeerChange(it.trim().take(255)) },
-                label = { Text("对方设备 ID 或局域网地址") },
-                placeholder = { Text("9 位设备 ID 或主机:端口") },
+                onValueChange = { onPeerChange(it.take(261)) },
+                label = { Text(if (direct) "主机名或 IP 和端口" else "对方设备 ID") },
+                placeholder = { Text(if (direct) "192.168.1.20:21118" else "9 位设备 ID") },
                 singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
-                modifier = Modifier.fillMaxWidth(),
+                isError = error != null,
+                supportingText = error?.let { message ->
+                    { Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = if (direct) KeyboardType.Uri else KeyboardType.Number, imeAction = ImeAction.Next),
+                keyboardActions = KeyboardActions(onNext = { passwordFocus.requestFocus() }),
+                modifier = Modifier.fillMaxWidth().focusRequester(targetFocus),
             )
             OutlinedTextField(
                 value = pwd,
                 onValueChange = onPwdChange,
                 label = { Text("临时密码") },
+                supportingText = if (direct) {
+                    { Text("使用电脑端当前显示的临时密码，并在电脑上批准请求。") }
+                } else null,
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions(onGo = { submit() }),
+                modifier = Modifier.fillMaxWidth().focusRequester(passwordFocus),
             )
             if (connecting != null) {
                 Text(connecting, style = MaterialTheme.typography.bodySmall)
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
             Button(
-                onClick = onConnect,
-                enabled = connecting == null && (deviceIdPattern.matches(peer) || serverEndpoint(peer, requirePort = true) != null),
+                onClick = ::submit,
+                enabled = connecting == null,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 shape = RoundedCornerShape(12.dp),
             ) {
-                Text(if (connecting == null) "连接设备" else "连接中…")
+                Text(if (connecting != null) "正在初始化…" else if (direct) "局域网直连" else "连接设备")
             }
         }
     }

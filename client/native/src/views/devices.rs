@@ -5,7 +5,7 @@ use egui::{pos2, vec2, Align2, CornerRadius, Margin, Rect, Sense, Stroke, Stroke
 use crate::app::{State, View};
 use crate::theme::{self};
 use crate::views::{device_row, page_head};
-use crate::widgets::{self, card_ret, draw_icon, text, Icon};
+use crate::widgets::{self, button, card_ret, draw_icon, text, BtnKind, Icon};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DeviceTab {
@@ -50,6 +50,8 @@ pub fn show(ui: &mut Ui, st: &mut State) {
 
 fn nearby(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
+    ui.label("选择已发现的设备，或直接输入对方的地址。局域网直连无需配置公网节点。");
+    ui.add_space(6.0);
     if st.guide_open {
         guide(ui, st);
         ui.add_space(10.0);
@@ -143,7 +145,11 @@ fn nearby(ui: &mut Ui, st: &mut State) {
                     &p2,
                     icon,
                     &dev.name,
-                    &format!("{}  ·  {}", widgets::fmt_id(&dev.id), dev.platform),
+                    &if st.groups[gi].key == "lan" {
+                        format!("{}  ·  {}", dev.id, dev.platform)
+                    } else {
+                        format!("{}  ·  {}", widgets::fmt_id(&dev.id), dev.platform)
+                    },
                     dev.is_self,
                     dev.online,
                     dev.rt,
@@ -165,16 +171,145 @@ fn nearby(ui: &mut Ui, st: &mut State) {
     if lan_count(st) == 0 {
         card_ret(ui, &pal, Margin::same(16), |ui| {
             ui.strong("尚未发现局域网设备");
-            ui.label("让另一台设备连接同一网络并打开轻舟。也可以直接输入对方的局域网 IP。");
-            if ui.link("输入 IP 连接").clicked() {
-                st.view = View::Home;
-                ui.memory_mut(|memory| memory.request_focus(egui::Id::new("remote-id-input")));
-            }
+            ui.label("请让另一台设备连接同一网络并打开轻舟。自动发现可能需要几秒。");
         });
         ui.add_space(10.0);
     }
+    address_card(ui, st);
+    ui.add_space(10.0);
     super::home::recent_card(ui, st);
     quick_actions(ui, st);
+}
+
+pub(super) fn direct_address(input: &str) -> Option<String> {
+    let (host, port) = qzoj_proto::endpoint::parse(input, Some(crate::net::DATA_PORT))?;
+    Some(format!("{host}:{port}"))
+}
+
+fn address_card(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
+    let mut target = None;
+    card_ret(ui, &pal, Margin::same(16), |ui| {
+        ui.strong("按地址直连");
+        ui.label(format!("输入对方的 IP 或计算机名。默认端口为 {}。", crate::net::DATA_PORT));
+        let connect = ui.horizontal(|ui| {
+            let width = (ui.available_width() - ui.spacing().item_spacing.x - 68.0).max(1.0);
+            let id = egui::Id::new("lan-address");
+            let had_focus = ui.memory(|memory| memory.has_focus(id));
+            let field = ui.add(egui::TextEdit::singleline(&mut st.lan_address)
+                .id(id)
+                .hint_text("例如 192.168.1.20")
+                .desired_width(width));
+            if field.changed() { st.lan_address_error = false; }
+            let clicked = ui.add_enabled_ui(!st.lan_address.trim().is_empty(), |ui| {
+                button(ui, &pal, "连接", BtnKind::Primary, vec2(68.0, 28.0)).clicked()
+            }).inner;
+            let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+            clicked || ((had_focus || field.lost_focus()) && enter)
+        }).inner;
+        if connect {
+            target = direct_address(&st.lan_address);
+            st.lan_address_error = target.is_none();
+        }
+        if st.lan_address_error {
+            ui.label(egui::RichText::new("请输入有效的 IP 或计算机名。IPv6 指定端口时请使用 [地址]:端口。").color(pal.danger));
+        }
+    });
+    if let Some(address) = target {
+        super::ask_connect(st, &address, &address);
+    }
+}
+
+#[cfg(test)]
+mod lan_ui_tests {
+    use super::*;
+
+    #[test]
+    fn lan_address_defaults_and_normalizes_without_signal_config() {
+        for (input, address) in [
+            (" 192.168.1.20 ", "192.168.1.20:21118"),
+            ("desktop", "desktop:21118"),
+            ("desktop.local:21188", "desktop.local:21188"),
+            ("fd00::1", "[fd00::1]:21118"),
+            ("[fd00::1]:21188", "[fd00::1]:21188"),
+        ] {
+            assert_eq!(direct_address(input).as_deref(), Some(address));
+        }
+        for input in ["", "123456789", "192.168.1.20:0", "desktop:65536", "https://desktop"] {
+            assert_eq!(direct_address(input), None, "{input}");
+        }
+    }
+
+    #[test]
+    fn discovered_device_opens_password_for_its_advertised_address() {
+        let ctx = egui::Context::default();
+        let mut st = State::default();
+        let address = "192.168.1.20:21188";
+        let name = "会议室电脑";
+        st.groups.push(crate::app::DeviceGroup {
+            key: "lan",
+            name: "局域网设备",
+            icon: Icon::Devices,
+            collapsed: false,
+            items: vec![crate::app::Device {
+                id: address.into(), name: name.into(), platform: "Windows".into(),
+                online: true, rt: None, tag: Some("局域网"), is_self: false,
+            }],
+        });
+        let frame = |st: &mut State, events| {
+            ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| nearby(ui, st));
+            })
+        };
+        let screen = frame(&mut st, vec![]);
+        let point = screen.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == name => Some(text.pos + vec2(4.0, 4.0)),
+            _ => None,
+        }).expect("discovered device is visible");
+        for pressed in [true, false] {
+            let _ = frame(&mut st, vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let dialog = st.dialog.as_ref().expect("device click should open password prompt");
+        assert_eq!((&*dialog.id, &*dialog.name), (address, name));
+        assert!(st.pending_request.is_none());
+    }
+
+    #[test]
+    fn lan_address_form_reports_invalid_input_and_opens_password_on_enter() {
+        let ctx = egui::Context::default();
+        let mut st = State::default();
+        st.lan_address = "192.168.1.20:0".into();
+
+        fn frame(ctx: &egui::Context, st: &mut State, enter: bool) {
+            let mut input = egui::RawInput::default();
+            if enter {
+                ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("lan-address")));
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| address_card(ui, st));
+            });
+        }
+
+        frame(&ctx, &mut st, false);
+        frame(&ctx, &mut st, true);
+        frame(&ctx, &mut st, false);
+        assert!(st.lan_address_error);
+        assert!(st.dialog.is_none());
+        assert!(st.pending_request.is_none());
+
+        st.lan_address = "192.168.1.20".into();
+        frame(&ctx, &mut st, true);
+        let dialog = st.dialog.as_ref().expect("valid address should open password prompt");
+        assert_eq!(dialog.id, "192.168.1.20:21118");
+        assert!(!st.lan_address_error);
+        assert!(st.pending_request.is_none());
+    }
 }
 
 fn guide(ui: &mut Ui, st: &mut State) {

@@ -141,8 +141,11 @@ pub fn device_row(
         p.galley(r.min + vec2(6.0, 2.5), g, pal.text_tertiary);
     }
 
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    if !is_self {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("连接 {name}")));
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
     }
     let _ = StrokeKind::Inside;
     resp.clicked()
@@ -216,5 +219,6 @@ pub fn ask_connect(st: &mut State, id: &str, name: &str) {
         name: name.to_string(),
         pwd: String::new(),
         error: false,
+        focus_password: true,
     });
 }

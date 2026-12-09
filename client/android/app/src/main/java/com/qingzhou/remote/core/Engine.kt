@@ -3,6 +3,7 @@ package com.qingzhou.remote.core
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -59,6 +60,15 @@ class Engine private constructor() {
 
     private val _lanDevices = MutableStateFlow<List<Event.LanDevice>>(emptyList())
     val lanDevices: StateFlow<List<Event.LanDevice>> = _lanDevices
+    private val lanDiscoveries = LanDiscoveries()
+    private val expireLanDevices = Runnable { refreshLanDevices() }
+
+    internal fun refreshLanDevices() {
+        val now = SystemClock.elapsedRealtime()
+        _lanDevices.value = lanDiscoveries.current(now)
+        main.removeCallbacks(expireLanDevices)
+        lanDiscoveries.nextExpiry()?.let { expiry -> main.postDelayed(expireLanDevices, expiry - now) }
+    }
 
     private val _permissions = MutableStateFlow<Map<String, Boolean>?>(null)
     val permissions: StateFlow<Map<String, Boolean>?> = _permissions
@@ -93,6 +103,8 @@ class Engine private constructor() {
         val requested = Registration(server, id, name, filesDir, noBackupDir, lockedSignal, forcedRelay, automatic)
         if (desired == requested) return
         desired = requested
+        lanDiscoveries.clear()
+        refreshLanDevices()
         _startedServer.value = null
         worker.removeCallbacks(reconfigure)
         worker.post(reconfigure)
@@ -249,9 +261,8 @@ class Engine private constructor() {
             is Event.Permissions -> if (_inSession.value) _permissions.value = e.grants
             is Event.Stats -> if (_inSession.value) _stats.value = e
             is Event.LanDevice -> {
-                val list = _lanDevices.value.filterNot { it.id == e.id || it.addr == e.addr }.toMutableList()
-                list.add(e)
-                _lanDevices.value = list
+                lanDiscoveries.observe(e, SystemClock.elapsedRealtime())
+                refreshLanDevices()
             }
             else -> {}
         }

@@ -191,6 +191,8 @@ pub struct State {
     pub usage: crate::store::Usage,
     pub status: Status,
     pub remote_input: String,
+    pub lan_address: String,
+    pub lan_address_error: bool,
     pub toast: Option<(String, Instant)>,
     pub guide_open: bool,
     #[cfg(windows)]
@@ -394,6 +396,7 @@ pub struct ConnectDialog {
     pub name: String,
     pub pwd: String,
     pub error: bool,
+    pub focus_password: bool,
 }
 
 #[derive(Clone)]
@@ -449,6 +452,8 @@ impl Default for State {
             }],
             status: Status::default(),
             remote_input: String::new(),
+            lan_address: String::new(),
+            lan_address_error: false,
             toast: None,
             guide_open: true,
             #[cfg(windows)]
@@ -1004,7 +1009,7 @@ impl Desktop {
             } else {
                 main_shell(ctx, st, &pal);
             }
-            if st.dialog.is_some() { views::dialog::show(ctx, st); }
+            if st.incoming.is_none() && !st.lock_guide { views::dialog::show(ctx, st); }
             if st.incoming.is_some() { views::incoming::show(ctx, st); }
             draw_toast(ctx, st);
         } // end if !st.is_locked()

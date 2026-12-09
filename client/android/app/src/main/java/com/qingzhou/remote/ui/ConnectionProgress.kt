@@ -84,6 +84,7 @@ internal fun ConnectionProgress(
     stages: List<String>,
     failure: String?,
     cancelling: Boolean,
+    direct: Boolean,
     onLeave: () -> Unit,
     onRetry: () -> Unit,
 ) {
@@ -108,7 +109,13 @@ internal fun ConnectionProgress(
                                 modifier = if (active) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier)
                         }
                     }
-                    if (failure != null) Text(failure, color = colors.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    if (failure != null) {
+                        val reason = failure.ifBlank { "连接未建立，客户端未收到具体原因。" }
+                        Text(reason, color = colors.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                        if (direct && (failure.startsWith("局域网直连失败") || failure == "连接超时")) {
+                            Text("请核对地址和端口，确认电脑端正在运行、两台设备可以互通，并使用电脑上当前显示的临时密码。")
+                        }
+                    }
                 }
             }
             Spacer(Modifier.height(12.dp))

@@ -7,7 +7,6 @@
 //! 用 UDP 而不是 mDNS，是为了不引入新的平台库：Windows、Android、Linux 都能用
 //! `std::net::UdpSocket` 广播和接收，同一个二进制即可工作。
 
-use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -82,7 +81,8 @@ impl Discovery {
         socket.set_write_timeout(Some(Duration::from_millis(200))).ok();
 
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
+        // A paused UI must not accumulate an unbounded queue of advertisements.
+        let (tx, rx) = mpsc::sync_channel(256);
 
         // 广播线程。只广播本机真正能接受直连的端口。
         if advert.data_port != 0 {
@@ -102,12 +102,11 @@ impl Discovery {
                 .map_err(|e| e.to_string())?;
         }
 
-        // 接收线程。发现包只上报“新增或地址变化”，避免 UI 每 2 秒重复刷新同一设备。
+        // 正常广播也续租 last_seen；否则消费端的 8 秒 TTL 会把在线设备移除。
         let stop2 = stop.clone();
         thread::Builder::new()
             .name("qz-lan-recv".into())
             .spawn(move || {
-                let mut seen: HashMap<String, (String, Instant)> = HashMap::new();
                 let mut buf = vec![0u8; 1024];
                 while !stop2.load(Ordering::Relaxed) {
                     let Ok((n, source)) = socket.recv_from(&mut buf) else { continue };
@@ -116,20 +115,11 @@ impl Discovery {
                     if found.id == advert.id {
                         continue;
                     }
-                    let addr = if found.data_port == 0 {
-                        String::new()
-                    } else {
-                        SocketAddr::new(source.ip(), found.data_port).to_string()
-                    };
-                    let changed = seen.get(&found.id).map(|(a, _)| a != &addr).unwrap_or(true);
-                    seen.insert(found.id.clone(), (addr, Instant::now()));
-                    if changed {
-                        let _ = tx.send(Device {
-                            advert: found,
-                            source,
-                            last_seen: Instant::now(),
-                        });
-                    }
+                    let _ = tx.try_send(Device {
+                        advert: found,
+                        source,
+                        last_seen: Instant::now(),
+                    });
                 }
             })
             .map_err(|e| e.to_string())?;
