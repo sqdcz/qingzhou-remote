@@ -1095,7 +1095,7 @@ mod responsive_shell_tests {
                     _ => None,
                 }).unwrap_or_else(|| panic!("{label} missing at {size:?}"))
             };
-            for (nav, section) in [("设备", "账号设备"), ("设置", "账号")] {
+            for (nav, section) in [("设备", "本机与局域网"), ("账号设备", "登录轻舟账号"), ("设置", "轻舟账号")] {
                 let mut out = frame(vec![]);
                 let pos = find(&out, nav);
                 for pressed in [true, false] {
