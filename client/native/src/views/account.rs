@@ -359,6 +359,13 @@ pub fn devices(ui: &mut egui::Ui, st: &mut State) {
     if !account.error.is_empty() {
         ui.label(&account.error);
     }
+    ui.collapsing("服务商账号页", |ui| {
+        ui.weak("用系统浏览器登录，在服务商页面查看该账号的设备。");
+        ui.horizontal_wrapped(|ui| {
+            ui.hyperlink_to("Osmium 账号页", "https://web.osmiumremote.org/");
+            ui.hyperlink_to("Tailscale 设备页", "https://login.tailscale.com/admin/machines");
+        });
+    });
     if let Some((id, name)) = target {
         super::ask_connect(st, &id, &name);
     }

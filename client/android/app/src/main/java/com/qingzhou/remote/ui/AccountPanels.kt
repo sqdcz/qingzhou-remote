@@ -108,6 +108,8 @@ internal fun AccountDevices(directory: AccountDirectory, openSettings: () -> Uni
     val scope = rememberCoroutineScope()
     var visibleDevices by rememberSaveable(directory.account) { mutableIntStateOf(12) }
     var visibleTailDevices by rememberSaveable(directory.account) { mutableIntStateOf(12) }
+    val context = LocalContext.current
+    var showProviders by rememberSaveable { mutableStateOf(false) }
     DeviceCard("账号设备") {
         if (directory.token.isEmpty()) {
             Text("登录后可查看此账号的设备。")
@@ -142,6 +144,16 @@ internal fun AccountDevices(directory: AccountDirectory, openSettings: () -> Uni
                 }
             }
             TextButton(enabled = !directory.busy, onClick = { scope.launch { directory.perform { directory.refresh() } } }) { Text("刷新设备") }
+        }
+        TextButton(onClick = { showProviders = !showProviders }) { Text(if (showProviders) "收起服务商账号页" else "服务商账号页") }
+        if (showProviders) {
+            Text("用系统浏览器登录，在服务商页面查看该账号的设备。", style = MaterialTheme.typography.bodySmall)
+            for ((name, url) in listOf("Osmium 账号页" to "https://web.osmiumremote.org/", "Tailscale 设备页" to "https://login.tailscale.com/admin/machines")) {
+                TextButton(onClick = {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)
+                    try { context.startActivity(intent) } catch (e: android.content.ActivityNotFoundException) { directory.notice = "没有可用的浏览器。" }
+                }) { Text(name) }
+            }
         }
     }
 }

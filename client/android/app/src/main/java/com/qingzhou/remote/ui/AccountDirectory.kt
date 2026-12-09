@@ -155,6 +155,7 @@ internal class AccountDirectory(context: Context) {
         val access = token
         val result = request(accountOrigin(origin), "account/devices", bearer = access)
         val rows = result.getJSONArray("devices")
+        check(result.getString("account") == account) { "设备列表账号不匹配" }
         val loaded = List(rows.length()) { index -> rows.getJSONObject(index).let {
             DirectoryDevice(it.getString("id"), it.optString("name"), it.optString("platform"), it.optBoolean("online"), it.optLong("last_seen"))
         } }
@@ -163,6 +164,7 @@ internal class AccountDirectory(context: Context) {
         notice = ""
         try {
             val tail = request(accountOrigin(origin), "account/tailscale/devices", bearer = access)
+            if (access != token) return
             val entries = tail.getJSONArray("devices")
             tailDevices = if (!tail.getBoolean("configured")) emptyList() else List(entries.length()) { i ->
                 val entry = entries.getJSONObject(i)
@@ -176,6 +178,7 @@ internal class AccountDirectory(context: Context) {
             }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
+            if (access != token) return
             tailDevices = emptyList()
             if (e is AccountError && e.status == 401) throw e
             tailStatus = "Tailscale 设备来源暂不可用。"
@@ -183,9 +186,14 @@ internal class AccountDirectory(context: Context) {
     }
 
     suspend fun logout() {
-        try { request(accountOrigin(origin), "account/logout", JSONObject(), token) }
-        catch (e: AccountError) { if (e.status != 401) throw e }
+        val access = token
+        val base = accountOrigin(origin)
         clearLogin()
+        try { request(base, "account/logout", JSONObject(), access) }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            if (e !is AccountError || e.status != 401) notice = "本机已退出，服务器尚未确认撤销。"
+        }
     }
 
     fun clearLogin() {
