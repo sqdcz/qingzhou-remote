@@ -1,4 +1,3 @@
-const panel = document.querySelector('#account-panel');
 const status = document.querySelector('#account-status');
 const approval = document.querySelector('#account-approval');
 const code = document.querySelector('#account-code');
@@ -8,9 +7,10 @@ const refresh = document.querySelector('#account-refresh');
 const exit = document.querySelector('#account-exit');
 const target = document.querySelector('#device');
 const password = document.querySelector('#password');
-const tailscale = document.querySelector('#account-tailscale');
 const tailscaleStatus = document.querySelector('#tailscale-status');
 const tailscaleDevices = document.querySelector('#tailscale-devices');
+const loginPrompt = '登录后可查看自己的已绑定设备。';
+const tailscalePrompt = '登录后可查看管理员为此账号授权的设备。';
 let account = '';
 let token = '';
 let generation = 0;
@@ -45,7 +45,7 @@ function clearAccount(message) {
 function clearLists() {
   devices.replaceChildren();
   tailscaleDevices.replaceChildren();
-  tailscale.hidden = true;
+  tailscaleStatus.textContent = token ? '等待检查管理员授权…' : tailscalePrompt;
 }
 
 async function loadTailscale(current) {
@@ -55,7 +55,12 @@ async function loadTailscale(current) {
     if ([401, 403].includes(response.status)) return clearAccount('授权已失效，请重新登录。');
     if (!response.ok) throw new Error();
     const data = await response.json();
-    if (current !== generation || !data.configured) return;
+    if (current !== generation) return;
+    if (data.configured === false) {
+      tailscaleStatus.textContent = '当前账号没有管理员配置的 Tailscale 目录。';
+      return;
+    }
+    if (data.configured !== true || !Array.isArray(data.devices)) throw new Error();
     const rows = document.createDocumentFragment();
     for (const item of data.devices) {
       const row = document.createElement('li');
@@ -64,10 +69,8 @@ async function loadTailscale(current) {
     }
     tailscaleStatus.textContent = rows.childElementCount ? '管理员为此账号授权的设备。' : '尚无获准显示的设备。';
     tailscaleDevices.replaceChildren(rows);
-    tailscale.hidden = false;
   } catch {
     if (current !== generation) return;
-    tailscale.hidden = false;
     tailscaleStatus.textContent = '此来源暂不可用。';
   }
 }
@@ -90,7 +93,12 @@ async function loadDevices() {
       const row = document.createElement('li');
       const button = document.createElement('button');
       button.type = 'button';
-      button.textContent = [item.name, item.id, item.platform, item.online ? '在线' : '离线'].filter(Boolean).join(' · ');
+      const name = document.createElement('strong');
+      name.textContent = item.name || item.id;
+      const details = document.createElement('span');
+      details.className = 'device-details';
+      details.textContent = [item.name && item.id, item.platform, item.online ? '在线' : '离线'].filter(Boolean).join(' · ');
+      button.append(name, details);
       button.addEventListener('click', () => {
         if (!token || target.disabled || current !== generation) return;
         selectedId = target.value = item.id;
@@ -102,10 +110,10 @@ async function loadDevices() {
     }
     status.textContent = account + (rows.childElementCount ? ' · 选择设备后，输入连接密码。' : ' · 尚无已绑定设备。');
     devices.replaceChildren(rows);
-    void loadTailscale(current);
   } catch {
     if (current === generation) status.textContent = '设备列表读取失败，可刷新重试。';
   }
+  if (current === generation) void loadTailscale(current);
 }
 
 login.addEventListener('click', async () => {
@@ -145,7 +153,7 @@ login.addEventListener('click', async () => {
         approval.hidden = true;
         refresh.hidden = false;
         exit.textContent = '退出账号';
-        if (document.visibilityState === 'visible' && panel.open) await loadDevices();
+        if (document.visibilityState === 'visible') await loadDevices();
       } catch {
         if (current === generation) clearAccount('授权未完成，请重新登录。');
       }
@@ -172,10 +180,12 @@ exit.addEventListener('click', async () => {
 refresh.addEventListener('click', loadDevices);
 function syncVisibility() {
   if (!token) return;
-  if (document.visibilityState === 'visible' && panel.open) void loadDevices();
+  if (document.visibilityState === 'visible') void loadDevices();
   else { generation++; clearLists(); }
 }
-panel.addEventListener('toggle', syncVisibility);
 document.addEventListener('visibilitychange', syncVisibility);
-window.addEventListener('pagehide', () => clearAccount('登录后可查看自己已绑定的设备。'));
-panel.hidden = !window.isSecureContext;
+if (window.isSecureContext) {
+  login.hidden = false;
+  status.textContent = loginPrompt;
+  window.addEventListener('pagehide', () => clearAccount(loginPrompt));
+}

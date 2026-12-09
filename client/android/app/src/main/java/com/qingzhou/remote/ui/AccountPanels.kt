@@ -104,7 +104,7 @@ internal fun AccountPanel(directory: AccountDirectory) {
 }
 
 @Composable
-internal fun AccountDevices(directory: AccountDirectory, openSettings: () -> Unit, fill: (String) -> Unit) {
+internal fun AccountDevices(directory: AccountDirectory, openAccount: () -> Unit, fill: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     var visibleDevices by rememberSaveable(directory.account) { mutableIntStateOf(12) }
     var visibleTailDevices by rememberSaveable(directory.account) { mutableIntStateOf(12) }
@@ -113,7 +113,7 @@ internal fun AccountDevices(directory: AccountDirectory, openSettings: () -> Uni
     DeviceCard("账号设备") {
         if (directory.token.isEmpty()) {
             Text("登录后可查看此账号的设备。")
-            TextButton(onClick = openSettings) { Text(if (directory.deviceCode.isEmpty()) "前往账号设置" else "继续授权") }
+            TextButton(onClick = openAccount) { Text(if (directory.deviceCode.isEmpty()) "接入账号" else "继续授权") }
         } else {
             Text(directory.account, style = MaterialTheme.typography.bodySmall)
             if (directory.notice.isNotEmpty()) Text(directory.notice)

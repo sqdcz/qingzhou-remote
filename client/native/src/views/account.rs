@@ -5,7 +5,8 @@ use std::sync::{
 };
 
 use crate::account_client::{AccountClient, DeviceList, TailscaleList};
-use crate::app::{State, View};
+use crate::app::State;
+use crate::widgets::{button, card_ret, BtnKind};
 
 enum Request {
     Restore,
@@ -161,27 +162,54 @@ impl AccountPanel {
     }
 }
 
-pub fn summary(ui: &mut egui::Ui, st: &mut State) {
-    st.account.poll(ui.ctx());
-    if ui.link(format!("账号 · {}", st.account.status())).clicked() {
-        st.view = View::Settings;
+pub(super) fn workspace_status(ctx: &egui::Context, st: &mut State) -> String {
+    let account = &mut st.account;
+    account.poll(ctx);
+    if let Some(list) = &account.list {
+        format!("{} 台已授权设备", list.devices.len())
+    } else if account.pending.is_some() {
+        "正在读取账号状态".into()
+    } else if account.signed_in {
+        "查看已授权设备".into()
+    } else {
+        "登录并查看授权设备".into()
     }
 }
 
 pub fn settings(ui: &mut egui::Ui, st: &mut State) {
+    let pal = st.pal();
     let account = &mut st.account;
     account.poll(ui.ctx());
-    ui.label(format!("轻舟账号 · {}", account.status()));
+    ui.label(egui::RichText::new("轻舟账号").strong().color(pal.text));
+    if account.signed_in {
+        ui.label(account.status());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if ui.button("查看账号设备").clicked() {
+                super::devices::open_account(st);
+            } else if ui.add_enabled(st.account.pending.is_none(), egui::Button::new("退出登录")).clicked() {
+                st.account.start(ui.ctx(), Request::Logout);
+            }
+        });
+    } else {
+        login_form(ui, account);
+    }
+    request_status(ui, &st.account);
+}
+
+fn login_form(ui: &mut egui::Ui, account: &mut AccountPanel) {
+    ui.label("输入管理员提供的账号服务地址，再在浏览器中确认授权。");
     ui.label("账号服务地址");
     ui.add_enabled(
-        account.pending.is_none() && !account.signed_in,
+        account.pending.is_none(),
         egui::TextEdit::singleline(&mut account.origin)
-            .desired_width(ui.available_width())
-            .hint_text("https://example.com"),
+            .desired_width(ui.available_width().min(420.0))
+            .hint_text("https://remote.example.com"),
     );
     if let Some((code, url)) = &account.code {
-        ui.label("在浏览器中输入此授权码，以读取账号设备。");
+        ui.label("在授权页中核对并输入以下授权码。");
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
             ui.monospace(code);
             if ui.button("复制授权码").clicked() {
                 ui.ctx().copy_text(code.clone());
@@ -191,33 +219,25 @@ pub fn settings(ui: &mut egui::Ui, st: &mut State) {
                 account.cancel.store(true, Ordering::Release);
             }
         });
+    } else if ui.add_enabled(
+        account.pending.is_none() && !account.origin.trim().is_empty(),
+        egui::Button::new("登录轻舟账号"),
+    ).clicked() {
+        account.start(ui.ctx(), Request::Login);
     }
+}
+
+fn request_status(ui: &mut egui::Ui, account: &AccountPanel) {
     if account.pending.is_some() {
-        ui.weak("正在等待账号服务…");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spinner();
+            ui.weak(if account.code.is_some() { "正在等待浏览器授权…" } else { "正在等待账号服务…" });
+        });
     }
     if !account.error.is_empty() {
-        ui.label(&account.error);
+        ui.colored_label(ui.visuals().error_fg_color, &account.error);
     }
-    ui.add_enabled_ui(account.pending.is_none(), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if account.signed_in {
-                if ui.button("查看账号设备").clicked() {
-                    st.view = View::Devices;
-                }
-                if ui.button("退出登录").clicked() {
-                    account.start(ui.ctx(), Request::Logout);
-                }
-            } else if ui
-                .add_enabled(
-                    !account.origin.trim().is_empty(),
-                    egui::Button::new("登录轻舟账号"),
-                )
-                .clicked()
-            {
-                account.start(ui.ctx(), Request::Login);
-            }
-        });
-    });
 }
 
 #[cfg(test)]
@@ -290,52 +310,72 @@ mod account_ui_tests {
 }
 
 pub fn devices(ui: &mut egui::Ui, st: &mut State) {
+    let pal = st.pal();
     let account = &mut st.account;
     account.poll(ui.ctx());
     let mut target = None;
-    ui.strong("账号设备");
-    if account.signed_in {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(account.status());
-            if ui
-                .add_enabled(account.pending.is_none(), egui::Button::new("刷新设备"))
-                .clicked()
-            {
-                account.start(ui.ctx(), Request::Refresh);
-            }
-        });
-        if let Some(list) = &account.list {
-            if list.devices.is_empty() {
-                ui.weak("账号下暂无设备");
-            }
-            for d in &list.devices {
-                ui.group(|ui| {
-                    ui.strong(&d.name);
-                    ui.label(format!(
-                        "{} · {} · {}",
-                        d.id,
-                        d.platform,
-                        if d.online { "在线" } else { "离线" }
-                    ));
-                    if d.id == st.id {
-                        ui.small("本机");
-                    } else if ui
-                        .add_enabled(d.online, egui::Button::new("连接"))
-                        .clicked()
-                    {
-                        target = Some((d.id.clone(), d.name.clone()));
+    card_ret(ui, &pal, egui::Margin::same(16), |ui| {
+        ui.label(egui::RichText::new("轻舟账号设备").size(17.0).strong().color(pal.text));
+        if account.signed_in {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(account.status());
+                ui.add_enabled_ui(account.pending.is_none(), |ui| {
+                    if ui.button("刷新设备").clicked() {
+                        account.start(ui.ctx(), Request::Refresh);
+                    }
+                    if ui.button("退出登录").clicked() {
+                        account.start(ui.ctx(), Request::Logout);
                     }
                 });
+            });
+            if let Some(list) = &account.list {
+                if list.devices.is_empty() {
+                    ui.strong("此账号暂无设备");
+                    ui.label("请管理员将设备绑定到此账号，完成后点击刷新设备。");
+                }
+                for d in &list.devices {
+                    egui::Frame::new().fill(pal.bg_subtle).corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.strong(&d.name);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.weak(format!("{} · {}", d.id, d.platform));
+                                ui.colored_label(if d.online { pal.success } else { pal.text_secondary }, if d.online { "在线" } else { "离线" });
+                                if d.id == st.id {
+                                    ui.small("本机");
+                                } else if ui.add_enabled(d.online, egui::Button::new("连接")).clicked() {
+                                    target = Some((d.id.clone(), d.name.clone()));
+                                }
+                            });
+                        });
+                }
             }
+        } else {
+            ui.label(egui::RichText::new("登录后可查看管理员分配给你的设备。").color(pal.text_secondary));
+            ui.add_space(6.0);
+            login_form(ui, account);
         }
-        ui.collapsing("Tailscale 管理员配置的只读设备", |ui| {
-            if ui
-                .add_enabled(
-                    account.pending.is_none(),
-                    egui::Button::new("读取 Tailscale 设备"),
-                )
-                .clicked()
-            {
+        request_status(ui, account);
+    });
+
+    ui.add_space(12.0);
+    card_ret(ui, &pal, egui::Margin::same(16), |ui| {
+        ui.label(egui::RichText::new("第三方设备入口").size(17.0).strong().color(pal.text));
+        ui.label(egui::RichText::new("在服务商页面登录后查看各自的设备。").color(pal.text_secondary));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.hyperlink_to("打开 Osmium 账号页", "https://web.osmiumremote.org/");
+            ui.hyperlink_to("打开 Tailscale 设备页", "https://login.tailscale.com/admin/machines");
+        });
+        if account.signed_in {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.label("管理员配置的 Tailscale 只读目录");
+            if ui.add_enabled_ui(account.pending.is_none(), |ui| {
+                button(ui, &pal, "读取 Tailscale 设备", BtnKind::Ghost, egui::vec2(145.0, 30.0)).clicked()
+            }).inner {
                 account.start(ui.ctx(), Request::Tailscale);
             }
             if let Some(list) = &account.tailscale {
@@ -349,25 +389,9 @@ pub fn devices(ui: &mut egui::Ui, st: &mut State) {
                     ui.monospace(device.addresses.join("、"));
                 }
             }
-        });
-    } else if ui.link("前往设置登录轻舟账号").clicked() {
-        st.view = View::Settings;
-    }
-    if account.pending.is_some() {
-        ui.weak("正在等待账号服务…");
-    }
-    if !account.error.is_empty() {
-        ui.label(&account.error);
-    }
-    ui.collapsing("服务商账号页", |ui| {
-        ui.weak("用系统浏览器登录，在服务商页面查看该账号的设备。");
-        ui.horizontal_wrapped(|ui| {
-            ui.hyperlink_to("Osmium 账号页", "https://web.osmiumremote.org/");
-            ui.hyperlink_to("Tailscale 设备页", "https://login.tailscale.com/admin/machines");
-        });
+        }
     });
     if let Some((id, name)) = target {
         super::ask_connect(st, &id, &name);
     }
-    ui.separator();
 }

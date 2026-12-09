@@ -18,10 +18,40 @@
     </nav>
   </header>
   <main>
-    <h1>远程工作台</h1>
+    <div class="page-title">
+      <h1>远程工作台</h1>
+    </div>
     <div class="workspace" id="workspace">
+      <section class="account-panel card" id="account-panel" aria-labelledby="account-title">
+        <div class="account-heading">
+          <h2 id="account-title">账号设备</h2>
+          <p>查看已绑定的设备，选中后填入设备 ID。</p>
+        </div>
+        <div class="account-content">
+          <div class="account-list" aria-labelledby="account-list-title">
+            <h3 id="account-list-title">轻舟设备</h3>
+            <p id="account-status" role="status">请使用 HTTPS 打开此页以登录账号。</p>
+            <div class="actions">
+              <button id="account-login" class="primary" type="button" hidden>登录轻舟账号</button>
+              <button id="account-refresh" type="button" hidden>刷新列表</button>
+              <button id="account-exit" type="button" hidden>退出账号</button>
+            </div>
+            <div id="account-approval" hidden>
+              <p>在授权页输入此验证码</p>
+              <code id="account-code"></code>
+              <a href="/account/activate" target="_blank" rel="noopener noreferrer">打开授权页 ↗</a>
+            </div>
+            <ul class="device-list" id="account-devices" aria-labelledby="account-list-title"></ul>
+          </div>
+          <div class="account-list" aria-labelledby="tailscale-title">
+            <h3 id="tailscale-title">Tailscale 设备 · 只读</h3>
+            <p id="tailscale-status" role="status">登录后可查看管理员为此账号授权的设备。</p>
+            <ul class="device-list" id="tailscale-devices" aria-labelledby="tailscale-title"></ul>
+          </div>
+        </div>
+      </section>
       <section class="settings card" aria-labelledby="connection-title">
-        <h2 id="connection-title">连接设备</h2>
+        <h2 id="connection-title">用设备 ID 连接</h2>
         <p>填写对方提供的凭据，等待对方确认连接。</p>
         <form id="connection-form">
           <label for="device">设备 ID</label>
@@ -30,28 +60,6 @@
           <input id="password" type="password" maxlength="256" autocomplete="off" required>
           <button id="connect" class="primary" type="submit" disabled>请求连接</button>
         </form>
-        <details id="account-panel" class="account-panel" hidden>
-          <summary>账号设备</summary>
-          <p id="account-status" role="status">登录后可查看自己已绑定的设备。</p>
-          <div id="account-approval" hidden>
-            <p>在授权页输入此验证码</p><code id="account-code"></code>
-            <a href="/account/activate" target="_blank" rel="noopener noreferrer">打开授权页 ↗</a>
-          </div>
-          <ul id="account-devices"></ul>
-          <div id="account-tailscale" hidden>
-            <h3>Tailscale 设备（只读）</h3>
-            <p id="tailscale-status" role="status"></p>
-            <ul id="tailscale-devices"></ul>
-          </div>
-          <div class="actions"><button id="account-login" type="button">登录账号</button><button id="account-refresh" type="button" hidden>刷新列表</button><button id="account-exit" type="button" hidden>退出账号</button></div>
-        </details>
-        <a class="alternate" href="/providers/nodes/index.html#crossdesk">连接 CrossDesk 设备</a>
-        <a class="alternate" href="https://rustdesk.com/web/" target="_blank" rel="noopener noreferrer">使用 RustDesk 设备 ID ↗</a>
-        <details class="external-client"><summary>使用 Osmium 设备</summary>
-          <a href="/providers/nodes/index.html#osmium">选择 Osmium 服务部署</a>
-          <a href="https://web.osmiumremote.org/" target="_blank" rel="noopener noreferrer">在服务商账号页查看设备 ↗</a>
-          <a href="https://www.osmiumremote.org/" target="_blank" rel="noopener noreferrer">下载安装 Osmium ↗</a>
-        </details>
       </section>
       <section class="stage card" aria-labelledby="stage-title">
         <div class="bar"><h2 id="stage-title">远端画面</h2><div class="actions">
@@ -72,6 +80,27 @@
           <div class="empty" id="placeholder"><span class="display-icon" aria-hidden="true"></span><span id="waiting">等待设备连接</span></div>
         </div>
         <div class="footer"><p id="status" role="status">正在检查浏览器兼容性…</p><p id="control-hint" hidden></p></div>
+      </section>
+      <section class="providers card" aria-labelledby="providers-title">
+        <h2 id="providers-title">其他设备来源</h2>
+        <div class="provider-entry">
+          <h3>CrossDesk</h3>
+          <p>选择与被控设备一致的信令节点。</p>
+          <a href="/providers/nodes/index.html#crossdesk">连接 CrossDesk 设备</a>
+        </div>
+        <div class="provider-entry">
+          <h3>RustDesk</h3>
+          <a href="https://rustdesk.com/web/" target="_blank" rel="noopener noreferrer">使用 RustDesk 设备 ID ↗</a>
+        </div>
+        <div class="provider-entry">
+          <h3>Osmium</h3>
+          <p>在服务商页面登录并查看该账号的设备。</p>
+          <div class="provider-links">
+            <a href="/providers/nodes/index.html#osmium">选择 Osmium 服务部署</a>
+            <a href="https://web.osmiumremote.org/" target="_blank" rel="noopener noreferrer">在服务商账号页查看设备 ↗</a>
+            <a href="https://www.osmiumremote.org/" target="_blank" rel="noopener noreferrer">下载安装 Osmium ↗</a>
+          </div>
+        </div>
       </section>
     </div>
     <details class="donation"><summary>自愿捐赠</summary><p>微信扫码支持轻舟远程的开发与维护。</p><img src="/donation.png" width="220" height="220" loading="lazy" alt="轻舟远程微信捐赠收款码"></details>

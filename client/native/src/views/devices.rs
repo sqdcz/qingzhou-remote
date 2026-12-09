@@ -4,16 +4,52 @@ use egui::{pos2, vec2, Align2, CornerRadius, Margin, Rect, Sense, Stroke, Stroke
 
 use crate::app::{State, View};
 use crate::theme::{self};
-use crate::views::{device_row, page_head, color32_hex};
+use crate::views::{device_row, page_head};
 use crate::widgets::{self, card_ret, draw_icon, text, Icon};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeviceTab {
+    #[default]
+    Nearby,
+    #[cfg(windows)]
+    Account,
+}
+
+pub(super) fn open_nearby(st: &mut State) {
+    st.device_tab = DeviceTab::Nearby;
+    st.view = View::Devices;
+}
+
+#[cfg(windows)]
+pub(super) fn open_account(st: &mut State) {
+    st.device_tab = DeviceTab::Account;
+    st.view = View::Devices;
+}
+
+pub(super) fn lan_count(st: &State) -> usize {
+    st.groups.iter().find(|group| group.key == "lan").map_or(0, |group| group.items.len())
+}
 
 pub fn show(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
-    page_head(ui, &pal, "设备", "按来源查看设备，选择目标以连接");
+    page_head(ui, &pal, "设备", "选择一台设备以发起连接。");
     #[cfg(windows)]
-    super::account::devices(ui, st);
-    ui.add_space(2.0);
+    {
+        let mut tab = usize::from(st.device_tab == DeviceTab::Account);
+        if widgets::segmented_w(ui, &pal, &["本机与局域网", "账号设备"], &mut tab, 104.0) {
+            st.device_tab = if tab == 0 { DeviceTab::Nearby } else { DeviceTab::Account };
+        }
+        ui.add_space(10.0);
+        if st.device_tab == DeviceTab::Account {
+            super::account::devices(ui, st);
+            return;
+        }
+    }
+    nearby(ui, st);
+}
 
+fn nearby(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
     if st.guide_open {
         guide(ui, st);
         ui.add_space(10.0);
@@ -126,9 +162,16 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     }
 
     ui.add_space(2.0);
-    if !st.groups.iter().any(|g| g.key == "lan" && !g.items.is_empty()) {
-        ui.strong("局域网设备");
-        ui.weak("尚未发现局域网设备");
+    if lan_count(st) == 0 {
+        card_ret(ui, &pal, Margin::same(16), |ui| {
+            ui.strong("尚未发现局域网设备");
+            ui.label("让另一台设备连接同一网络并打开轻舟。也可以直接输入对方的局域网 IP。");
+            if ui.link("输入 IP 连接").clicked() {
+                st.view = View::Home;
+                ui.memory_mut(|memory| memory.request_focus(egui::Id::new("remote-id-input")));
+            }
+        });
+        ui.add_space(10.0);
     }
     super::home::recent_card(ui, st);
     quick_actions(ui, st);
@@ -207,6 +250,3 @@ fn quick_actions(ui: &mut Ui, st: &mut State) {
         }
     }
 }
-
-#[allow(unused_imports)]
-use color32_hex as _;

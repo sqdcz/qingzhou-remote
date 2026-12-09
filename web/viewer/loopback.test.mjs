@@ -277,13 +277,89 @@ try {
   images = Object.fromEntries(Object.entries(jpegData).map(([name, data]) => [name, Buffer.from(data, 'base64')]));
   await page.goto('http://127.0.0.1:' + server.address().port + '/viewer.html');
 
-  await page.getByText('使用 Osmium 设备', {exact: true}).click();
   const deployment = page.getByRole('link', {name: '选择 Osmium 服务部署'});
+  assert.equal(await deployment.isVisible(), true);
   assert.equal(await deployment.getAttribute('href'), '/providers/nodes/index.html#osmium');
-  const osmiumDownload = page.getByRole('link', {name: '下载安装 Osmium ↗'});
-  assert.equal(await osmiumDownload.getAttribute('href'), 'https://www.osmiumremote.org/');
-  assert.equal(await osmiumDownload.getAttribute('rel'), 'noopener noreferrer');
-  await page.getByText('使用 Osmium 设备', {exact: true}).click();
+  const externalLinks = [
+    ['下载安装 Osmium ↗', 'https://www.osmiumremote.org/'],
+    ['在服务商账号页查看设备 ↗', 'https://web.osmiumremote.org/'],
+    ['使用 RustDesk 设备 ID ↗', 'https://rustdesk.com/web/'],
+  ];
+  for (const [name, href] of externalLinks) {
+    const link = page.getByRole('link', {name});
+    assert.equal(await link.isVisible(), true);
+    assert.equal(await link.getAttribute('href'), href);
+    assert.equal(await link.getAttribute('rel'), 'noopener noreferrer');
+  }
+  assert.equal(await page.getByRole('link', {name: '连接 CrossDesk 设备'}).getAttribute('href'), '/providers/nodes/index.html#crossdesk');
+
+  const home = await browser.newPage();
+  const bearer = 'fixture-devices-read';
+  const testAccount = '验收账号';
+  const accountDevice = '工作室主机';
+  let directoryConfigured = false;
+  let logoutConfirmed = false;
+  await home.route('**/account/**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (path === '/account/device/start') {
+      assert.equal(req.headers().authorization, undefined);
+      return route.fulfill({json: {device_code: 'fixture-device-code', user_code: 'ABCD-1234', verification_uri: '/account/activate', expires_in: 60, interval: 5}});
+    }
+    if (path === '/account/device/token') {
+      assert.deepEqual(req.postDataJSON(), {device_code: 'fixture-device-code'});
+      return route.fulfill({json: {access_token: bearer, account: testAccount, scope: 'devices:read', expires_in: 60}});
+    }
+    assert.equal(req.headers().authorization, 'Bearer ' + bearer);
+    if (path === '/account/devices') {
+      return route.fulfill({json: {account: testAccount, devices: [
+        {id: target, name: accountDevice, platform: 'Windows', online: true},
+        {id: '987654321', name: 'very-long-fixture-device-name-'.repeat(5), platform: 'Linux', online: false},
+      ]}});
+    }
+    if (path === '/account/tailscale/devices') {
+      const authorizedDevices = [{id: 'fixture-node', name: '授权只读节点', addresses: ['100.64.0.9'], os: 'Linux'}];
+      return route.fulfill({json: {configured: directoryConfigured, devices: directoryConfigured ? authorizedDevices : []}});
+    }
+    assert.equal(path, '/account/logout');
+    logoutConfirmed = true;
+    return route.fulfill({json: {}});
+  });
+  const screenshotDir = process.env.QINGZHOU_HOME_SCREENSHOTS;
+  async function checkHomeLayout(state) {
+    for (const width of [320, 360, 1440]) {
+      await home.setViewportSize({width, height: width < 400 ? 800 : 1000});
+      const geometry = await home.evaluate(() => [document.documentElement.scrollWidth, document.body.scrollWidth]);
+      assert.deepEqual(geometry, [width, width], state + ' at ' + width + ' CSS pixels');
+      const accountHeading = await home.getByRole('heading', {name: '账号设备', exact: true}).boundingBox();
+      assert(accountHeading && accountHeading.y >= 0 && accountHeading.y < 300);
+      if (screenshotDir) await home.screenshot({path: join(screenshotDir, 'edge-' + width + '-' + state + '.png'), fullPage: true});
+      console.log('Home width check:', state, width, geometry);
+    }
+  }
+  await home.goto(page.url());
+  await home.getByRole('button', {name: '登录轻舟账号'}).waitFor();
+  await checkHomeLayout('signed-out');
+  await home.getByRole('button', {name: '登录轻舟账号'}).click();
+  await home.getByText('ABCD-1234').waitFor();
+  assert.equal(await home.getByRole('link', {name: '打开授权页 ↗'}).getAttribute('href'), '/account/activate');
+  await home.getByRole('button', {name: new RegExp(accountDevice)}).waitFor();
+  await home.getByText('当前账号没有管理员配置的 Tailscale 目录。').waitFor();
+  directoryConfigured = true;
+  await home.getByRole('button', {name: '刷新列表'}).click();
+  await home.getByText('授权只读节点', {exact: false}).waitFor();
+  assert.equal(await home.locator('#tailscale-devices button').count(), 0);
+  await checkHomeLayout('authorized-fixture');
+  await home.locator('#password').fill('stale password');
+  await home.getByRole('button', {name: new RegExp(accountDevice)}).click();
+  assert.equal(await home.locator('#device').inputValue(), target);
+  assert.equal(await home.locator('#password').inputValue(), '');
+  assert.equal(await home.locator('#password').evaluate(input => input === document.activeElement), true);
+  await home.getByRole('button', {name: '退出账号'}).click();
+  await waitUntil(() => logoutConfirmed, 'account logout');
+  assert.equal(await home.locator('#device').inputValue(), '');
+  assert.equal(await home.locator('.device-list li').count(), 0);
+  await home.close();
 
   const mosaic = await page.evaluate(async () => {
     const { Writer, Reader } = await import('/viewer/protocol.mjs');

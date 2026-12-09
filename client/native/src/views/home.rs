@@ -2,89 +2,149 @@
 
 use egui::{pos2, vec2, Align, Align2, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-use crate::app::{IdentityMode, State};
+use crate::app::{IdentityMode, State, View};
 use crate::theme::{self, Palette};
-use crate::views::page_head;
 use crate::widgets::{self, button, card_ret, draw_icon, icon_button, segmented, text, BtnKind, Icon};
 
 pub fn show(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
-    page_head(ui, &pal, "远程控制", "输入对方 ID 发起连接，或把本机 ID 发给对方");
-    ui.add_space(2.0);
+    workspace_header(ui, st);
+    ui.add_space(12.0);
 
-    identity_card(ui, st);
-    ui.add_space(10.0);
-    connect_card(ui, st);
-    ui.add_space(10.0);
-    ui.horizontal_wrapped(|ui| {
-        if ui.button("查看设备").clicked() { st.view = crate::app::View::Devices; }
-        #[cfg(windows)]
-        super::account::summary(ui, st);
+    responsive_pair(ui, 480.0, |ui, left| {
+        if left {
+            connect_card(ui, st);
+        } else {
+            identity_card(ui, st);
+        }
     });
-    ui.add_space(8.0);
+
+    ui.add_space(16.0);
+    ui.label(egui::RichText::new("设备与账号").size(17.0).strong().color(pal.text));
+    let count = super::devices::lan_count(st);
+    #[cfg(windows)]
+    let account_status = super::account::workspace_status(ui.ctx(), st);
+    responsive_pair(ui, 480.0, |ui, left| {
+        if left {
+            let detail = if count == 0 { "尚未发现局域网设备".into() } else { format!("已发现 {count} 台局域网设备") };
+            if device_entry(ui, &pal, Icon::Devices, "附近设备", &detail) {
+                super::devices::open_nearby(st);
+            }
+        } else {
+            #[cfg(windows)]
+            if device_entry(ui, &pal, Icon::Shield, "账号设备", &account_status) {
+                super::devices::open_account(st);
+            }
+            #[cfg(not(windows))]
+            if device_entry(ui, &pal, Icon::Clock, "最近记录", "查看曾经连接过的设备") {
+                st.view = View::Recent;
+            }
+        }
+    });
+
+    ui.add_space(12.0);
     recent_card(ui, st);
-    ui.add_space(8.0);
-    crate::profile_ui::show(ui, st, true);
+    ui.add_space(12.0);
+    card_ret(ui, &pal, Margin::same(16), |ui| crate::profile_ui::show(ui, st, true));
 }
 
-/* ---------------- 本机身份 ---------------- */
+fn responsive_pair(ui: &mut Ui, min_width: f32, mut show: impl FnMut(&mut Ui, bool)) {
+    if ui.available_width() >= min_width {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.columns(2, |columns| {
+                show(&mut columns[0], true);
+                show(&mut columns[1], false);
+            });
+        });
+    } else {
+        show(ui, true);
+        ui.add_space(8.0);
+        show(ui, false);
+    }
+}
+
+fn workspace_header(ui: &mut Ui, st: &State) {
+    let wide = ui.available_width() >= 500.0;
+    egui::Frame::new()
+        .fill(Color32::from_rgb(17, 37, 55))
+        .corner_radius(14)
+        .inner_margin(Margin::same(20))
+        .show(ui, |ui| {
+            let width = ui.available_width();
+            ui.set_min_width(width);
+            ui.set_min_height(89.0);
+            let bounds = ui.available_rect_before_wrap();
+            let teal = Color32::from_rgb(124, 226, 202);
+            if wide {
+                let center = pos2(bounds.right() - 91.0, bounds.top() + 44.0);
+                let painter = ui.painter().with_clip_rect(bounds.expand(18.0));
+                for radius in [37.0, 52.0, 68.0] {
+                    painter.circle_stroke(center, radius, Stroke::new(1.0, Color32::from_rgb(37, 69, 83)));
+                }
+                let monitor = Rect::from_center_size(center - vec2(17.0, 3.0), Vec2::splat(47.0));
+                draw_icon(&painter, monitor, Icon::Monitor, teal, 1.7);
+                let phone = Rect::from_center_size(center + vec2(21.0, 11.0), Vec2::splat(33.0));
+                draw_icon(&painter, phone, Icon::Phone, Color32::from_rgb(183, 209, 224), 1.5);
+                painter.circle_filled(center + vec2(55.0, -23.0), 3.0, teal);
+            }
+            let (status, color) = if st.status.checking_until.is_some() {
+                ("正在检测信令", Color32::from_rgb(255, 206, 134))
+            } else if st.status.online {
+                ("信令已连接", teal)
+            } else {
+                ("信令未连接", Color32::from_rgb(255, 206, 134))
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.0, color);
+                ui.label(egui::RichText::new(status).size(theme::FONT_SMALL).color(color));
+            });
+            ui.label(egui::RichText::new("远程工作区").size(29.0).strong().color(Color32::WHITE));
+            ui.label(egui::RichText::new("发起远程连接，或邀请对方协助本机。").size(13.0).color(Color32::from_rgb(195, 213, 226)));
+        });
+}
+
+fn device_entry(ui: &mut Ui, pal: &Palette, icon: Icon, title: &str, detail: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::click());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(10),
+        if response.hovered() { pal.brand_subtle } else { pal.card },
+        Stroke::new(1.0, if response.hovered() { pal.brand } else { pal.border }),
+        StrokeKind::Inside,
+    );
+    let badge = Rect::from_center_size(pos2(rect.left() + 31.0, rect.center().y), Vec2::splat(34.0));
+    painter.rect_filled(badge, 8, pal.brand_subtle);
+    draw_icon(painter, badge.shrink(7.0), icon, pal.brand_text, 1.5);
+    let body = painter.with_clip_rect(Rect::from_min_max(rect.min, pos2(rect.right() - 34.0, rect.bottom())));
+    text(&body, pos2(badge.right() + 12.0, rect.center().y - 10.0), Align2::LEFT_CENTER, title, 14.0, pal.text);
+    text(&body, pos2(badge.right() + 12.0, rect.center().y + 11.0), Align2::LEFT_CENTER, detail, theme::FONT_SMALL, pal.text_secondary);
+    let arrow = Rect::from_center_size(pos2(rect.right() - 19.0, rect.center().y), Vec2::splat(15.0));
+    draw_icon(painter, arrow, Icon::Chevron, pal.brand_text, 1.4);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
 
 fn identity_card(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
-    card_ret(ui, &pal, Margin { left: 16, right: 16, top: 12, bottom: 14 }, |ui| {
-        // 顶行：标题 + 模式切换
-        let w = ui.available_width();
-        let (head, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
-        let p = ui.painter();
-
-        draw_icon(
-            p,
-            Rect::from_min_size(pos2(head.left(), head.center().y - 7.0), Vec2::splat(14.0)),
-            Icon::Monitor,
-            pal.text_secondary,
-            1.4,
-        );
-        text(
-            p,
-            pos2(head.left() + 20.0, head.center().y),
-            Align2::LEFT_CENTER,
-            "本机",
-            theme::FONT_CARD_TITLE,
-            pal.text,
-        );
-
-        // 右侧分段：ID 连接 / 临时协助
-        let mut sel = if st.mode == IdentityMode::Id { 0 } else { 1 };
-        let seg_rect = Rect::from_min_size(pos2(head.right() - 108.0, head.center().y - 13.0), vec2(108.0, 26.0));
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(seg_rect)
-                .layout(Layout::top_down(Align::LEFT)),
-        );
-        if segmented(&mut child, &pal, &["ID 连接", "临时协助"], &mut sel) {
+    card_ret(ui, &pal, Margin::same(16), |ui| {
+        ui.set_min_height(190.0);
+        ui.label(egui::RichText::new("允许对方连接").size(17.0).strong().color(pal.text));
+        let mut sel = usize::from(st.mode == IdentityMode::Quick);
+        if segmented(ui, &pal, &["设备 ID", "临时协助"], &mut sel) {
             st.mode = if sel == 0 { IdentityMode::Id } else { IdentityMode::Quick };
         }
-
-        ui.add_space(12.0);
-
         match st.mode {
-            IdentityMode::Id => id_block(ui, st),
+            IdentityMode::Id => {
+                local_id(ui, st);
+                temporary_password(ui, st);
+            }
             IdentityMode::Quick => quick_block(ui, st),
         }
     });
-}
-
-fn id_block(ui: &mut Ui, st: &mut State) {
-    if ui.available_width() >= 500.0 {
-        ui.columns(2, |columns| {
-            local_id(&mut columns[0], st);
-            temporary_password(&mut columns[1], st);
-        });
-    } else {
-        local_id(ui, st);
-        ui.add_space(4.0);
-        temporary_password(ui, st);
-    }
 }
 
 fn local_id(ui: &mut Ui, st: &mut State) {
@@ -94,7 +154,6 @@ fn local_id(ui: &mut Ui, st: &mut State) {
             .size(theme::FONT_SMALL)
             .color(pal.text_tertiary),
     );
-    ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new(widgets::fmt_id(&st.id))
@@ -163,16 +222,14 @@ fn quick_block(ui: &mut Ui, st: &mut State) {
 
 fn connect_card(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
-    card_ret(ui, &pal, Margin { left: 16, right: 16, top: 14, bottom: 14 }, |ui| {
-        ui.label(
-            egui::RichText::new("连接对方")
-                .size(theme::FONT_SMALL)
-                .color(pal.text_tertiary),
-        );
-        ui.add_space(6.0);
+    card_ret(ui, &pal, Margin::same(16), |ui| {
+        ui.set_min_height(190.0);
+        ui.label(egui::RichText::new("连接对方").size(17.0).strong().color(pal.text));
+        ui.label(egui::RichText::new("输入对方提供的设备 ID、协助码或网络地址。").color(pal.text_secondary));
+        ui.add_space(3.0);
 
         let w = ui.available_width();
-        let input_w = w - 84.0;
+        let input_w = (w - 84.0).max(1.0);
         let mut connect = false;
 
         ui.horizontal(|ui| {
@@ -235,42 +292,18 @@ fn connect_card(ui: &mut Ui, st: &mut State) {
 
         ui.add_space(10.0);
 
-        // 提示行
-        let w2 = ui.available_width();
-        let (line, _) = ui.allocate_exact_size(vec2(w2, 16.0), Sense::hover());
-        let p = ui.painter();
-        // 勾选标记
-        let c = pos2(line.left() + 6.0, line.center().y);
-        p.circle_stroke(c, 6.0, Stroke::new(1.2, pal.success));
-        let pts = [pos2(c.x - 3.0, c.y), pos2(c.x - 0.8, c.y + 2.2), pos2(c.x + 3.2, c.y - 2.4)];
-        p.line_segment([pts[0], pts[1]], Stroke::new(1.2, pal.success));
-        p.line_segment([pts[1], pts[2]], Stroke::new(1.2, pal.success));
-        text(
-            p,
-            pos2(line.left() + 18.0, line.center().y),
-            Align2::LEFT_CENTER,
-            match st.profiles.streaming().1 {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.label(egui::RichText::new(match st.profiles.streaming().1 {
                 "forced_relay" => "仅使用配置中指定的中继",
                 "locked_signal" => "仅使用配置中指定的信令",
-                _ => "设备 ID 或局域网 IP 均可连接",
-            },
-            theme::FONT_SMALL,
-            pal.text_secondary,
-        );
+                _ => "支持局域网 IP 直连",
+            }).size(theme::FONT_SMALL).color(pal.text_secondary));
+            if ui.link("连接选项").clicked() {
+                st.view = View::Settings;
+            }
+        });
 
-        // 右侧「连接选项」
-        let opt = Rect::from_min_size(pos2(line.right() - 58.0, line.top()), vec2(58.0, 16.0));
-        let oresp = ui.interact(opt, ui.id().with("conn-opt"), Sense::click());
-        text(
-            p,
-            pos2(opt.right(), opt.center().y),
-            Align2::RIGHT_CENTER,
-            "连接选项",
-            theme::FONT_SMALL,
-            if oresp.hovered() { pal.brand_text } else { pal.text_tertiary },
-        );
-
-        if oresp.clicked() { st.view = crate::app::View::Settings; }
         if connect {
             let raw = st.remote_input.replace(' ', "");
             let id = raw.parse::<std::net::IpAddr>().map(|ip| std::net::SocketAddr::new(ip, crate::net::DATA_PORT).to_string()).unwrap_or(raw);
@@ -423,7 +456,11 @@ pub(super) fn recent_card(ui: &mut Ui, st: &mut State) {
         ui.add_space(4.0);
 
         let rows: Vec<_> = st.recent.iter().take(3).cloned().collect();
-        if rows.is_empty() { ui.weak("暂无最近记录"); }
+        if rows.is_empty() {
+            ui.add_space(3.0);
+            ui.label(egui::RichText::new("完成首次连接后，设备会显示在这里。").color(pal.text_secondary));
+            ui.add_space(5.0);
+        }
         for r in rows {
             let clicked = row(ui, &pal, &r);
             if clicked {

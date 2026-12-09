@@ -1,100 +1,44 @@
 package com.qingzhou.remote.ui
 
-import androidx.compose.foundation.background
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.foundation.clickable
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.AttachFile
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.ContentPaste
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.activity.compose.BackHandler
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import android.net.Uri
-import android.provider.OpenableColumns
-import java.io.File
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import com.qingzhou.remote.BootHelper
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.qingzhou.remote.Prefs
-import android.widget.Toast
 import com.qingzhou.remote.core.Downloads
 import com.qingzhou.remote.core.Engine
 import com.qingzhou.remote.core.Event
-import kotlinx.coroutines.delay
+import java.io.File
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val Brand = Color(0xFF2C6EF2)
-private val BrandDark = Color(0xFF1A45D8)
 
 private fun scheme(dark: Boolean) = if (dark) {
     darkColorScheme(
@@ -165,6 +109,7 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
     val progress = ConnectionProgressState
     val activePeer by engine.peer.collectAsStateWithLifecycle()
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    var homePage by rememberSaveable { mutableStateOf(HomePage.Connect) }
     LaunchedEffect(invitation) { if (invitation != null) showSettings = true }
     val sessionId by engine.sessionId.collectAsStateWithLifecycle()
     var secondaryOn by remember(sessionId) { mutableStateOf(false) }
@@ -293,6 +238,8 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
                     invitation = invitation, clearInvitation = clearInvitation)
             } else {
                 HomeScreen(
+                    page = homePage,
+                    onPageChange = { homePage = it },
                     directory = directory,
                     deviceId = prefs.deviceId,
                     online = online,
@@ -326,193 +273,6 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
         }
     }
 
-}
-
-/* ------------------------------- 首页 ------------------------------- */
-
-@Composable
-private fun HomeScreen(
-    directory: AccountDirectory,
-    deviceId: String,
-    online: Boolean,
-    lanDevices: List<Event.LanDevice>,
-    server: String,
-    plan: com.qingzhou.remote.NodePlan,
-    peer: String,
-    onPeerChange: (String) -> Unit,
-    pwd: String,
-    onPwdChange: (String) -> Unit,
-    connecting: String?,
-    onConnect: () -> Unit,
-    onOpenSettings: () -> Unit,
-) {
-    val clip = LocalClipboardManager.current
-    val ctx = LocalContext.current
-    val prefs = remember { Prefs(ctx) }
-    val recent = remember { prefs.recentPeer }
-    val scroll = rememberScrollState()
-    val scope = rememberCoroutineScope()
-    fun fillTarget(value: String) {
-        onPeerChange(value)
-        scope.launch { scroll.animateScrollTo(0) }
-    }
-    val surface = MaterialTheme.colorScheme.surface
-
-    Column(
-        Modifier
-            .fillMaxSize()
-            .verticalScroll(scroll)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        // ── 标题栏 ────────────────────────────────────────────────
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("轻舟远程", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                StatusChip(online, server.isBlank())
-            }
-            IconButton(onClick = onOpenSettings) {
-                Icon(Icons.Default.Settings, contentDescription = "设置", tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-
-        if (server.isBlank()) {
-            Card { Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                Text("选择连接节点", style = MaterialTheme.typography.titleMedium)
-                Text("通过邀请、配置文件或手动添加节点连接设备 ID。局域网地址可以直接连接。")
-                TextButton(onClick = onOpenSettings) { Text("配置节点") }
-            } }
-        }
-
-        if (server.isNotBlank()) {
-            TextButton(onClick = onOpenSettings) { Text("节点配置 · " + plan.name + " · " + when (plan.mode) {
-                "automatic" -> "自动"; "ordered" -> "顺序"; "locked_signal" -> "锁定信令"; else -> "指定中继"
-            }) }
-        }
-
-        // ── 连接其他设备 ──────────────────────────────────────────
-        Card(
-            colors = CardDefaults.cardColors(containerColor = surface),
-            shape = RoundedCornerShape(16.dp),
-        ) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("连接电脑", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-
-                OutlinedTextField(
-                    value = peer,
-                    onValueChange = { v -> onPeerChange(v.trim().take(255)) },
-                    label = { Text("对方设备 ID 或局域网地址") },
-                    placeholder = { Text("9 位设备 ID 或主机:端口") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = pwd,
-                    onValueChange = onPwdChange,
-                    label = { Text("临时密码") },
-                    placeholder = { Text("对方首页上显示的那串") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                if (connecting != null) {
-                    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("连接状态", style = MaterialTheme.typography.labelMedium)
-                            Text(connecting, style = MaterialTheme.typography.bodyMedium)
-                            LinearProgressIndicator(Modifier.fillMaxWidth())
-                        }
-                    }
-                }
-
-                Button(
-                    onClick = onConnect,
-                    enabled = connecting == null && (peer.matches(Regex("[0-9]{9}")) || serverEndpoint(peer, requirePort = true) != null),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Brand),
-                ) {
-                    Text(if (connecting == null) "连接设备" else "连接中…", fontSize = 15.sp)
-                }
-            }
-        }
-
-        MoonlightSessionButton(0L, plan.sunshineHosts, plan.mode)
-        if (plan.lockedSignal.isEmpty() && plan.forcedRelay.isEmpty()) {
-            TextButton(onClick = { openMoonlight(ctx).onFailure {
-                Toast.makeText(ctx, it.message, Toast.LENGTH_LONG).show()
-            } }) { Text("打开本机 Moonlight") }
-        }
-
-        AccountDevices(directory, onOpenSettings, ::fillTarget)
-        DeviceCard("局域网设备") {
-            if (lanDevices.isEmpty()) Text("尚未发现局域网设备。")
-            lanDevices.forEach { device ->
-                Text(device.name.ifBlank { device.addr })
-                Text(listOf(device.platform, device.addr).filter(String::isNotBlank).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { fillTarget(device.addr) }) { Text("填入地址") }
-            }
-        }
-        DeviceCard("最近记录") {
-            if (recent.isBlank()) Text("暂无连接记录。") else {
-                Text(recent)
-                TextButton(onClick = { fillTarget(recent) }) { Text("填入设备") }
-            }
-        }
-
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = MaterialTheme.colorScheme.primaryContainer,
-        ) {
-            Row(Modifier.fillMaxWidth().padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("本机 ID", style = MaterialTheme.typography.labelMedium)
-                    Text(deviceId.chunked(3).joinToString(" "), style = MaterialTheme.typography.titleLarge,
-                        fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                    Text(when (server) { "" -> "仅局域网"; Prefs.OFFICIAL_SERVER -> "官方服务器"; else -> server },
-                        style = MaterialTheme.typography.bodySmall)
-                }
-                IconButton(onClick = { clip.setText(AnnotatedString(deviceId)) }) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = "复制本机 ID")
-                }
-            }
-        }
-    }
-}
-
-/** 顶部状态胶囊 */
-@Composable
-private fun StatusChip(online: Boolean, lanOnly: Boolean) {
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = if (online) Color(0xFF18A058).copy(alpha = 0.12f) else Color(0xFF9AA0AC).copy(alpha = 0.15f),
-    ) {
-        Row(
-            Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                Modifier
-                    .size(6.dp)
-                    .background(
-                        if (online) Color(0xFF18A058) else Color(0xFF9AA0AC),
-                        RoundedCornerShape(3.dp),
-                    )
-            )
-            Spacer(Modifier.width(5.dp))
-            Text(
-                if (online) "在线" else if (lanOnly) "局域网" else "信令离线",
-                fontSize = 11.sp,
-                color = if (online) Color(0xFF18A058) else Color(0xFF9AA0AC),
-            )
-        }
-    }
 }
 
 

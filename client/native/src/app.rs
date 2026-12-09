@@ -186,6 +186,7 @@ pub struct State {
     pub toggles: Toggles,
     pub recent: Vec<Recent>,
     pub groups: Vec<DeviceGroup>,
+    pub device_tab: views::devices::DeviceTab,
     /// 用量快照（从服务端拉，失败时用本地默认值）
     pub usage: crate::store::Usage,
     pub status: Status,
@@ -427,6 +428,7 @@ impl Default for State {
             pwd_new: String::new(),
             quick_code,
             mode: IdentityMode::Id,
+            device_tab: views::devices::DeviceTab::default(),
             toggles: Toggles::default(),
             recent: crate::store::load_recent(),
             usage: crate::store::Usage::default(),
