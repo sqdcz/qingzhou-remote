@@ -96,6 +96,7 @@ mod lan_ui_tests {
     #[test]
     fn lan_password_takes_focus_from_address_and_requires_input() {
         let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
         let mut st = State::default();
         let address = "192.168.1.20:21118";
         frame(&ctx, &mut st, vec![]);

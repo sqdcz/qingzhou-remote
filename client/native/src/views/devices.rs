@@ -243,6 +243,7 @@ mod lan_ui_tests {
     #[test]
     fn discovered_device_opens_password_for_its_advertised_address() {
         let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
         let mut st = State::default();
         let address = "192.168.1.20:21188";
         let name = "会议室电脑";
@@ -257,13 +258,17 @@ mod lan_ui_tests {
             }],
         });
         let frame = |st: &mut State, events| {
-            ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(620.0, 580.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| nearby(ui, st));
             })
         };
         let screen = frame(&mut st, vec![]);
         let point = screen.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == name => Some(text.pos + vec2(4.0, 4.0)),
+            egui::Shape::Text(text) if text.galley.job.text == name => Some(shape.shape.visual_bounding_rect().center()),
             _ => None,
         }).expect("discovered device is visible");
         for pressed in [true, false] {
@@ -279,6 +284,7 @@ mod lan_ui_tests {
     #[test]
     fn lan_address_form_reports_invalid_input_and_opens_password_on_enter() {
         let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
         let mut st = State::default();
         st.lan_address = "192.168.1.20:0".into();
 

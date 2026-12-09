@@ -7,11 +7,11 @@ import org.junit.Test
 
 class ConnectionInputTest {
     @Test fun directTargetsNeedAnExplicitPortButNoNode() {
-        for (target in listOf("192.168.1.20:21118", "desktop.local:21118", "[fd00::20]:21118")) {
+        for (target in listOf("192.168.1.20:21118", "desktop.local:21118", "desktop.123:21118", "[fd00::20]:21118", "[fe80::20%3]:21118")) {
             assertEquals(ConnectionMethod.LanAddress, ConnectionMethod.forTarget(target))
             assertNull(target, connectionFormError(ConnectionMethod.LanAddress, target, hasNode = false))
         }
-        for (target in listOf("", "192.168.1.20", "desktop.local:0", "desktop.local:65536", "[fd00::20]", "https://desktop.local:21118")) {
+        for (target in listOf("", "192.168.1.20", "192.168.1.020:21118", "desktop.local:0", "desktop.local:65536", "[fd00::20]", "[fe80::20%wlan0]:21118", "https://desktop.local:21118")) {
             assertNotNull(target, connectionFormError(ConnectionMethod.LanAddress, target, hasNode = false))
         }
     }
