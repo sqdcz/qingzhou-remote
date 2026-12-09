@@ -1,6 +1,6 @@
 [package]
 name = "qingzhou-native"
-version = "1.0.1-beta.12"
+version = "1.0.1-beta.13"
 edition = "2021"
 rust-version = "1.80"
 # 把图标 + 版本信息嵌进 Windows exe（见 build.rs），否则资源管理器里是白纸图标
@@ -31,15 +31,21 @@ hex = "0.4"
 # 这两点直接导致「托盘点不动、退不掉」，所以改为自己实现（见 src/tray.rs）。
 # 顺带也摆脱了 muda 的 common-controls-v6 静态导入问题（会引发「无法找到入口」）。
 
+[build-dependencies]
+miniz_oxide = "0.8"
+
 [target.'cfg(windows)'.dependencies]
+miniz_oxide = "0.8"
 log = "0.4"
 raw-window-handle = "0.6"
 url = "2"
+ureq = { version = "=2.12.1", default-features = false, features = ["tls"] }
+webbrowser = "1"
 webview2-com = "0.36"
 windows-core = "0.60"
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 wry = { version = "=0.50.5", default-features = false, features = ["protocol"] }
-windows-sys = { version = "0.59", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.59", features = ["Win32_Security", "Win32_Security_Credentials", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [profile.release]
 opt-level = "s"

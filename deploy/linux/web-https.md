@@ -28,7 +28,7 @@
 
 	sudo python3 deploy/linux/configure-web-https.py web.example.com /etc/letsencrypt/live/web.example.com/fullchain.pem /etc/letsencrypt/live/web.example.com/privkey.pem --api-port 8080
 
-如果公网使用非标准端口，浏览器入口应包含公网端口；若 nginx 内部监听非标准端口，另传 --listen-port。配置仅代理网页资产、/ws 与 /relay-ws。保留现有官网虚拟主机、原生端口和账号密钥。回退该入口时仅移除本次新增的域名配置，通过 nginx -t 后 reload。
+如果公网使用非标准端口，浏览器入口应包含公网端口；若 nginx 内部监听非标准端口，另传 --listen-port。配置代理网页资产、/ws、/relay-ws 和指定的只读账号设备授权接口。/api/overview 等管理路由继续限于内部管理入口。保留现有官网虚拟主机、原生端口和账号密钥。回退该入口时仅移除本次新增的域名配置，通过 nginx -t 后 reload。
 
 ## 从外网验收
 

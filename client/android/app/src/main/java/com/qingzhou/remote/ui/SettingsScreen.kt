@@ -47,7 +47,7 @@ private fun openPage(context: Context, url: String) {
 }
 
 @Composable
-internal fun SettingsScreen(prefs: Prefs, plan: NodePlan, activeServer: String, onClose: () -> Unit,
+internal fun SettingsScreen(directory: AccountDirectory, prefs: Prefs, plan: NodePlan, activeServer: String, onClose: () -> Unit,
                             onApply: (NodePlan) -> Unit, invitation: String?, clearInvitation: () -> Unit) {
     val context = LocalContext.current
     var autostart by remember { mutableStateOf(prefs.autostart) }
@@ -62,6 +62,7 @@ internal fun SettingsScreen(prefs: Prefs, plan: NodePlan, activeServer: String, 
             TextButton(onClick = onClose) { Text("返回") }
             Text("设置", style = MaterialTheme.typography.headlineSmall)
         }
+        AccountPanel(directory)
         ProfileImport(plan, invitation, clearInvitation, onApply)
         RouteDiagnostics(prefs.lastPeer)
         Text("连接方式", style = MaterialTheme.typography.titleMedium)

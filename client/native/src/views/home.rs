@@ -5,20 +5,26 @@ use egui::{pos2, vec2, Align, Align2, Color32, CornerRadius, Layout, Margin, Rec
 use crate::app::{IdentityMode, State};
 use crate::theme::{self, Palette};
 use crate::views::page_head;
-use crate::widgets::{self, button, card_ret, draw_icon, icon_button, mono, segmented, text, BtnKind, Icon};
+use crate::widgets::{self, button, card_ret, draw_icon, icon_button, segmented, text, BtnKind, Icon};
 
 pub fn show(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     page_head(ui, &pal, "远程控制", "输入对方 ID 发起连接，或把本机 ID 发给对方");
     ui.add_space(2.0);
 
-    crate::profile_ui::show(ui, st, true);
-    ui.add_space(8.0);
     identity_card(ui, st);
     ui.add_space(10.0);
     connect_card(ui, st);
     ui.add_space(10.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("查看设备").clicked() { st.view = crate::app::View::Devices; }
+        #[cfg(windows)]
+        super::account::summary(ui, st);
+    });
+    ui.add_space(8.0);
     recent_card(ui, st);
+    ui.add_space(8.0);
+    crate::profile_ui::show(ui, st, true);
 }
 
 /* ---------------- 本机身份 ---------------- */
@@ -69,124 +75,88 @@ fn identity_card(ui: &mut Ui, st: &mut State) {
 }
 
 fn id_block(ui: &mut Ui, st: &mut State) {
+    if ui.available_width() >= 500.0 {
+        ui.columns(2, |columns| {
+            local_id(&mut columns[0], st);
+            temporary_password(&mut columns[1], st);
+        });
+    } else {
+        local_id(ui, st);
+        ui.add_space(4.0);
+        temporary_password(ui, st);
+    }
+}
+
+fn local_id(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
-    let w = ui.available_width();
-    let half = (w - 24.0) / 2.0;
-
-    // 两列各占一半，用固定矩形排版，保证左右基线对齐
+    ui.label(
+        egui::RichText::new("本机 ID")
+            .size(theme::FONT_SMALL)
+            .color(pal.text_tertiary),
+    );
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
-        let (lrect, _) = ui.allocate_exact_size(vec2(half, 56.0), Sense::hover());
-        let (rrect, _) = ui.allocate_exact_size(vec2(half, 56.0), Sense::hover());
+        ui.label(
+            egui::RichText::new(widgets::fmt_id(&st.id))
+                .size(theme::FONT_BIG_ID)
+                .family(egui::FontFamily::Name(theme::MONO.into()))
+                .color(pal.text),
+        );
+        ui.add_space(2.0);
+        if icon_button(ui, &pal, Icon::Copy, 24.0, "复制 ID").clicked() {
+            ui.ctx().copy_text(st.id.clone());
+            st.toast("已复制本机 ID");
+        }
+    });
+}
 
-        // 左：本机 ID
-        ui.allocate_new_ui(
-            egui::UiBuilder::new().max_rect(lrect).layout(Layout::top_down(Align::LEFT)),
-            |ui| {
-            ui.label(
-                egui::RichText::new("本机 ID")
-                    .size(theme::FONT_SMALL)
-                    .color(pal.text_tertiary),
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(widgets::fmt_id(&st.id))
-                        .size(theme::FONT_BIG_ID)
-                        .family(egui::FontFamily::Name(theme::MONO.into()))
-                        .color(pal.text),
-                );
-                ui.add_space(2.0);
-                if icon_button(ui, &pal, Icon::Copy, 24.0, "复制 ID").clicked() {
-                    ui.ctx().copy_text(st.id.clone());
-                    st.toast("已复制本机 ID");
-                }
-            });
-        });
-
-        // 右：一次性密码
-        ui.allocate_new_ui(
-            egui::UiBuilder::new().max_rect(rrect).layout(Layout::top_down(Align::LEFT)),
-            |ui| {
-            ui.label(
-                egui::RichText::new("一次性密码 · 10 分钟有效")
-                    .size(theme::FONT_SMALL)
-                    .color(pal.text_tertiary),
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let shown = if st.pwd_visible { st.pwd.clone() } else { "••••••".to_string() };
-                ui.label(
-                    egui::RichText::new(shown)
-                        .size(theme::FONT_BIG_ID)
-                        .family(egui::FontFamily::Name(theme::MONO.into()))
-                        .color(pal.text),
-                );
-                ui.add_space(2.0);
-                let eye_icon = if st.pwd_visible { Icon::Eye } else { Icon::EyeOff };
-                if icon_button(ui, &pal, eye_icon, 24.0, "显示/隐藏").clicked() {
-                    st.pwd_visible = !st.pwd_visible;
-                }
-                if icon_button(ui, &pal, Icon::Copy, 24.0, "复制密码").clicked() {
-                    ui.ctx().copy_text(st.pwd.clone());
-                    st.toast("已复制密码");
-                }
-                if icon_button(ui, &pal, Icon::Refresh, 24.0, "换一个").clicked() {
-                    crate::net_task::rotate_temporary(st);
-                    st.pwd_visible = true;
-                    st.toast("已生成新的一次性密码");
-                }
-            });
-        });
+fn temporary_password(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
+    ui.label(
+        egui::RichText::new("一次性密码 · 10 分钟有效")
+            .size(theme::FONT_SMALL)
+            .color(pal.text_tertiary),
+    );
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let shown = if st.pwd_visible { st.pwd.clone() } else { "••••••".to_string() };
+        ui.label(
+            egui::RichText::new(shown)
+                .size(theme::FONT_BIG_ID)
+                .family(egui::FontFamily::Name(theme::MONO.into()))
+                .color(pal.text),
+        );
+        ui.add_space(2.0);
+        let eye_icon = if st.pwd_visible { Icon::Eye } else { Icon::EyeOff };
+        if icon_button(ui, &pal, eye_icon, 24.0, "显示/隐藏").clicked() {
+            st.pwd_visible = !st.pwd_visible;
+        }
+        if icon_button(ui, &pal, Icon::Copy, 24.0, "复制密码").clicked() {
+            ui.ctx().copy_text(st.pwd.clone());
+            st.toast("已复制密码");
+        }
+        if icon_button(ui, &pal, Icon::Refresh, 24.0, "换一个").clicked() {
+            crate::net_task::rotate_temporary(st);
+            st.pwd_visible = true;
+            st.toast("已生成新的一次性密码");
+        }
     });
 }
 
 fn quick_block(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
-    let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 74.0), Sense::hover());
-    let p = ui.painter();
-
-    let box_rect = Rect::from_min_size(rect.min, vec2(w, 74.0));
-    p.rect_filled(box_rect, CornerRadius::same(8), pal.brand_subtle);
-
-    text(
-        p,
-        pos2(box_rect.left() + 16.0, box_rect.top() + 16.0),
-        Align2::LEFT_TOP,
-        "发送设备 ID 和协助码，协助码可作一次性密码（10 分钟有效）",
-        theme::FONT_SMALL,
-        pal.text_secondary,
-    );
-
-    mono(
-        p,
-        pos2(box_rect.left() + 16.0, box_rect.top() + 42.0),
-        Align2::LEFT_CENTER,
-        st.quick_code.clone(),
-        24.0,
-        pal.brand_text,
-    );
-
-    // 右侧按钮
-    let bw = 76.0;
-    let br = Rect::from_min_size(pos2(box_rect.right() - 16.0 - bw, box_rect.center().y - 15.0), vec2(bw, 30.0));
-    let mut child = ui.new_child(
-        egui::UiBuilder::new().max_rect(br).layout(Layout::top_down(Align::LEFT)),
-    );
-    if button(&mut child, &pal, "复制", BtnKind::Primary, vec2(bw, 30.0)).clicked() {
-        ui.ctx().copy_text(st.quick_code.clone());
-        st.toast("已复制协助码");
-    }
-
-    let rw = 30.0;
-    let rr = Rect::from_min_size(pos2(br.left() - 8.0 - rw, br.top()), vec2(rw, 30.0));
-    let mut child2 = ui.new_child(
-        egui::UiBuilder::new().max_rect(rr).layout(Layout::top_down(Align::LEFT)),
-    );
-    if icon_button(&mut child2, &pal, Icon::Refresh, 30.0, "换一个").clicked() {
-        crate::net_task::rotate_temporary(st);
-        st.toast("已生成新的协助码");
-    }
+    ui.label("发送设备 ID 和协助码，协助码在 10 分钟内有效。");
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(&st.quick_code).monospace().size(24.0).color(pal.brand_text));
+        if icon_button(ui, &pal, Icon::Refresh, 30.0, "换一个").clicked() {
+            crate::net_task::rotate_temporary(st);
+            st.toast("已生成新的协助码");
+        }
+        if button(ui, &pal, "复制", BtnKind::Primary, vec2(76.0, 30.0)).clicked() {
+            ui.ctx().copy_text(st.quick_code.clone());
+            st.toast("已复制协助码");
+        }
+    });
 }
 
 /* ---------------- 连接对方 ---------------- */
@@ -427,13 +397,13 @@ fn connection_heading(ui: &mut Ui, pal: &Palette, title: &str, failed: bool) {
 
 /* ---------------- 最近连接 ---------------- */
 
-fn recent_card(ui: &mut Ui, st: &mut State) {
+pub(super) fn recent_card(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     card_ret(ui, &pal, Margin { left: 16, right: 16, top: 12, bottom: 8 }, |ui| {
         let w = ui.available_width();
         let (head, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
         let p = ui.painter();
-        text(p, pos2(head.left(), head.center().y), Align2::LEFT_CENTER, "最近连接", theme::FONT_CARD_TITLE, pal.text);
+        text(p, pos2(head.left(), head.center().y), Align2::LEFT_CENTER, "最近记录", theme::FONT_CARD_TITLE, pal.text);
 
         // 「全部」入口
         let all = Rect::from_min_size(pos2(head.right() - 30.0, head.top()), vec2(30.0, 20.0));
@@ -453,6 +423,7 @@ fn recent_card(ui: &mut Ui, st: &mut State) {
         ui.add_space(4.0);
 
         let rows: Vec<_> = st.recent.iter().take(3).cloned().collect();
+        if rows.is_empty() { ui.weak("暂无最近记录"); }
         for r in rows {
             let clicked = row(ui, &pal, &r);
             if clicked {
@@ -486,11 +457,12 @@ fn row(ui: &mut Ui, pal: &Palette, r: &crate::app::Recent) -> bool {
 
     // 名称
     let nx = av.right() + 11.0;
-    text(p, pos2(nx, rect.center().y - 8.0), Align2::LEFT_CENTER, &r.name, theme::FONT_CARD_TITLE, pal.text);
+    let body = p.with_clip_rect(Rect::from_min_max(rect.min, pos2(rect.right() - 64.0, rect.bottom())));
+    text(&body, pos2(nx, rect.center().y - 8.0), Align2::LEFT_CENTER, &r.name, theme::FONT_CARD_TITLE, pal.text);
 
     // 第二行 ID · 延迟
-    let sub = format!("{}  ·  {}ms", widgets::fmt_id(&r.id), r.rt);
-    p.text(
+    let sub = format!("{}  ·  {}  ·  {}ms", widgets::fmt_id(&r.id), r.time, r.rt);
+    body.text(
         pos2(nx, rect.center().y + 9.0),
         Align2::LEFT_CENTER,
         sub,
@@ -501,7 +473,7 @@ fn row(ui: &mut Ui, pal: &Palette, r: &crate::app::Recent) -> bool {
     // 右侧：「中继/P2P」标签固定靠右，「离线」摆在它左边
     let tag_col = if r.tag == "P2P" { pal.success } else { pal.warning };
     let tag_bg = if r.tag == "P2P" { pal.success_subtle } else { pal.warn_subtle };
-    let tag_rect = widgets::pill_at(
+    widgets::pill_at(
         p,
         pos2(rect.right() - 10.0, rect.center().y),
         Align2::RIGHT_CENTER,
@@ -510,21 +482,6 @@ fn row(ui: &mut Ui, pal: &Palette, r: &crate::app::Recent) -> bool {
         tag_bg,
         theme::FONT_TINY,
     );
-
-    if !r.online {
-        let g = p.layout_no_wrap(
-            "离线".to_owned(),
-            egui::FontId::new(theme::FONT_TINY, egui::FontFamily::Name(theme::CJK.into())),
-            pal.text_tertiary,
-        );
-        let bw = g.size().x + 12.0;
-        let badge = Rect::from_min_size(
-            pos2(tag_rect.left() - 6.0 - bw, rect.center().y - 9.0),
-            vec2(bw, 18.0),
-        );
-        p.rect_filled(badge, CornerRadius::same(9), pal.bg_subtle);
-        p.galley(badge.min + vec2(6.0, 2.5), g, pal.text_tertiary);
-    }
 
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

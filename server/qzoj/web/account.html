@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>设备清单授权 · 轻舟远程</title>
+  <link rel="stylesheet" href="/account/activate.css">
+  <script src="/account/activate.js" defer></script>
+</head><body>
+  <header>轻舟远程</header>
+  <main>
+    <h1>授权读取设备清单</h1>
+    <p>输入轻舟客户端显示的授权码。批准后，这台客户端可在 24 小时内查看你绑定的设备和在线状态。远控连接仍需单独授权。</p>
+    <form id="authorization">
+      <label for="code">客户端授权码</label>
+      <input id="code" name="user_code" required maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false">
+      <label for="account">轻舟账号</label>
+      <input id="account" name="account" required maxlength="64" autocomplete="username" autocapitalize="none" spellcheck="false">
+      <label for="key">账号登录密钥</label>
+      <input id="key" name="login_key" required type="password" autocomplete="current-password">
+      <div class="actions"><button value="approve" disabled>允许读取设备清单</button><button value="deny" disabled>拒绝</button></div>
+    </form>
+    <p id="result" role="status" aria-live="polite"></p>
+  </main>
+</body></html>

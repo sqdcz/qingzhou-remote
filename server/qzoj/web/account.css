@@ -1,0 +1,17 @@
+:root { color-scheme: light; font: 100%/1.55 system-ui, sans-serif; color: #171b22; background: #f4f6f9; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+header { padding: .8rem max(1rem, calc((100% - 72rem) / 2)); border-bottom: 1px solid #d7dfe8; background: #fff; font-weight: 700; }
+main { width: min(32rem, calc(100% - 2rem)); margin: clamp(1rem, 5vw, 3rem) auto; padding: clamp(1rem, 4vw, 2rem); border: 1px solid #d7dfe8; border-radius: .8rem; background: #fff; }
+h1 { margin: 0; font-size: clamp(1.45rem, 4vw, 1.85rem); }
+p { color: #495769; }
+label { display: block; margin: .9rem 0 .25rem; font-weight: 600; }
+input, button { font: inherit; }
+input { width: 100%; min-width: 0; padding: .55rem .7rem; border: 1px solid #a2afbf; border-radius: .4rem; }
+input[name=user_code] { font-family: ui-monospace, monospace; letter-spacing: .11em; text-transform: uppercase; }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1.4rem; }
+button { min-height: 2.75rem; padding: .45rem .8rem; background: #fff; border: 1px solid #a2afbf; border-radius: .4rem; color: inherit; cursor: pointer; }
+button[value=approve] { color: #fff; border-color: #1f5cdc; background: #1f5cdc; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 3px solid #2c6ef2; outline-offset: 2px; }
+#result:empty { margin: 0; }

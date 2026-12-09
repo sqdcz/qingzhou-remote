@@ -13,6 +13,8 @@
 //! 实现「一个文件两种模式」。配置全部走环境变量，见 [`Config::from_env`]。
 
 pub mod access;
+mod account;
+mod account_tailscale;
 pub mod api;
 mod community;
 pub mod db;
@@ -74,6 +76,13 @@ pub fn make_relay_token(secret: &str, session: SessionId) -> String {
     h.update(session.to_be_bytes());
     h.update(b"relay");
     hex::encode(&h.finalize()[..16])
+}
+
+/// Local operator commands for provisioning self-hosted accounts.
+pub fn account_command(args: &[String]) -> Result<(), String> {
+    let db = db::open(&Config::from_env().db_path, false)?;
+    println!("{}", account::provision(&db, args)?);
+    Ok(())
 }
 
 /// 启动服务端。role 取 all/signal/relay/api。

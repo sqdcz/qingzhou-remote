@@ -151,6 +151,10 @@ class Prefs(ctx: Context, private val videoPeer: String = "") {
         get() = sp.getString("last_peer", "") ?: ""
         set(v) = sp.edit().putString("last_peer", v).apply()
 
+    var recentPeer: String
+        get() = sp.getString("recent_peer", "").orEmpty()
+        set(v) = sp.edit().putString("recent_peer", v).apply()
+
     var lastPwd: String
         get() = sp.getString("last_pwd", "") ?: ""
         set(v) = sp.edit().putString("last_pwd", v).apply()

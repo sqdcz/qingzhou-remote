@@ -1,6 +1,6 @@
 const providers = {
   crossdesk: { name: 'CrossDesk', defaultUrl: 'wss://api.crossdesk.cn:9099', scheme: 'wss:', help: '选择与被控端相同的信令服务器。拖动手柄调整顺序。' },
-  osmium: { name: 'Osmium', defaultUrl: 'https://web.osmiumremote.org', scheme: 'https:', help: '选择官方或自建的 OsmiumWeb 部署，在轻舟中登录并控制。实际中继由所选部署分配。' },
+  osmium: { name: 'Osmium', defaultUrl: 'https://web.osmiumremote.org', scheme: 'https:', help: '在轻舟内打开所选 OsmiumWeb 站点，登录后可查看和控制设备。若只想在系统浏览器查看设备，请从轻舟的账号设备来源页打开服务商账号页。浏览器登录后，设备列表仅在服务商页面显示。' },
 };
 const id = location.hash.slice(1);
 if (!Object.prototype.hasOwnProperty.call(providers, id)) {

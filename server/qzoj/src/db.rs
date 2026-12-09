@@ -34,6 +34,7 @@ pub fn open(path: &Path, signal_wal_normal: bool) -> Result<Db, String> {
     let migration = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     migrate(&migration)?;
+    crate::account::migrate(&migration).map_err(|e| e.to_string())?;
     migration.commit().map_err(|e| e.to_string())?;
     Ok(Arc::new(Mutex::new(conn)))
 }

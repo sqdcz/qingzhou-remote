@@ -122,12 +122,19 @@ impl Session {
                 let asset = ASSETS.iter().find(|(name, _)| req.uri().authority().is_some_and(|host| host.as_str() == "assets")
                     && req.method() == wry::http::Method::GET && *name == path);
                 let mime = match path.rsplit('.').next() { Some("css") => "text/css", Some("html") => "text/html; charset=utf-8", Some("js" | "mjs") => "application/javascript", Some("png") => "image/png", _ => "text/plain; charset=utf-8" };
-                Response::builder().status(if asset.is_some() { 200 } else { 404 }).header("Content-Type", mime)
+                let (status, body) = match asset {
+                    Some((_, packed)) => match miniz_oxide::inflate::decompress_to_vec(packed) {
+                        Ok(bytes) => (200, Cow::Owned(bytes)),
+                        Err(_) => (500, Cow::Borrowed(&[][..])),
+                    },
+                    None => (404, Cow::Borrowed(&[][..])),
+                };
+                Response::builder().status(status).header("Content-Type", mime)
                     .header("Content-Security-Policy", if path.starts_with("/providers/nodes/") {
                         "default-src 'self'; connect-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
                     } else { "object-src 'none'; frame-ancestors 'none'; base-uri 'none'" })
                     .header("X-Content-Type-Options", "nosniff").header("Referrer-Policy", "no-referrer")
-                    .body(Cow::Borrowed(asset.map_or(&[][..], |(_, data)| *data))).unwrap()
+                    .body(body).unwrap()
             }).with_navigation_handler(move |raw| {
                 if key == "crossdesk" && raw == "https://qingzhou.assets/viewer" { let _ = close.send_event(()); return false; }
                 navigation(&key, &raw, &mut selected.borrow_mut())

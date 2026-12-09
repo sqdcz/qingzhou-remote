@@ -31,6 +31,16 @@ def render(host, port, upstream, cert, key):
         proxy_read_timeout 1h;
         proxy_send_timeout 1h;
     }}
+    location ~ ^/account/(?:device/(?:start|token|approve)|activate(?:[.](?:js|css))?|devices|logout|tailscale/devices)$ {{
+        client_max_body_size 8k;
+        proxy_pass http://127.0.0.1:{upstream};
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_cache off;
+        add_header Cache-Control "no-store" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header X-Content-Type-Options nosniff always;
+    }}
     location ~ ^/(viewer/?|viewer[.]html|viewer/vendor/LICENSE|donation[.]png|providers/(?:nodes|crossdesk)/(?:icons/)?[a-zA-Z0-9_.-]+|web/?|web/index[.]html|(?:viewer|host)/(?:vendor/)?[a-zA-Z0-9_.-]+[.](?:mjs|css))$ {{
         proxy_pass http://127.0.0.1:{upstream};
         proxy_set_header Host $http_host;

@@ -43,8 +43,8 @@ impl View {
     pub fn label(&self) -> &'static str {
         match self {
             View::Home => "远程控制",
-            View::Recent => "最近连接",
-            View::Devices => "我的设备",
+            View::Recent => "最近记录",
+            View::Devices => "设备",
             View::Transfer => "文件传输",
             View::Usage => "用量与捐赠",
             View::Settings => "设置",
@@ -192,6 +192,8 @@ pub struct State {
     pub remote_input: String,
     pub toast: Option<(String, Instant)>,
     pub guide_open: bool,
+    #[cfg(windows)]
+    pub account: views::account::AccountPanel,
     pub profiles: crate::profile_ui::Profiles,
     #[cfg(windows)]
     pub stream_launch: Option<(Instant, bool, std::sync::mpsc::Receiver<Result<String,String>>)>,
@@ -430,7 +432,7 @@ impl Default for State {
             usage: crate::store::Usage::default(),
             groups: vec![DeviceGroup {
                 key: "computer",
-                name: "电脑",
+                name: "本机设备",
                 icon: Icon::Monitor,
                 collapsed: false,
                 items: vec![Device {
@@ -447,6 +449,8 @@ impl Default for State {
             remote_input: String::new(),
             toast: None,
             guide_open: true,
+            #[cfg(windows)]
+            account: Default::default(),
             profiles: Default::default(),
             #[cfg(windows)]
             stream_launch: None,
@@ -530,10 +534,6 @@ impl State {
 
     pub fn toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
-    }
-
-    pub fn device_count(&self) -> usize {
-        self.groups.iter().map(|g| g.items.len()).sum()
     }
 
     /// 本机 ID 变化后同步设备列表里的「本机」条目
@@ -1019,18 +1019,29 @@ impl Desktop {
    ========================================================================== */
 
 fn main_shell(ctx: &egui::Context, st: &mut State, pal: &Palette) {
-    egui::SidePanel::left("sidebar")
-        .exact_width(SIDEBAR_W)
-        .resizable(false)
-        .frame(egui::Frame::new().fill(pal.bg_sidebar))
-        .show(ctx, |ui| {
-            sidebar(ui, st);
-        });
+    let compact = ctx.screen_rect().width() < 800.0;
+    if !compact {
+        egui::SidePanel::left("sidebar")
+            .exact_width(SIDEBAR_W)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(pal.bg_sidebar))
+            .show(ctx, |ui| sidebar(ui, st));
+    }
 
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(pal.bg))
         .show(ctx, |ui| {
             titlebar(ui, st);
+            if compact {
+                ui.horizontal_wrapped(|ui| {
+                    for view in [View::Home, View::Devices, View::Recent, View::Transfer, View::Usage, View::Settings] {
+                        if ui.selectable_label(st.view == view, view.label()).clicked() {
+                            st.view = view;
+                        }
+                    }
+                });
+                status_card(ui, pal, st);
+            }
             let pal = st.pal();
             // 侧栏右侧 1px 分隔线：SidePanel 自带的边框太粗，这里自己画
             ui.painter().vline(
@@ -1048,11 +1059,53 @@ fn main_shell(ctx: &egui::Context, st: &mut State, pal: &Palette) {
                 });
             }
             egui::ScrollArea::vertical()
+                .id_salt(st.view.label())
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     content(ui, st);
                 });
         });
+}
+
+#[cfg(test)]
+mod responsive_shell_tests {
+    use super::*;
+
+    #[test]
+    fn devices_and_account_settings_open_at_both_window_sizes() {
+        for size in [vec2(1000.0, 660.0), vec2(520.0, 400.0)] {
+            let ctx = egui::Context::default();
+            fonts::install(&ctx);
+            install_style(&ctx);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut st = State::default();
+            #[cfg(windows)]
+            { st.account = views::account::AccountPanel::from_origin(String::new()); }
+            let mut frame = |events| ctx.run(egui::RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |ctx| { let pal = st.pal(); main_shell(ctx, &mut st, &pal); });
+            let find = |out: &egui::FullOutput, label: &str| {
+                out.shapes.iter().find_map(|item| match &item.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label => {
+                        let rect = item.shape.visual_bounding_rect();
+                        (item.clip_rect.contains(rect.center()) && screen.contains_rect(rect)).then_some(rect.center())
+                    }
+                    _ => None,
+                }).unwrap_or_else(|| panic!("{label} missing at {size:?}"))
+            };
+            for (nav, section) in [("设备", "账号设备"), ("设置", "账号")] {
+                let mut out = frame(vec![]);
+                let pos = find(&out, nav);
+                for pressed in [true, false] {
+                    out = frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+                #[cfg(windows)]
+                find(&out, section);
+            }
+        }
+    }
 }
 
 fn titlebar(ui: &mut Ui, st: &mut State) {
@@ -1182,11 +1235,10 @@ fn sidebar(ui: &mut Ui, st: &mut State) {
     brand(ui, &pal, st);
 
     // 主区导航
-    let main_items = [(View::Home, Icon::Home), (View::Recent, Icon::Clock), (View::Devices, Icon::Devices)];
+    let main_items = [(View::Home, Icon::Home), (View::Devices, Icon::Devices), (View::Recent, Icon::Clock)];
     for (v, icon) in main_items {
         let count = match v {
             View::Recent => Some(st.recent.len()),
-            View::Devices => Some(st.device_count()),
             _ => None,
         };
         nav_item(ui, &pal, st, icon, v.label(), count, st.view == v, v);
@@ -1412,7 +1464,8 @@ fn status_card(ui: &mut Ui, pal: &Palette, st: &mut State) {
 
 fn content(ui: &mut Ui, st: &mut State) {
     let full = ui.available_rect_before_wrap();
-    let w = (full.width() - 56.0).min(theme::CONTENT_MAX_W);
+    let margin = if full.width() < 600.0 { 12.0 } else { 28.0 };
+    let w = (full.width() - margin * 2.0).clamp(1.0, theme::CONTENT_MAX_W);
     let x = full.left() + (full.width() - w) / 2.0;
 
     ui.add_space(24.0);

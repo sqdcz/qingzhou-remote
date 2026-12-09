@@ -13,7 +13,7 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     // 原实现是在 page_head 之后又分配了 30 像素高的一条，按钮就悬在
     // 标题和分组标题中间，看着像错位；这里改成浮动子控件，不占额外高度。
     let page_top = ui.cursor().top();
-    page_head(ui, &pal, "最近连接", "点任意一条即可重新连接");
+    page_head(ui, &pal, "最近记录", "点任意一条即可重新连接");
 
     if st.recent.is_empty() {
         empty_state(ui, &pal, Icon::Clock, "还没有连接记录", "连过一台设备后，这里会留下痕迹");
@@ -134,8 +134,9 @@ fn row(ui: &mut Ui, pal: &Palette, r: &Recent) -> bool {
     );
 
     let nx = av.right() + 12.0;
-    text(p, pos2(nx, rect.center().y - 8.0), Align2::LEFT_CENTER, &r.name, theme::FONT_CARD_TITLE, pal.text);
-    p.text(
+    let body = p.with_clip_rect(Rect::from_min_max(rect.min, pos2(rect.right() - 64.0, rect.bottom())));
+    text(&body, pos2(nx, rect.center().y - 8.0), Align2::LEFT_CENTER, &r.name, theme::FONT_CARD_TITLE, pal.text);
+    body.text(
         pos2(nx, rect.center().y + 9.0),
         Align2::LEFT_CENTER,
         format!("{}  ·  {}  ·  {}ms", widgets::fmt_id(&r.id), r.time, r.rt),

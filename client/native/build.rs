@@ -65,18 +65,22 @@ fn main() {
 
 // Embed the provider pages in portable and installed clients alike.
 fn embed_provider_assets(out: &Path) {
-    fn collect(dir: &Path, root: &Path, rows: &mut Vec<String>) {
+    fn collect(dir: &Path, root: &Path, out: &Path, rows: &mut Vec<String>) {
         println!("cargo:rerun-if-changed={}", dir.display());
         for entry in std::fs::read_dir(dir).expect("read provider resources") {
             let path = entry.unwrap().path();
-            if path.is_dir() { collect(&path, root, rows); continue; }
+            if path.is_dir() { collect(&path, root, out, rows); continue; }
             let name = path.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/");
-            rows.push(format!("(\"/providers/{}\", include_bytes!({:?}) as &[u8]),", name, path.canonicalize().unwrap()));
+            let packed = out.join("provider-assets").join(&name);
+            std::fs::create_dir_all(packed.parent().unwrap()).unwrap();
+            let bytes = std::fs::read(&path).expect("read provider asset");
+            std::fs::write(&packed, miniz_oxide::deflate::compress_to_vec(&bytes, 9)).unwrap();
+            rows.push(format!("(\"/providers/{}\", include_bytes!({:?}) as &[u8]),", name, packed));
         }
     }
     let root = Path::new("../../web/providers");
     let mut rows = Vec::new();
-    for module in ["nodes", "crossdesk"] { collect(&root.join(module), root, &mut rows); }
+    for module in ["nodes", "crossdesk"] { collect(&root.join(module), root, out, &mut rows); }
     rows.sort();
     std::fs::write(out.join("provider_assets.rs"), format!("&[{}]", rows.join("\n"))).unwrap();
 }

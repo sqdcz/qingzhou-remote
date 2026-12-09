@@ -5,7 +5,12 @@
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let role = args.get(1).map(|s| s.as_str()).unwrap_or("all");
-    if let Err(e) = qzoj_server::run(role) {
+    let result = if role == "account" {
+        qzoj_server::account_command(&args[2..])
+    } else {
+        qzoj_server::run(role)
+    };
+    if let Err(e) = result {
         eprintln!("服务端启动失败：{e}");
         std::process::exit(1);
     }

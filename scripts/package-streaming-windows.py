@@ -48,6 +48,12 @@ def verified_file(cache, name, url, expected, fetch):
     return path
 
 
+def add_file(output, path, name):
+    # Stream with the same fixed ZIP timestamp used for engine members.
+    with path.open('rb') as source, output.open(name, 'w') as target:
+        shutil.copyfileobj(source, target)
+
+
 def add_engine(output, archive, provider, exe):
     with ZipFile(archive) as source:
         files = [item for item in source.infolist() if not item.is_dir()]
@@ -87,10 +93,10 @@ def main():
     with tempfile.NamedTemporaryFile(dir=args.output.parent, delete=False) as temp:
         tmp = Path(temp.name)
     try:
-        with ZipFile(tmp, 'w', compression=ZIP_DEFLATED, compresslevel=5) as output:
-            output.write(args.client, 'qingzhou-native.exe')
-            output.write(repo / 'LICENSE', 'LICENSE-Qingzhou')
-            output.write(repo / 'docs' / 'Sunshine与Moonlight.md', '使用说明.md')
+        with ZipFile(tmp, 'w', compression=ZIP_DEFLATED, compresslevel=9) as output:
+            add_file(output, args.client, 'qingzhou-native.exe')
+            add_file(output, repo / 'LICENSE', 'LICENSE-Qingzhou')
+            add_file(output, repo / 'docs' / 'Sunshine与Moonlight.md', '使用说明.md')
             sources = []
             for provider, project, version, name, exe, sha in ENGINES:
                 source_url = f'https://github.com/{project}'
@@ -98,10 +104,11 @@ def main():
                 archive = verified_file(args.engine_cache, name, release_url, sha, args.fetch)
                 add_engine(output, archive, provider, exe)
                 license_name = provider + '-LICENSE.txt'
-                output.write(repo / 'deploy/windows/streaming-licenses' / license_name, 'licenses/' + license_name)
+                add_file(output, repo / 'deploy/windows/streaming-licenses' / license_name, 'licenses/' + license_name)
                 sources.append(f'{provider} {version}\n{release_url}\nSHA-256 {sha}\n'
                                f'Source: git clone --recursive --branch {version} {source_url}.git\n')
-            output.writestr('UPSTREAM-SOURCES.txt', '\n'.join(sources))
+            with output.open('UPSTREAM-SOURCES.txt', 'w') as manifest:
+                manifest.write('\n'.join(sources).encode('utf-8'))
         with ZipFile(tmp) as check:
             bad = check.testzip()
             if bad:

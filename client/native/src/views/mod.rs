@@ -1,5 +1,7 @@
 //! 各页面。
 
+#[cfg(windows)]
+pub mod account;
 pub mod devices;
 pub mod dialog;
 pub mod home;

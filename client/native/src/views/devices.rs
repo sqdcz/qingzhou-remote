@@ -1,15 +1,17 @@
 //! 我的设备：按类型分组，本机固定第一，底部放常用操作。
 
-use egui::{pos2, vec2, Align, Align2, CornerRadius, Layout, Margin, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{pos2, vec2, Align2, CornerRadius, Margin, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::app::{State, View};
 use crate::theme::{self};
 use crate::views::{device_row, page_head, color32_hex};
-use crate::widgets::{self, button, card_ret, draw_icon, text, BtnKind, Icon};
+use crate::widgets::{self, card_ret, draw_icon, text, Icon};
 
 pub fn show(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
-    page_head(ui, &pal, "全部设备", "本机与已保存的设备，点击即可发起连接");
+    page_head(ui, &pal, "设备", "按来源查看设备，选择目标以连接");
+    #[cfg(windows)]
+    super::account::devices(ui, st);
     ui.add_space(2.0);
 
     if st.guide_open {
@@ -21,6 +23,7 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     let mut selected: Option<(String, String)> = None;
     let group_count = st.groups.len();
     for gi in 0..group_count {
+        if st.groups[gi].items.is_empty() { continue; }
         let (name, icon, collapsed, count) = {
             let g = &st.groups[gi];
             (g.name, g.icon, g.collapsed, g.items.len())
@@ -123,75 +126,31 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     }
 
     ui.add_space(2.0);
+    if !st.groups.iter().any(|g| g.key == "lan" && !g.items.is_empty()) {
+        ui.strong("局域网设备");
+        ui.weak("尚未发现局域网设备");
+    }
+    super::home::recent_card(ui, st);
     quick_actions(ui, st);
 }
 
 fn guide(ui: &mut Ui, st: &mut State) {
-    let pal = st.pal();
-    let w = ui.available_width();
-    // 高度按内容算：标题(16) + 说明(14) + 按钮(24) + 上下留白。
-    // 原来是固定 78，而按钮顶在 54、高 24，正好压在底边框上——
-    // 视觉上就是按钮溢出了提示条。
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 88.0), Sense::hover());
-    let p = ui.painter();
-
-    p.rect(rect, CornerRadius::same(9), pal.brand_subtle, Stroke::NONE, StrokeKind::Inside);
-
-    // 左侧信息图标
-    draw_icon(
-        p,
-        Rect::from_min_size(pos2(rect.left() + 14.0, rect.top() + 15.0), Vec2::splat(16.0)),
-        Icon::Info,
-        pal.brand,
-        1.4,
-    );
-
-    text(
-        p,
-        pos2(rect.left() + 38.0, rect.top() + 16.0),
-        Align2::LEFT_TOP,
-        "添加你的其他设备",
-        theme::FONT_CARD_TITLE,
-        pal.text,
-    );
-    text(
-        p,
-        pos2(rect.left() + 38.0, rect.top() + 34.0),
-        Align2::LEFT_TOP,
-        "在其他设备安装轻舟远程后，即可开始远程办公、跨设备协作。同一账号下的设备会自动出现在这里。",
-        theme::FONT_SMALL,
-        pal.text_secondary,
-    );
-
-    // 「如何添加设备」按钮
-    let br = Rect::from_min_size(pos2(rect.left() + 38.0, rect.top() + 54.0), vec2(104.0, 24.0));
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br).layout(Layout::top_down(Align::LEFT)));
-    if button(&mut child, &pal, "如何添加设备", BtnKind::Ghost, vec2(104.0, 24.0)).clicked() {
-        st.toast("在另一台设备安装轻舟远程，输入本机 ID 即可连上");
-    }
-
-    // 关闭
-    let xr = Rect::from_min_size(pos2(rect.right() - 28.0, rect.top() + 10.0), Vec2::splat(18.0));
-    let xresp = ui.interact(xr, ui.id().with("guide-close"), Sense::click());
-    draw_icon(
-        ui.painter(),
-        Rect::from_center_size(xr.center(), Vec2::splat(13.0)),
-        Icon::Close,
-        if xresp.hovered() { pal.text } else { pal.text_tertiary },
-        1.4,
-    );
-    if xresp.clicked() {
-        st.guide_open = false;
-    }
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("如何添加设备").clicked() {
+            st.toast("在另一台设备安装轻舟远程，输入对方设备 ID 即可发起连接");
+        }
+        if ui.small_button("关闭提示").clicked() { st.guide_open = false; }
+    });
 }
 
 fn quick_actions(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     let w = ui.available_width();
     let gap = 10.0;
-    let cw = (w - gap * 2.0) / 3.0;
+    let stacked = w < 480.0;
+    let cw = if stacked { w } else { (w - gap * 2.0) / 3.0 };
 
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 64.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(w, if stacked { 212.0 } else { 64.0 }), Sense::hover());
     let items = [
         (Icon::Plus, "发起连接", "输入 ID 直接连"),
         (Icon::Lock, "临时协助", "给一个短码即可"),
@@ -199,7 +158,8 @@ fn quick_actions(ui: &mut Ui, st: &mut State) {
     ];
 
     for (i, (icon, title, sub)) in items.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(rect.left() + i as f32 * (cw + gap), rect.top()), vec2(cw, 64.0));
+        let offset = if stacked { vec2(0.0, i as f32 * 74.0) } else { vec2(i as f32 * (cw + gap), 0.0) };
+        let r = Rect::from_min_size(rect.min + offset, vec2(cw, 64.0));
         let resp = ui.interact(r, ui.id().with(("qa", i)), Sense::click());
         let p = ui.painter();
         p.rect(

@@ -2622,13 +2622,14 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qingzhou-native"
-version = "1.0.1-beta.12"
+version = "1.0.1-beta.13"
 dependencies = [
  "eframe",
  "egui",
  "hex",
  "image",
  "log",
+ "miniz_oxide 0.8.9",
  "openh264",
  "openh264-sys2",
  "qrcode",
@@ -2639,7 +2640,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "ureq",
  "url",
+ "webbrowser",
  "webview2-com",
  "windows-core 0.60.1",
  "windows-sys 0.59.0",

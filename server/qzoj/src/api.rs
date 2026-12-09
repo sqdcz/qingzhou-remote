@@ -78,26 +78,17 @@ struct Req {
 }
 
 async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result<(), String> {
-    // 白名单在最前面拦：连登录页都不给。放在路由里拦的话，静态资源已经吐出去了，
-    // 端口扫描还是能看出"这里有个管理后台"。
-    let raw_list = crate::access::whitelist_raw(&ctx.db);
-    if !crate::access::allow_admin(&raw_list, _peer.ip()) {
-        log::warn(&format!("后台访问被白名单拒绝：{}", _peer.ip()));
-        let body = serde_json::to_vec(&serde_json::json!({
-            "error": "此 IP 不在管理后台白名单内"
-        }))
-        .unwrap_or_default();
-        let _ = respond(&mut sock, 403, "application/json; charset=utf-8", &body).await;
-        return Ok(());
-    }
 
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
 
     // 读到头部结束
     let head_end;
+    let header_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        let n = sock.read(&mut chunk).await.map_err(|e| e.to_string())?;
+        let n = tokio::time::timeout_at(header_deadline, sock.read(&mut chunk))
+            .await.map_err(|_| "HTTP header timeout".to_string())?
+            .map_err(|e| e.to_string())?;
         if n == 0 {
             return Ok(());
         }
@@ -121,6 +112,14 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/");
     let (path, query) = split_query(target);
+    let account_path = path.starts_with("/account/");
+    // Credentials reach this HTTP listener through a same-host TLS proxy or local client.
+    if account_path && !_peer.ip().is_loopback() {
+        return respond(&mut sock, 403, "application/json", br#"{"error":"local_gateway_required"}"#).await;
+    }
+    if !account_path && !crate::access::allow_admin(&crate::access::whitelist_raw(&ctx.db), _peer.ip()) {
+        return respond(&mut sock, 403, "application/json; charset=utf-8", br#"{"error":"forbidden"}"#).await;
+    }
 
     if method == "GET" {
         if path == "/donation.png" {
@@ -136,6 +135,7 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
 
     let mut content_len = 0usize;
     let mut auth = String::new();
+    let mut json_content = false;
     for line in lines {
         // 只把**头部字段名**小写化，值必须原样保留。
         // 之前整行 to_ascii_lowercase，导致 "Bearer admin" 变成 "bearer admin"，
@@ -145,6 +145,7 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
         match name.trim().to_ascii_lowercase().as_str() {
             "content-length" => content_len = value.parse().unwrap_or(0),
             "authorization" => auth = value.to_string(),
+            "content-type" => json_content = value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json"),
             _ => {}
         }
     }
@@ -166,6 +167,32 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
             return ws::relay_bridge(sock, leftover, SocketAddr::new(ctx.bridge_ip, ctx.relay_port), &ctx.relay_secret, &ctx.db).await;
         }
         return ws::signal_bridge(sock, leftover, SocketAddr::new(ctx.bridge_ip, ctx.signal_port)).await;
+    }
+
+    if account_path {
+        use crate::account;
+        if let Some((mime, bytes)) = account::asset(&method, &path) {
+            return respond_with_headers(&mut sock, 200, mime, bytes, account::HEADERS).await;
+        }
+        if content_len > 4096 || (method == "POST" && !json_content) {
+            return respond(&mut sock, 400, "application/json", br#"{"error":"invalid_request"}"#).await;
+        }
+        let mut body = raw[head_end..].to_vec();
+        body.truncate(content_len);
+        let received = body.len();
+        body.resize(content_len, 0);
+        tokio::time::timeout(std::time::Duration::from_secs(5), sock.read_exact(&mut body[received..]))
+            .await.map_err(|_| "Account request body timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+        let (status, value) = if method == "GET" && path == "/account/tailscale/devices" {
+            match account::identity(&ctx.db, &auth) {
+                Ok(owner) => crate::account_tailscale::devices(&owner).await,
+                Err(error) => error,
+            }
+        } else {
+            account::route(&ctx.db, &method, &path, &auth, &body, _peer.ip())
+        };
+        return respond_with_headers(&mut sock, status, "application/json", value.to_string().as_bytes(), account::HEADERS).await;
     }
 
     // 读 body
@@ -222,6 +249,7 @@ fn viewer_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
             include_bytes!("../../../web/viewer.html"),
         ),
         "/viewer/viewer.css" => ("text/css; charset=utf-8", include_bytes!("../../../web/viewer/viewer.css")),
+        "/viewer/account.mjs" => (JS, include_bytes!("../../../web/viewer/account.mjs")),
         "/viewer/main.mjs" => (JS, include_bytes!("../../../web/viewer/main.mjs")),
         "/viewer/session.mjs" => (JS, include_bytes!("../../../web/viewer/session.mjs")),
         "/viewer/protocol.mjs" => (JS, include_bytes!("../../../web/viewer/protocol.mjs")),
@@ -505,6 +533,10 @@ async fn respond_with_headers(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "OK",
     };
     let head = format!(

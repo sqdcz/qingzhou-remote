@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -128,6 +129,8 @@ fun QingzhouApp(invitation: String?, clearInvitation: () -> Unit) {
 private fun Root(invitation: String?, clearInvitation: () -> Unit) {
     val ctx = LocalContext.current
     val prefs = remember { Prefs(ctx) }
+    val directory = remember { AccountDirectory(ctx.applicationContext) }
+    DirectoryEffects(directory)
     val engine = Engine.instance
     val snack = remember { SnackbarHostState() }
     // Snackbar 是 suspend 的，按钮回调里要经 scope 调用
@@ -195,6 +198,7 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
                 is Event.Connected -> {
                     val target = engine.connectionTarget
                     if (target.isNotBlank()) withContext(Dispatchers.IO) {
+                        prefs.recentPeer = target
                         val snapshot = com.qingzhou.remote.core.NativeBridge.nativeRouteDiagnostics(engine.handle())
                         val route = runCatching { org.json.JSONObject(snapshot).getJSONArray("history").getJSONObject(0) }.getOrNull()
                         if (route != null) Prefs(ctx, target).lastRoute = route.toString()
@@ -284,11 +288,12 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
                 ConnectionProgress(peer, progress.stages, progress.failure, progress.cancelling,
                     onLeave = progress::leave, onRetry = { progress.connect(peer.trim(), pwd) })
             } else if (showSettings) {
-                SettingsScreen(prefs, nodePlan, activeServer.takeIf { online }.orEmpty(),
+                SettingsScreen(directory, prefs, nodePlan, activeServer.takeIf { online }.orEmpty(),
                     onClose = { clearInvitation(); showSettings = false }, onApply = ::applyPlan,
                     invitation = invitation, clearInvitation = clearInvitation)
             } else {
                 HomeScreen(
+                    directory = directory,
                     deviceId = prefs.deviceId,
                     online = online,
                     lanDevices = lanDevices,
@@ -327,6 +332,7 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
 
 @Composable
 private fun HomeScreen(
+    directory: AccountDirectory,
     deviceId: String,
     online: Boolean,
     lanDevices: List<Event.LanDevice>,
@@ -343,13 +349,19 @@ private fun HomeScreen(
     val clip = LocalClipboardManager.current
     val ctx = LocalContext.current
     val prefs = remember { Prefs(ctx) }
-    val recent = remember { prefs.lastPeer }
+    val recent = remember { prefs.recentPeer }
+    val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    fun fillTarget(value: String) {
+        onPeerChange(value)
+        scope.launch { scroll.animateScrollTo(0) }
+    }
     val surface = MaterialTheme.colorScheme.surface
 
     Column(
         Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scroll)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -358,10 +370,10 @@ private fun HomeScreen(
             Modifier.fillMaxWidth().padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("轻舟远程", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.width(8.dp))
-            StatusChip(online, server.isBlank())
-            Spacer(Modifier.weight(1f))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("轻舟远程", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                StatusChip(online, server.isBlank())
+            }
             IconButton(onClick = onOpenSettings) {
                 Icon(Icons.Default.Settings, contentDescription = "设置", tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -422,7 +434,7 @@ private fun HomeScreen(
                 Button(
                     onClick = onConnect,
                     enabled = connecting == null && (peer.matches(Regex("[0-9]{9}")) || serverEndpoint(peer, requirePort = true) != null),
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Brand),
                 ) {
@@ -438,52 +450,19 @@ private fun HomeScreen(
             } }) { Text("打开本机 Moonlight") }
         }
 
-        // ── 最近连接：一条就够，省得每次重新输 ──────────────────────
-        if (recent.isNotBlank() && recent != peer) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = surface),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.clickable {
-                    onPeerChange(recent)
-                },
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Default.History, contentDescription = null, tint = Color(0xFF9AA0AC), modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("上次连接", fontSize = 11.sp, color = Color(0xFF8A90A0))
-                        Text(recent, fontSize = 14.sp, fontFamily = FontFamily.Monospace)
-                    }
-                    Text("填入", fontSize = 12.sp, color = Brand)
-                }
+        AccountDevices(directory, onOpenSettings, ::fillTarget)
+        DeviceCard("局域网设备") {
+            if (lanDevices.isEmpty()) Text("尚未发现局域网设备。")
+            lanDevices.forEach { device ->
+                Text(device.name.ifBlank { device.addr })
+                Text(listOf(device.platform, device.addr).filter(String::isNotBlank).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { fillTarget(device.addr) }) { Text("填入地址") }
             }
         }
-
-        // 局域网自动发现：信令服务器不在线时，这里仍会出现可直连设备。
-        if (lanDevices.isNotEmpty()) {
-            Text("局域网设备", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = 4.dp))
-            lanDevices.forEach { d ->
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = surface),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth().clickable {
-                        onPeerChange(d.addr)
-                    },
-                ) {
-                    Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Star, contentDescription = null, tint = Brand, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(d.name, fontSize = 14.sp)
-                            Text("${d.platform} · ${d.addr}", fontSize = 11.sp, color = Color(0xFF8A90A0))
-                        }
-                        Text("填入", fontSize = 12.sp, color = Brand)
-                    }
-                }
+        DeviceCard("最近记录") {
+            if (recent.isBlank()) Text("暂无连接记录。") else {
+                Text(recent)
+                TextButton(onClick = { fillTarget(recent) }) { Text("填入设备") }
             }
         }
 

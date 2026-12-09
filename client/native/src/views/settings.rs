@@ -17,6 +17,13 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     page_head(ui, &pal, "设置", "本机偏好与安全选项");
     ui.add_space(2.0);
 
+    #[cfg(windows)]
+    {
+        section_title(ui, &pal, "账号");
+        card_ret(ui, &pal, Margin::same(16), |ui| super::account::settings(ui, st));
+        ui.add_space(14.0);
+    }
+
     section_title(ui, &pal, "启动");
     startup(ui, st);
     ui.add_space(14.0);
@@ -87,6 +94,12 @@ fn section_title(ui: &mut Ui, pal: &Palette, s: &str) {
 /// 一行设置项：左标题+说明，右控件。返回这一行的高度。
 fn row(ui: &mut Ui, pal: &Palette, title: &str, desc: &str, right: impl FnOnce(&mut Ui)) {
     let w = ui.available_width();
+    if w < 460.0 {
+        ui.label(egui::RichText::new(title).strong().color(pal.text));
+        if !desc.is_empty() { ui.small(desc); }
+        ui.horizontal_wrapped(right);
+        return;
+    }
     let h = if desc.is_empty() { 44.0 } else { 52.0 };
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
 
@@ -359,13 +372,10 @@ fn forward_group(ui: &mut Ui, st: &mut State) {
                  theme::FONT_SMALL,
                  if n == 0 { pal.text_tertiary } else { pal.success });
         }
-        let (desc, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
-        text(ui.painter(), pos2(desc.left(), desc.center().y), Align2::LEFT_CENTER,
-             "把对方机器上的服务搬到本机：本机 127.0.0.1:端口 → 对方 主机:端口。只接受 IP，会话断开即失效",
-             theme::FONT_SMALL, pal.text_tertiary);
+        ui.add(egui::Label::new(egui::RichText::new("将对方服务转发到本机 127.0.0.1 端口。对方地址仅支持 IP，会话断开后转发结束。").size(theme::FONT_SMALL).color(pal.text_tertiary)).wrap());
         ui.add_space(6.0);
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             // 关键：TextEdit 的 desired_width 只算文本框本身，不含内边距（左右各 10），
             // 而 horizontal 还会自动插入 item_spacing。原来按 add_w + gap*2 + l_w 直接
             // 相减，两处都没算进去，加起来正好超出卡片 30 多像素——「添加」按钮被挤到

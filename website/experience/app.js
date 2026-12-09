@@ -59,45 +59,8 @@ const state = {
     forceRelay: false,
     fullscreen: true,
   },
-  recent: [
-    { id: "501203239", name: "cubebox", rt: "18ms", time: "刚刚", online: true, tag: "P2P" },
-    { id: "732118094", name: "办公室台式机", rt: "42ms", time: "2 小时前", online: true, tag: "P2P" },
-    { id: "204881336", name: "家里的 Mac mini", rt: "67ms", time: "昨天", online: false, tag: "中继" },
-    { id: "913476520", name: "测试机 · Ubuntu", rt: "12ms", time: "3 天前", online: true, tag: "P2P" },
-  ],
-  // 按设备类型分组：本机固定排第一
-  deviceGroups: [
-    {
-      key: "computer",
-      name: "电脑",
-      type: "pc",
-      collapsed: false,
-      items: [
-        { id: "169913983", name: "computer-Ultra", self: true, online: true, platform: "这台设备" },
-        { id: "501203239", name: "cubebox", rt: "18ms", online: true, tag: "P2P", platform: "Linux" },
-        { id: "732118094", name: "办公室台式机", rt: "42ms", online: true, tag: "P2P", platform: "Windows 11" },
-        { id: "204881336", name: "Mac mini", rt: "67ms", online: false, platform: "macOS 15" },
-        { id: "913476520", name: "测试机 · Ubuntu", rt: "12ms", online: true, tag: "P2P", platform: "Ubuntu 24.04" },
-      ],
-    },
-    {
-      key: "mobile",
-      name: "手机/平板",
-      type: "phone",
-      collapsed: false,
-      items: [
-        { id: "881790234", name: "OPPO Find X7", online: true, platform: "Android 15" },
-        { id: "673451209", name: "iPad Air", online: false, platform: "iPadOS 18" },
-      ],
-    },
-    {
-      key: "tv",
-      name: "电视",
-      type: "tv",
-      collapsed: false,
-      items: [{ id: "556677889", name: "客厅电视", online: false, platform: "Android TV" }],
-    },
-  ],
+  recent: [],
+  deviceGroups: [],
   session: null,
 };
 
@@ -365,7 +328,7 @@ const connectBtn = $("#connectBtn");
 
 remoteInput.addEventListener("input", () => {
   const v = remoteInput.value.replace(/\s/g, "");
-  connectBtn.disabled = v.length < 6;
+  connectBtn.disabled = !/^(?:[0-9]{6,12}|[A-Z0-9]{4}-[A-Z0-9]{4})$/.test(v);
 });
 
 remoteInput.addEventListener("keydown", (e) => {
@@ -374,7 +337,7 @@ remoteInput.addEventListener("keydown", (e) => {
 
 connectBtn.addEventListener("click", () => {
   const id = remoteInput.value.replace(/\s/g, "");
-  const known = state.recent.find((r) => r.id === id) || state.devices.find((d) => d.id === id);
+  const known = state.recent.find((r) => r.id === id);
   openPwdDialog(id, known ? known.name : id);
 });
 
@@ -683,8 +646,7 @@ if (guideClose) {
     if (localStorage.getItem("rd-guide-dismissed") === "1") $("#guideBar").style.display = "none";
   } catch {}
 }
-const howToAdd = $("#howToAdd");
-if (howToAdd) howToAdd.addEventListener("click", () => toast("在另一台设备安装轻舟远程，用同一账号登录即可"));
+
 
 /* 常用操作里的"临时协助"要顺带切到协助模式 */
 $$("[data-switch-quick]").forEach((btn) => {

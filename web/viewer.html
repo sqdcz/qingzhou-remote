@@ -7,6 +7,7 @@
   <title>轻舟远程 · 网页主控</title>
   <link rel="stylesheet" href="/viewer/viewer.css">
   <script type="module" src="/viewer/main.mjs"></script>
+  <script type="module" src="/viewer/account.mjs"></script>
 </head>
 <body>
   <header class="masthead">
@@ -29,6 +30,21 @@
           <input id="password" type="password" maxlength="256" autocomplete="off" required>
           <button id="connect" class="primary" type="submit" disabled>请求连接</button>
         </form>
+        <details id="account-panel" class="account-panel" hidden>
+          <summary>账号设备</summary>
+          <p id="account-status" role="status">登录后可查看自己已绑定的设备。</p>
+          <div id="account-approval" hidden>
+            <p>在授权页输入此验证码</p><code id="account-code"></code>
+            <a href="/account/activate" target="_blank" rel="noopener noreferrer">打开授权页 ↗</a>
+          </div>
+          <ul id="account-devices"></ul>
+          <div id="account-tailscale" hidden>
+            <h3>Tailscale 设备（只读）</h3>
+            <p id="tailscale-status" role="status"></p>
+            <ul id="tailscale-devices"></ul>
+          </div>
+          <div class="actions"><button id="account-login" type="button">登录账号</button><button id="account-refresh" type="button" hidden>刷新列表</button><button id="account-exit" type="button" hidden>退出账号</button></div>
+        </details>
         <a class="alternate" href="/providers/nodes/index.html#crossdesk">连接 CrossDesk 设备</a>
         <a class="alternate" href="https://rustdesk.com/web/" target="_blank" rel="noopener noreferrer">使用 RustDesk 设备 ID ↗</a>
         <details class="external-client"><summary>使用 Osmium 设备</summary>

@@ -5,6 +5,8 @@
 // Windows 双击运行时不弹黑色命令行窗口
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod account_client;
 mod app;
 mod autostart;
 mod clipboard;
@@ -219,7 +221,7 @@ fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 660.0])
-            .with_min_inner_size([860.0, 600.0])
+            .with_min_inner_size([520.0, 400.0])
             .with_title("轻舟远程")
             // 自绘标题栏：去掉系统装饰，靠 StartDrag 拖动
             .with_decorations(false)

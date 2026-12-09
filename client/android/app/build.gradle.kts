@@ -12,8 +12,8 @@ android {
         applicationId = "com.qingzhou.remote"
         minSdk = 26
         targetSdk = 34
-        versionCode = 13
-        versionName = "1.0.1-beta.12"
+        versionCode = 14
+        versionName = "1.0.1-beta.13"
 
         ndk {
             // 覆盖真机：ARMv8 主流、ARMv7 老机；x86_64 供模拟器
@@ -46,7 +46,8 @@ android {
     }
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            // Package all ABI libraries compressed. Android extracts the selected ABI at install.
+            useLegacyPackaging = true
         }
     }
     // 把 Rust 编出来的 .so 直接收进来，不需要手工拷贝
@@ -61,12 +62,10 @@ dependencies {
     implementation("com.google.zxing:core:3.4.1")
     testImplementation("junit:junit:4.13.2")
     implementation("androidx.compose.ui:ui")
-    implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
-    debugImplementation("androidx.compose.ui:ui-tooling")
 }

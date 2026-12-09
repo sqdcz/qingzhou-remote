@@ -50,6 +50,7 @@ test('provider nodes follow the drag, retain order on reload and navigate to the
     assert.equal(params.getAll('server').length,2); assert.match(params.get('server'), /fixture/);
     assert.equal(params.get('mode'),'parallel');
     await page.goto(url + '#osmium');
+    assert.match(await page.locator('#help').innerText(), /浏览器登录后，设备列表仅在服务商页面显示/);
     await page.locator('#address').fill('https://user:secret@fixture.invalid/'); await page.locator('#add button').click();
     assert.equal(await labels.count(),1);
     await page.locator('#address').fill('https://osmium.fixture.invalid/'); await page.locator('#add button').click();
