@@ -6,7 +6,10 @@ const email = document.querySelector('#email');
 const code = document.querySelector('#code');
 const status = document.querySelector('#account-status');
 const logout = document.querySelector('#logout');
-const scope = 'devices:read';
+const scope = 'devices:read account:name';
+const nickname = document.querySelector('#nickname');
+const nameForm = document.querySelector('#edit-name');
+let nameLoadedFor;
 let grant;
 let sentTo;
 let verified = false;
@@ -28,7 +31,30 @@ function render(active) {
   document.querySelector('#sign-in').hidden = Boolean(active);
   document.querySelector('#signed-in').hidden = !active;
   document.querySelector('#identity').textContent = active?.email ?? '';
+  nameLoadedFor = undefined;
+  nameForm.hidden = true;
+  displayName('');
   document.querySelector('#device-list').replaceChildren();
+}
+
+function displayName(name) {
+  document.querySelector('#display-name').textContent = name || '我的账号';
+  document.querySelector('#avatar').textContent = [...name][0] || '轻';
+  nickname.value = name;
+}
+
+async function loadName(active) {
+  try {
+    const result = await request('name', null, active.token);
+    if (session()?.token !== active.token) return;
+    nameLoadedFor = active.token;
+    displayName(result.display_name);
+    nameForm.hidden = false;
+  } catch (error) {
+    if (session()?.token === active.token && error.status === 403) {
+      status.textContent = '重新登录后可设置昵称。';
+    }
+  }
 }
 
 async function devices(active) {
@@ -70,6 +96,7 @@ async function perform(action) {
       invalid_email_code: '验证码无效、已过期或尝试次数过多。',
       invalid_grant: '请重新发送验证码。',
       mail_unavailable: '暂时无法发送邮件，请稍后再试。',
+      invalid_name: '昵称最多 24 个字符，不能包含换行或控制字符。',
       invalid_email: '请输入有效的邮箱地址。',
     };
     status.textContent = errors[error.message] || '操作未完成，请稍后重试。';
@@ -121,7 +148,7 @@ verifyForm.addEventListener('submit', event => {
     sendForm.reset();
     verifyForm.hidden = true;
     render(active);
-    await devices(active);
+    await Promise.all([devices(active), loadName(active)]);
   });
 });
 
@@ -140,4 +167,16 @@ logout.addEventListener('click', () => {
 const active = session();
 render(active);
 for (const button of document.querySelectorAll('form button')) button.disabled = false;
-if (active) void devices(active);
+nameForm.addEventListener('submit', event => {
+  event.preventDefault();
+  const token = session()?.token;
+  if (!token || token !== nameLoadedFor) return;
+  void perform(async () => {
+    const name = nickname.value.trim();
+    if ([...name].length > 24) throw new Error('invalid_name');
+    const result = await request('name', { display_name: name }, token);
+    displayName(result.display_name);
+    status.textContent = '昵称已保存。';
+  });
+});
+if (active) void Promise.all([devices(active), loadName(active)]);

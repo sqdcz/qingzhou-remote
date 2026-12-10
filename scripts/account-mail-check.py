@@ -74,7 +74,7 @@ def main(executable):
             assert b'type="email"' in page
             assert request(port, '/api/mail/status')[0] == 401
             assert request(port, '/api/mail/status', token=admin) == (200, {'configured': True})
-            scope = 'devices:read profiles:sync'
+            scope = 'devices:read account:name'
             status, grant = request(port, '/account/device/start', {'scope': scope})
             assert status == 200
             fields = {'email': address, 'user_code': grant['user_code'], 'scope': scope}
@@ -93,6 +93,12 @@ def main(executable):
             assert status == 200 and session['scope'] == scope
             token = session['access_token']
             assert request(port, '/account/devices', token=token)[1]['devices'] == []
+            assert request(port, '/account/name')[0] == 401
+            assert request(port, '/account/name', token=token) == (200, {'display_name': ''})
+            assert request(port, '/account/name', {'display_name': 'N' * 25}, token)[0] == 400
+            assert request(port, '/account/name', {'display_name': '  Example  '}, token) == (200, {'display_name': 'Example'})
+            assert request(port, '/account/name', token=token) == (200, {'display_name': 'Example'})
+            assert request(port, '/account/profile', token=token)[0] == 403
             notice = {'account': address, 'subject': 'Test notice', 'text': 'Line one.\nLine two.'}
             send = '/api/mail/send'
             assert request(port, send, notice, token)[0] == 401

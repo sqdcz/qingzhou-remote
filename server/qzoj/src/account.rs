@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 
 const READ_SCOPE: &str = "devices:read";
+const SITE_SCOPE: &str = "devices:read account:name";
 const SYNC_SCOPE: &str = "devices:read profiles:sync";
 const SESSION_LIFETIME: i64 = 86_400;
 const MAX_ACTIVE_SESSIONS: i64 = 32;
@@ -104,7 +105,10 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     }
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS qz_session_id ON qz_read_sessions(id);
-         CREATE INDEX IF NOT EXISTS qz_session_owner ON qz_read_sessions(owner,expires);",
+         CREATE INDEX IF NOT EXISTS qz_session_owner ON qz_read_sessions(owner,expires);
+         CREATE TABLE IF NOT EXISTS qz_display_names (
+             owner TEXT PRIMARY KEY REFERENCES qz_accounts(name) ON DELETE CASCADE,
+             display_name TEXT NOT NULL);",
     )?;
     credentials::migrate(conn)?;
     email::migrate(conn)?;
@@ -229,6 +233,7 @@ fn scope(value: Option<&Value>, default: &'static str) -> Result<&'static str, R
     match value {
         None => Ok(default),
         Some(value) if value.as_str() == Some(READ_SCOPE) => Ok(READ_SCOPE),
+        Some(value) if value.as_str() == Some(SITE_SCOPE) => Ok(SITE_SCOPE),
         Some(value) if value.as_str() == Some(SYNC_SCOPE) => Ok(SYNC_SCOPE),
         _ => Err(error(400, "invalid_scope")),
     }
@@ -364,6 +369,28 @@ pub(crate) fn route(
                     200,
                     json!({"account":owner,"access_token":token,"expires_in":SESSION_LIFETIME,"scope":scope,"token_type":"Bearer"}),
                 ))
+            }
+            ("GET" | "POST", "/account/name") => {
+                let session = authenticated(&conn, auth)?;
+                if session.scope != SITE_SCOPE {
+                    return Err(error(403, "insufficient_scope"));
+                }
+                let name = if method == "POST" {
+                    let name = field(&data, "display_name")?.trim();
+                    if name.chars().count() > 24 || name.chars().any(char::is_control) {
+                        return Err(error(400, "invalid_name"));
+                    }
+                    conn.execute(
+                        "INSERT INTO qz_display_names(owner,display_name) VALUES(?1,?2)
+                         ON CONFLICT(owner) DO UPDATE SET display_name=excluded.display_name",
+                        params![session.owner, name],
+                    ).map_err(internal)?;
+                    name.to_owned()
+                } else {
+                    conn.query_row("SELECT display_name FROM qz_display_names WHERE owner=?1", [&session.owner], |row| row.get(0))
+                        .optional().map_err(internal)?.unwrap_or_default()
+                };
+                Ok((200, json!({"display_name":name})))
             }
             ("GET", "/account/devices") => {
                 let owner = authenticated(&conn, auth)?.owner;

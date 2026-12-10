@@ -11,7 +11,14 @@
 </head>
 <body>
   <header><a class="brand" href="/">轻舟远程</a><a href="/">返回首页</a></header>
-  <main class="site-account">
+  <main class="account-layout">
+    <aside class="account-intro">
+      <p class="account-kind">轻舟远程</p>
+      <h2>换台电脑，设备还在</h2>
+      <p>登录后查看已绑定的设备和在线状态。</p>
+      <a href="/viewer">已有设备 ID？打开网页主控 →</a>
+    </aside>
+    <div class="site-account">
     <section id="sign-in">
       <h1>登录 / 注册</h1>
       <p>用邮箱验证码登录。首次验证会创建一个轻舟账号。</p>
@@ -27,13 +34,21 @@
       </form>
     </section>
     <section id="signed-in" hidden>
-      <h1>我的账号</h1>
-      <p id="identity"></p>
+      <div class="account-identity">
+        <span class="account-avatar" aria-hidden="true" id="avatar">轻</span>
+        <div><h1 id="display-name">我的账号</h1><p id="identity"></p></div>
+      </div>
+      <form id="edit-name" hidden>
+        <label for="nickname">昵称（选填）</label>
+        <input id="nickname" autocomplete="nickname" maxlength="48" placeholder="最多 24 个字符">
+        <button type="submit">保存昵称</button>
+      </form>
       <h2>已绑定设备</h2>
       <ul id="device-list"></ul>
       <div class="account-actions"><a href="/viewer">打开网页主控</a><button type="button" id="logout">退出登录</button></div>
     </section>
     <p id="account-status" role="status" aria-live="polite"></p>
+    </div>
   </main>
 </body>
 </html>

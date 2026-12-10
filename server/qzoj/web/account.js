@@ -77,6 +77,7 @@ if (!window.isSecureContext) {
       const { scope } = await post('/account/device/scope', { user_code });
       const labels = new Map([
         ['devices:read', '读取此账号显式绑定的设备及在线状态。'],
+        ['devices:read account:name', '读取此账号的设备及在线状态，并编辑昵称。'],
         ['devices:read profiles:sync', '读取此账号显式绑定的设备及在线状态，读取和更新节点配置，以及查看和撤销登录会话。']
       ]);
       if (!labels.has(scope)) throw new Error();
