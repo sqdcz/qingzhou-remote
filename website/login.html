@@ -18,12 +18,12 @@
       <form id="send-code">
         <label for="email">邮箱地址</label>
         <input id="email" type="email" autocomplete="email" maxlength="254" required>
-        <button type="submit">发送验证码</button>
+        <button type="submit" disabled>发送验证码</button>
       </form>
       <form id="verify-code" hidden>
         <label for="code">邮件中的六位验证码</label>
         <input id="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
-        <button type="submit">验证并登录</button>
+        <button type="submit" disabled>验证并登录</button>
       </form>
     </section>
     <section id="signed-in" hidden>

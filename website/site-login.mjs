@@ -139,4 +139,5 @@ logout.addEventListener('click', () => {
 
 const active = session();
 render(active);
+for (const button of document.querySelectorAll('form button')) button.disabled = false;
 if (active) void devices(active);
