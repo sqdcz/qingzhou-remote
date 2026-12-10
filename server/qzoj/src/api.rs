@@ -48,6 +48,7 @@ pub async fn run(cfg: Config, db: Db) -> Result<(), String> {
         relay_secret: cfg.secret,
         account_registration: std::env::var("QZOJ_ACCOUNT_REGISTRATION").as_deref() == Ok("1"),
         account_workers: Arc::new(tokio::sync::Semaphore::new(2)),
+        admin_mail_last: std::sync::Mutex::new(None),
     });
 
     loop {
@@ -71,6 +72,7 @@ struct Ctx {
     relay_secret: String,
     account_registration: bool,
     account_workers: Arc<tokio::sync::Semaphore>,
+    admin_mail_last: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 struct Req {
@@ -175,7 +177,7 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
 
     if account_path {
         use crate::account;
-        if let Some((mime, bytes)) = account::asset(&method, &path, ctx.account_registration) {
+        if let Some((mime, bytes)) = account::asset(&method, &path, ctx.account_registration, crate::mail::configured()) {
             return respond_with_headers(&mut sock, 200, mime, &bytes, account::HEADERS).await;
         }
         if content_len > account::body_limit(&path) || (method == "POST" && !json_content) {
@@ -193,6 +195,8 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
                 Ok(owner) => crate::account_tailscale::devices(&owner).await,
                 Err(error) => error,
             }
+        } else if method == "POST" && matches!(path.as_str(), "/account/device/email/request" | "/account/device/email/approve") {
+            account::email_route(&ctx.db, &path, &body).await
         } else if method == "POST" && (path == "/account/device/approve" || (path == "/account/register" && ctx.account_registration)) {
             // Password hashing uses a bounded pool and runs outside the async executor.
             let Ok(permit) = ctx.account_workers.clone().try_acquire_owned() else {
@@ -206,6 +210,21 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
             account::route(&ctx.db, &method, &path, &auth, &body, _peer.ip(), ctx.account_registration)
         };
         return respond_with_headers(&mut sock, status, "application/json", value.to_string().as_bytes(), account::HEADERS).await;
+    }
+
+    if path == "/api/mail/send" {
+        if method != "POST" || !json_content || content_len > 28 * 1024 {
+            return respond(&mut sock, 400, "application/json", br#"{"error":"invalid_request"}"#).await;
+        }
+        let mut body = raw[head_end..].to_vec();
+        body.truncate(content_len);
+        let received = body.len();
+        body.resize(content_len, 0);
+        tokio::time::timeout(std::time::Duration::from_secs(5), sock.read_exact(&mut body[received..]))
+            .await.map_err(|_| "Mail request body timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+        raw.truncate(head_end);
+        raw.extend_from_slice(&body);
     }
 
     // 读 body
@@ -324,6 +343,45 @@ fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+async fn send_admin_mail(ctx: &Ctx, body: &str) -> (u16, serde_json::Value) {
+    use serde_json::json;
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct MailRequest {
+        account: String,
+        subject: String,
+        text: String,
+    }
+    let Ok(request) = serde_json::from_str::<MailRequest>(body) else {
+        return (400, json!({"error":"invalid_request"}));
+    };
+    if !crate::mail::configured() {
+        return (503, json!({"error":"mail_unavailable"}));
+    }
+    let recipient = match crate::account::verified_email(&ctx.db, request.account.trim()) {
+        Ok(Some(recipient)) => recipient,
+        Ok(None) => return (404, json!({"error":"verified_recipient_not_found"})),
+        Err(_) => return (500, json!({"error":"server_error"})),
+    };
+    if crate::mail::validate_message(&recipient, &request.subject, &request.text).is_err() {
+        return (400, json!({"error":"invalid_request"}));
+    }
+    {
+        let Ok(mut last) = ctx.admin_mail_last.lock() else {
+            return (500, json!({"error":"server_error"}));
+        };
+        let now = std::time::Instant::now();
+        if last.is_some_and(|at| now.duration_since(at) < std::time::Duration::from_secs(3)) {
+            return (429, json!({"error":"slow_down"}));
+        }
+        *last = Some(now);
+    }
+    match crate::mail::send(&recipient, &request.subject, &request.text).await {
+        Ok(()) => (200, json!({"ok":true})),
+        Err(_) => (502, json!({"error":"mail_delivery_failed"})),
+    }
+}
+
 async fn route(ctx: &Ctx, req: Req) -> Result<(u16, String, Vec<u8>), String> {
     let json = "application/json; charset=utf-8".to_string();
     let html = "text/html; charset=utf-8".to_string();
@@ -377,7 +435,12 @@ async fn route(ctx: &Ctx, req: Req) -> Result<(u16, String, Vec<u8>), String> {
         ));
     }
 
+    if matches!((req.method.as_str(), req.path.as_str()), ("POST", "/api/mail/send")) {
+        let (status, value) = send_admin_mail(ctx, &req.body).await;
+        return Ok((status, json, value.to_string().into_bytes()));
+    }
     let out = match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/mail/status") => serde_json::json!({"configured":crate::mail::configured()}),
         ("GET", "/api/overview") => {
             let stats = db::stats(&ctx.db);
             let hourly = db::hourly_relay(&ctx.db);

@@ -157,8 +157,8 @@ fn passwords_are_salted_registration_is_opt_in_and_devices_stay_unbound() {
             enabled,
         )
     };
-    assert!(asset("GET", "/account/register", false).is_none());
-    assert!(asset("GET", "/account/register", true).is_some());
+    assert!(asset("GET", "/account/register", false, false).is_none());
+    assert!(asset("GET", "/account/register", true, false).is_some());
     assert_eq!(
         register("alice", password, false).1["error"],
         "registration_disabled"

@@ -1,6 +1,9 @@
 //! Self-hosted account authorization. Device ownership is assigned by a local operator.
 #[path = "account_credentials.rs"]
 mod credentials;
+#[path = "account_email.rs"]
+mod email;
+pub(crate) use email::{email_route, verified_email};
 #[path = "account_profile.rs"]
 mod profile;
 
@@ -33,18 +36,25 @@ pub(crate) fn asset(
     method: &str,
     path: &str,
     registration: bool,
+    email_login: bool,
 ) -> Option<(&'static str, Cow<'static, [u8]>)> {
     let (mime, bytes): (&'static str, &'static [u8]) = match (method, path) {
         ("GET", "/account/activate") => {
             let template = include_str!("../web/account.html");
+            if !registration && !email_login {
+                return Some(("text/html; charset=utf-8", Cow::Borrowed(template.as_bytes())));
+            }
+            let mut html = template.to_owned();
             if registration {
-                let html = template.replace(
+                html = html.replace(
                     "<!-- registration -->",
                     r#"<p><a href="/account/register">注册轻舟账号</a></p>"#,
                 );
-                return Some(("text/html; charset=utf-8", Cow::Owned(html.into_bytes())));
             }
-            ("text/html; charset=utf-8", template.as_bytes())
+            if email_login {
+                html = html.replace("<!-- email login -->", include_str!("../web/account_email.html"));
+            }
+            return Some(("text/html; charset=utf-8", Cow::Owned(html.into_bytes())));
         }
         ("GET", "/account/register") if registration => (
             "text/html; charset=utf-8",
@@ -97,6 +107,7 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
          CREATE INDEX IF NOT EXISTS qz_session_owner ON qz_read_sessions(owner,expires);",
     )?;
     credentials::migrate(conn)?;
+    email::migrate(conn)?;
     profile::migrate(conn)
 }
 

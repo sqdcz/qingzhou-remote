@@ -2,6 +2,8 @@
 const statusLine = document.querySelector('#result');
 const codeForm = document.querySelector('#device-code');
 const authorization = document.querySelector('#authorization');
+const passwordForm = document.querySelector('#password-authorization');
+const emailForm = document.querySelector('#email-authorization');
 const registration = document.querySelector('#registration');
 
 async function post(path, data) {
@@ -22,21 +24,54 @@ if (!window.isSecureContext) {
   statusLine.textContent = '请在 HTTPS 网关或本机回环地址打开此页。';
 } else if (codeForm) {
   const code = codeForm.elements.user_code;
+  const confirmation = document.querySelector('#email-confirmation');
+  const sendCode = document.querySelector('#send-email-code');
   let request;
+  let sentTo;
+
+  function resetEmailCode() {
+    if (!emailForm) return;
+    sentTo = undefined;
+    confirmation.hidden = true;
+    emailForm.elements.email_code.value = '';
+    sendCode.textContent = '发送验证码';
+  }
+
+  function lockForms(value) {
+    locked(codeForm, value);
+    locked(passwordForm, value);
+    if (emailForm) {
+      locked(emailForm, value);
+      if (!sentTo) {
+        emailForm.elements.email_code.disabled = true;
+        confirmation.querySelector('button').disabled = true;
+      }
+    }
+  }
+
+  function finish(message) {
+    request = undefined;
+    resetEmailCode();
+    authorization.hidden = true;
+    codeForm.hidden = true;
+    statusLine.textContent = message;
+  }
+
   locked(codeForm, false);
   code.addEventListener('input', () => {
-    request = null;
+    request = undefined;
     authorization.hidden = true;
-    authorization.elements.login_key.value = '';
+    passwordForm.elements.login_key.value = '';
+    resetEmailCode();
     statusLine.textContent = '';
   });
   codeForm.addEventListener('submit', async event => {
     event.preventDefault();
     const user_code = code.value.trim().toUpperCase();
-    locked(codeForm, true);
-    locked(authorization, true);
+    lockForms(true);
     authorization.hidden = true;
-    request = null;
+    request = undefined;
+    resetEmailCode();
     statusLine.textContent = '';
     try {
       const { scope } = await post('/account/device/scope', { user_code });
@@ -48,35 +83,82 @@ if (!window.isSecureContext) {
       request = { user_code, scope };
       document.querySelector('#requested-scope').textContent = labels.get(scope);
       authorization.hidden = false;
-      locked(authorization, false);
-      authorization.elements.account.focus();
     } catch {
       statusLine.textContent = '无法读取申请权限。请检查授权码是否正确且仍有效。';
     } finally {
-      locked(codeForm, false);
+      lockForms(false);
+      if (request) (emailForm?.elements.email ?? passwordForm.elements.account).focus();
     }
   });
-  authorization.addEventListener('submit', async event => {
+  passwordForm.addEventListener('submit', async event => {
     event.preventDefault();
     if (!request || !event.submitter) return;
     const decision = event.submitter.value;
-    const data = Object.fromEntries(new FormData(authorization));
-    authorization.elements.login_key.value = '';
-    locked(codeForm, true);
-    locked(authorization, true);
+    const data = Object.fromEntries(new FormData(passwordForm));
+    passwordForm.elements.login_key.value = '';
+    lockForms(true);
     try {
       await post('/account/device/approve', { ...data, ...request, decision });
-      authorization.hidden = true;
-      codeForm.hidden = true;
-      statusLine.textContent = decision === 'approve' ? '已授权。请返回客户端。' : '已拒绝。可关闭此页。';
+      finish(decision === 'approve' ? '已授权。请返回客户端。' : '已拒绝。可关闭此页。');
     } catch (error) {
       statusLine.textContent = error.message === 'slow_down'
         ? '尝试次数过多，请稍后再试。'
         : '授权未确认。请检查账号、登录凭据和授权码是否正确且仍有效。';
-      locked(codeForm, false);
-      locked(authorization, false);
+      lockForms(false);
     }
   });
+
+  if (emailForm) {
+    const mailbox = emailForm.elements.email;
+    const emailCode = emailForm.elements.email_code;
+    mailbox.addEventListener('input', () => {
+      resetEmailCode();
+      if (request) lockForms(false);
+      statusLine.textContent = '';
+    });
+    sendCode.addEventListener('click', async () => {
+      if (!request || !mailbox.reportValidity()) return;
+      const email = mailbox.value.trim();
+      lockForms(true);
+      statusLine.textContent = '正在发送验证码…';
+      try {
+        await post('/account/device/email/request', { ...request, email });
+        sentTo = email;
+        emailCode.value = '';
+        confirmation.hidden = false;
+        sendCode.textContent = '重新发送验证码';
+        statusLine.textContent = '验证码已发送，请查收邮件。';
+      } catch (error) {
+        if (error.message !== 'slow_down') resetEmailCode();
+        const messages = new Map([
+          ['slow_down', '发送过于频繁，请稍后再试。'],
+          ['invalid_email', '请输入有效的邮箱地址。'],
+          ['invalid_grant', '此申请已失效。请重新输入客户端授权码并查看权限。']
+        ]);
+        statusLine.textContent = messages.get(error.message) ?? '验证码暂未发送，请稍后再试。';
+      } finally {
+        lockForms(false);
+        if (sentTo) emailCode.focus();
+      }
+    });
+    emailForm.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!request || !sentTo) return;
+      const code = emailCode.value;
+      lockForms(true);
+      try {
+        await post('/account/device/email/approve', { ...request, email: sentTo, code });
+        finish('已授权。请返回客户端。');
+      } catch (error) {
+        statusLine.textContent = error.message === 'invalid_grant'
+          ? '此申请已失效。请重新输入客户端授权码并查看权限。'
+          : '验证码验证未完成。请检查验证码或重新发送。';
+        lockForms(false);
+        emailCode.focus();
+        emailCode.select();
+      }
+    });
+  }
 } else if (registration) {
   locked(registration, false);
   registration.addEventListener('submit', async event => {

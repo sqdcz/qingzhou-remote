@@ -1,0 +1,12 @@
+<form id="email-authorization" aria-labelledby="email-title">
+  <h2 id="email-title">邮箱验证码登录</h2>
+  <p>首次验证邮箱后会创建独立的轻舟账号。使用已有账号，请在下方输入账号密码或登录密钥。</p>
+  <label for="email">邮箱</label>
+  <input id="email" name="email" type="email" maxlength="254" autocomplete="email" autocapitalize="none" spellcheck="false" required>
+  <div class="actions"><button id="send-email-code" type="button" disabled>发送验证码</button></div>
+  <div id="email-confirmation" hidden>
+    <label for="email-code">邮箱验证码</label>
+    <input id="email-code" name="email_code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required disabled>
+    <div class="actions"><button value="approve" disabled>验证并批准授权</button></div>
+  </div>
+</form>

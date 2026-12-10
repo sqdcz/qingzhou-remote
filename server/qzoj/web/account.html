@@ -15,14 +15,17 @@
       <input id="code" name="user_code" required maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false">
       <div class="actions"><button disabled>查看申请权限</button></div>
     </form>
-    <form id="authorization" hidden>
+    <section id="authorization" hidden>
       <p id="requested-scope"></p>
-      <label for="account">轻舟账号</label>
-      <input id="account" name="account" required maxlength="64" autocomplete="username" autocapitalize="none" spellcheck="false">
-      <label for="key">账号密码或操作员生成的登录密钥</label>
-      <input id="key" name="login_key" required maxlength="256" type="password" autocomplete="current-password">
-      <div class="actions"><button value="approve" disabled>批准授权</button><button value="deny" disabled>拒绝</button></div>
-    </form>
+      <!-- email login -->
+      <form id="password-authorization" aria-label="使用账号密码或登录密钥授权">
+        <label for="account">轻舟账号</label>
+        <input id="account" name="account" required maxlength="64" autocomplete="username" autocapitalize="none" spellcheck="false">
+        <label for="key">账号密码或操作员生成的登录密钥</label>
+        <input id="key" name="login_key" required maxlength="256" type="password" autocomplete="current-password">
+        <div class="actions"><button value="approve" disabled>批准授权</button><button value="deny" disabled>拒绝</button></div>
+      </form>
+    </section>
     <p id="result" role="status" aria-live="polite"></p>
     <!-- registration -->
   </main>

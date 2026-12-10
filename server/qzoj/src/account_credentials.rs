@@ -28,7 +28,7 @@ pub(super) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 // The TLS gateway connects from loopback. These budgets intentionally do not trust forwarded IPs.
-fn admit(conn: &Connection, kind: &str, seconds: i64, limit: i64) -> Result<(), Reply> {
+pub(super) fn admit(conn: &Connection, kind: &str, seconds: i64, limit: i64) -> Result<(), Reply> {
     let timestamp = now();
     let n = conn
         .execute(
@@ -127,12 +127,16 @@ pub(super) fn register(db: &Db, body: &[u8], enabled: bool) -> Result<Reply, Rep
     Ok((201, json!({"ok":true})))
 }
 
-pub(super) fn code_hash(data: &Value) -> Result<String, Reply> {
+pub(super) fn user_code(data: &Value) -> Result<String, Reply> {
     let code = field(data, "user_code")?.trim();
     if code.len() != 12 || !code.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(error(400, "invalid_grant"));
     }
-    Ok(digest(&code.to_ascii_uppercase()))
+    Ok(code.to_ascii_uppercase())
+}
+
+pub(super) fn code_hash(data: &Value) -> Result<String, Reply> {
+    Ok(digest(&user_code(data)?))
 }
 
 pub(super) fn approve(db: &Db, data: &Value) -> Result<Reply, Reply> {

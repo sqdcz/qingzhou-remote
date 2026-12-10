@@ -19,6 +19,7 @@ pub mod api;
 mod community;
 pub mod db;
 pub mod log;
+mod mail;
 pub mod model;
 pub mod net;
 pub mod relay;
