@@ -201,6 +201,7 @@ pub struct State {
     #[cfg(windows)]
     pub stream_launch: Option<(Instant, bool, std::sync::mpsc::Receiver<Result<String,String>>)>,
     pub route_report: String,
+    pub failure_report: String,
     pub route_report_requested: bool,
     pub video_device: String,
     pub video_settings: crate::video_settings::VideoSettings,
@@ -462,6 +463,7 @@ impl Default for State {
             #[cfg(windows)]
             stream_launch: None,
             route_report: String::new(),
+            failure_report: String::new(),
             route_report_requested: false,
             video_device: String::new(),
             video_settings: crate::video_settings::VideoSettings::load(""),
@@ -811,13 +813,13 @@ impl Desktop {
             }
         }
 
-        // 文件传输页和会话窗口共用一次拖放事件和同一套传输 ID。
-        if self.st.session.is_some() || self.st.view == View::Transfer {
+        // winit 提供整窗口文件拖放事件，集中消费每批文件。
+        if self.st.session.is_some() || (self.st.phase.is_none() && self.st.view == View::Transfer) {
             let files = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
-            for file in files {
-                if let Some(path) = file.path {
-                    crate::views::transfer::send_path(&mut self.st, path);
-                }
+            if !files.is_empty() {
+                let active = self.st.session.as_ref().and(self.net.active.as_ref());
+                let permission = views::transfer::send_permission(&self.st, active, ctx);
+                views::transfer::send_files(&mut self.st, permission, files.into_iter().map(|file| file.path));
             }
         }
 

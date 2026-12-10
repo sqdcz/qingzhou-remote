@@ -1154,6 +1154,10 @@ impl NetTask {
 
     fn connection_failed(&mut self, st: &mut State, reason: String) {
         self.diagnostics.failed();
+        st.failure_report = serde_json::json!({
+            "result": "connection_failed",
+            "stage": self.diagnostics.stage,
+        }).to_string();
         self.clear_dial(st);
         st.phase = Some(ConnectPhase::Failed(reason));
     }

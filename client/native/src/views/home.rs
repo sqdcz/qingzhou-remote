@@ -333,6 +333,10 @@ pub(crate) fn outgoing_connection(ui: &mut Ui, st: &mut State) {
             Some(PhaseAction::Password) => {
                 if let Some((id, name)) = st.last_target.clone() { crate::views::ask_connect(st, &id, &name); }
             }
+            Some(PhaseAction::CopyReport) => {
+                ui.ctx().copy_text(st.failure_report.clone());
+                st.toast("已复制连接诊断");
+            }
             Some(PhaseAction::Dismiss) => st.phase = None,
             None => {}
         }
@@ -372,7 +376,7 @@ pub(crate) fn connection_status(ui: &mut Ui, st: &mut State) {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum PhaseAction { Cancel, Retry, Password, Dismiss }
+enum PhaseAction { Cancel, Retry, Password, CopyReport, Dismiss }
 
 fn outgoing_page(ui: &mut Ui, pal: &Palette, phase: &crate::app::ConnectPhase, target: Option<&str>) -> Option<PhaseAction> {
     let bounds = ui.available_rect_before_wrap();
@@ -403,7 +407,7 @@ fn outgoing_page(ui: &mut Ui, pal: &Palette, phase: &crate::app::ConnectPhase, t
             ConnectPhase::Connecting { peer, stage, started } => {
                 if Some(peer.as_str()) != target { ui.strong(peer); }
                 ui.label(stage);
-                if direct { ui.label("请让对方在轻舟中批准本次连接。"); }
+                if direct { ui.label("请确认对方的轻舟正在运行。建立直连后，对方需要批准连接。"); }
                 ui.weak(format!("当前阶段已用 {} 秒", started.elapsed().as_secs()));
                 ui.add_space(16.0);
                 if button(ui, pal, "取消连接", BtnKind::Ghost, vec2(92.0, 32.0)).clicked() { action = Some(PhaseAction::Cancel); }
@@ -416,6 +420,7 @@ fn outgoing_page(ui: &mut Ui, pal: &Palette, phase: &crate::app::ConnectPhase, t
                         if button(ui, pal, "重试", BtnKind::Primary, vec2(76.0, 32.0)).clicked() { action = Some(PhaseAction::Retry); }
                         if button(ui, pal, "重新输入密码", BtnKind::Ghost, vec2(112.0, 32.0)).clicked() { action = Some(PhaseAction::Password); }
                     }
+                    if button(ui, pal, "复制诊断", BtnKind::Ghost, vec2(88.0, 32.0)).clicked() { action = Some(PhaseAction::CopyReport); }
                     if button(ui, pal, "返回", BtnKind::Ghost, vec2(68.0, 32.0)).clicked() { action = Some(PhaseAction::Dismiss); }
                 });
             }
@@ -603,7 +608,7 @@ mod workspace_ui_tests {
     fn progress_cancel_and_failure_recovery_actions_are_clickable() {
         let connecting = ConnectPhase::Connecting { peer: "Test".into(), stage: "Waiting".into(), started: std::time::Instant::now() };
         assert_eq!(click_action(connecting, "取消连接"), Some(PhaseAction::Cancel));
-        for (label, expected) in [("重试", PhaseAction::Retry), ("重新输入密码", PhaseAction::Password), ("返回", PhaseAction::Dismiss)] {
+        for (label, expected) in [("重试", PhaseAction::Retry), ("重新输入密码", PhaseAction::Password), ("复制诊断", PhaseAction::CopyReport), ("返回", PhaseAction::Dismiss)] {
             assert_eq!(click_action(ConnectPhase::Failed("Denied".into()), label), Some(expected));
         }
     }

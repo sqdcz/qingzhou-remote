@@ -1,100 +1,142 @@
 //! 文件传输：拖放区 + 传输记录。
 
+use std::path::PathBuf;
+
 use egui::{pos2, vec2, Align2, CornerRadius, Margin, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use qzoj_proto::permissions::HostPermissions;
 
 use crate::app::State;
+use crate::net_task::Active;
 use crate::theme::{self, Palette};
 use crate::views::page_head;
 use crate::widgets::{self, card_ret, draw_icon, text, Icon};
-#[cfg(windows)]
-use crate::widgets::{button, BtnKind};
+
+const NO_SESSION: &str = "请先连接设备，再将文件拖入会话窗口";
+const PERMISSION_PENDING: &str = "对方尚未通告文件传输权限";
+const PERMISSION_DENIED: &str = "对方未授予文件传输权限";
+pub(crate) const RECEIVE_LOCATION: &str =
+    "文件保存到对方客户端的接收目录。Windows 原生端默认使用 %LOCALAPPDATA%\\qingzhou-remote\\downloads。";
 
 pub fn show(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
-    page_head(ui, &pal, "文件传输", "将文件拖入已连接的会话进行传输");
+    page_head(ui, &pal, "文件传输", "在会话窗口发送文件，在此查看传输记录");
     ui.add_space(2.0);
 
-    drop_zone(ui, st);
+    drop_zone(ui, &pal);
     ui.add_space(10.0);
     records(ui, st);
 }
 
-fn drop_zone(ui: &mut Ui, st: &mut State) {
-    let pal = st.pal();
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 150.0), Sense::hover());
+fn drop_zone(ui: &mut Ui, pal: &Palette) {
+    let hovering = ui.input(|i| !i.raw.hovered_files.is_empty());
+    let border = if hovering { pal.danger } else { pal.border_strong };
+    let fill = if hovering { pal.danger_subtle } else { pal.card };
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 110.0), Sense::hover());
     let p = ui.painter();
-
-    // 拖拽悬停时高亮边框
-    let hovering = resp.hovered() && ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-    let border = if hovering { pal.brand } else { pal.border_strong };
-    let fill = if hovering { pal.brand_subtle } else { pal.card };
-
     p.rect(rect, CornerRadius::same(10), fill, Stroke::new(1.0, border), StrokeKind::Inside);
-
-    // 虚线边框：手动分段画出（egui 没有虚线矩形）
-    dashed_rect(
-        p,
-        rect.shrink(0.5),
-        if hovering { pal.brand } else { pal.border_strong },
-    );
-
-    // 整块内容（图标→标题→说明→按钮 共约 110 高）在 150 高的框里垂直居中。
-    // 原来从顶部 48 一路排到 143，底下只剩 7 像素，"选择文件"按钮贴着底边框，
-    // 看上去像溢出了容器。统一上移 14 像素，上下留白各 21。
+    dashed_rect(p, rect.shrink(0.5), border);
     draw_icon(
         p,
         Rect::from_center_size(pos2(rect.center().x, rect.top() + 34.0), Vec2::splat(26.0)),
         Icon::Upload,
-        if hovering { pal.brand } else { pal.text_tertiary },
+        if hovering { pal.danger } else { pal.text_tertiary },
         1.5,
     );
-
     text(
         p,
         pos2(rect.center().x, rect.top() + 72.0),
         Align2::CENTER_CENTER,
-        "把文件拖到这里",
+        NO_SESSION,
         theme::FONT_CARD_TITLE,
-        pal.text,
+        if hovering { pal.danger } else { pal.text },
     );
-    text(
-        p,
-        pos2(rect.center().x, rect.top() + 92.0),
-        Align2::CENTER_CENTER,
-        "文件将发送到当前连接的设备",
-        theme::FONT_SMALL,
-        pal.text_secondary,
-    );
+}
 
-    #[cfg(windows)]
-    {
-        let br = Rect::from_center_size(pos2(rect.center().x, rect.top() + 116.0), vec2(84.0, 26.0));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br));
-        if button(&mut child, &pal, "选择文件", BtnKind::Ghost, vec2(84.0, 26.0)).clicked() {
-            if !crate::file_transfer::has_session() {
-                st.toast("请先连接设备，再选择文件");
-                return;
-            }
-            match pick_file() {
-                Ok(Some(path)) => send_path(st, path),
-                Ok(None) => {}
-                Err(error) => st.toast(error),
-            }
-        }
+pub(crate) fn send_permission(
+    st: &State,
+    active: Option<&Active>,
+    ctx: &egui::Context,
+) -> Result<(), &'static str> {
+    if st.is_locked() || st.lock_guide {
+        return Err("请先解锁客户端");
+    }
+    if st.term_open || st.dialog.is_some() || st.incoming.is_some() || ctx.memory(|m| m.any_popup_open()) {
+        return Err("请关闭当前面板后再发送文件");
+    }
+    match active {
+        Some(Active::Viewing { viewer, .. }) => viewing_permission(viewer.host_permissions()),
+        // 共享端只在本机批准了文件权限时注册发件箱。
+        Some(Active::Hosting { .. }) if crate::file_transfer::has_session() => Ok(()),
+        Some(Active::Hosting { .. }) => Err("本次共享未开启文件传输权限"),
+        None => Err(NO_SESSION),
     }
 }
 
-pub(crate) fn send_path(st: &mut State, path: std::path::PathBuf) {
-    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    match crate::file_transfer::send_file_current(path) {
-        Ok(()) => st.toast(format!("开始发送 {name}")),
-        Err(error) => st.toast(format!("发送失败：{error}")),
+fn viewing_permission(permissions: Option<HostPermissions>) -> Result<(), &'static str> {
+    match permissions {
+        Some(permissions) if permissions.files => Ok(()),
+        Some(_) => Err(PERMISSION_DENIED),
+        None => Err(PERMISSION_PENDING),
+    }
+}
+
+pub(crate) fn send_files(
+    st: &mut State,
+    permission: Result<(), &'static str>,
+    paths: impl IntoIterator<Item = Option<PathBuf>>,
+) {
+    let result = queue_files(permission, paths, crate::file_transfer::send_file_current);
+    let message = match result {
+        Err(reason) => reason.to_owned(),
+        Ok((0, Some(error))) => format!("发送失败：{error}"),
+        Ok((count, Some(error))) => format!("已提交 {count} 个文件，部分文件未发送：{error}"),
+        Ok((count, None)) => format!("已提交 {count} 个文件，等待对方接收"),
+    };
+    st.toast(message);
+}
+
+fn queue_files(
+    permission: Result<(), &'static str>,
+    paths: impl IntoIterator<Item = Option<PathBuf>>,
+    mut send: impl FnMut(PathBuf) -> Result<(), String>,
+) -> Result<(usize, Option<String>), &'static str> {
+    permission?;
+    let mut count = 0;
+    let mut first_error = None;
+    for path in paths {
+        let result = path.ok_or_else(|| "无法读取拖入的文件路径".to_owned()).and_then(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            // send_file_current 在返回前提交 FileOffer，后续文件的数据分片可并行发送。
+            send(path).map_err(|error| format!("{name}：{error}"))
+        });
+        match result {
+            Ok(()) => count += 1,
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    Ok((count, first_error))
+}
+
+#[cfg(windows)]
+pub(crate) fn choose_file(st: &mut State, active: Option<&Active>, ctx: &egui::Context) {
+    if let Err(reason) = send_permission(st, active, ctx) {
+        st.toast(reason);
+        return;
+    }
+    match pick_file() {
+        Ok(Some(path)) => {
+            let permission = send_permission(st, active, ctx);
+            send_files(st, permission, [Some(path)]);
+        }
+        Ok(None) => {}
+        Err(error) => st.toast(error),
     }
 }
 
 #[cfg(windows)]
-pub(crate) fn pick_file() -> Result<Option<std::path::PathBuf>, String> {
+pub(crate) fn pick_file() -> Result<Option<PathBuf>, String> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
@@ -158,7 +200,7 @@ fn records(ui: &mut Ui, st: &mut State) {
                 ui.painter(),
                 pos2(r.left() + 4.0, r.center().y),
                 Align2::LEFT_CENTER,
-                "还没有传输记录。拖一个文件进来试试。",
+                "还没有传输记录。",
                 theme::FONT_SMALL,
                 pal.text_tertiary,
             );
@@ -216,4 +258,36 @@ fn item(ui: &mut Ui, pal: &Palette, t: &crate::app::Transfer) {
         vec2(rect.right() - nx - 40.0, 3.0),
     );
     widgets::progress(p, bar, t.progress, pal);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_or_denied_file_permission_submits_nothing() {
+        for (permissions, reason) in [
+            (None, PERMISSION_PENDING),
+            (Some(HostPermissions { files: false, ..HostPermissions::default() }), PERMISSION_DENIED),
+        ] {
+            let result = queue_files(viewing_permission(permissions), [Some("file.txt".into())], |_| {
+                panic!("file submission requires an explicit grant");
+            });
+            assert_eq!(result, Err(reason));
+        }
+    }
+
+    #[test]
+    fn dropped_files_are_submitted_in_given_order_and_report_errors() {
+        let permissions = HostPermissions { files: true, ..HostPermissions::default() };
+        let mut submitted = Vec::new();
+        let paths = [Some("z.txt".into()), None, Some("m.txt".into()), Some("a.txt".into())];
+        let result = queue_files(viewing_permission(Some(permissions)), paths, |path| {
+            let accepted = path != std::path::Path::new("m.txt");
+            submitted.push(path);
+            if accepted { Ok(()) } else { Err("无法打开文件".to_owned()) }
+        });
+        assert_eq!(submitted, [PathBuf::from("z.txt"), PathBuf::from("m.txt"), PathBuf::from("a.txt")]);
+        assert_eq!(result, Ok((2, Some("无法读取拖入的文件路径".to_owned()))));
+    }
 }

@@ -19,7 +19,7 @@ sealed class Event {
     data class Ready(val rtt: Int, val observed: String) : Event()
     data class Connecting(val stage: String) : Event()
     data class Connected(val peer: String, val path: String, val w: Int, val h: Int) : Event()
-    data class Failed(val reason: String) : Event()
+    data class Failed(val reason: String, val routeStage: String? = null) : Event()
     data class Ended(val reason: String) : Event()
     data class Stats(val fps: Float?, val kbps: Int?, val rtt: Int?, val w: Int, val h: Int) : Event()
     data class LanDevice(val id: String, val name: String, val platform: String, val addr: String) : Event()
@@ -225,7 +225,15 @@ class Engine private constructor() {
             val attempt = workerAttempt
             val json = runCatching { NativeBridge.nativePoll(handle()) }.getOrNull()
             if (!json.isNullOrEmpty()) {
-                val list = Json.parseEvents(json)
+                val list = Json.parseEvents(json).map { event ->
+                    if (event is Event.Failed) {
+                        // Capture on the polling worker before another connection attempt can change the report.
+                        val stage = runCatching {
+                            Json.routeFailureStage(NativeBridge.nativeRouteDiagnostics(handle()))
+                        }.getOrNull()
+                        event.copy(routeStage = stage)
+                    } else event
+                }
                 if (list.isNotEmpty()) main.post {
                     if (token == generation && source == desired) list.forEach { event ->
                         val registrationEvent = event is Event.Online || event is Event.Offline ||

@@ -15,6 +15,7 @@ use qzoj_proto::Control;
 use crate::app::State;
 use crate::net_task::Active;
 use crate::theme::{self, Palette};
+use crate::views::transfer;
 use crate::widgets::{self, text};
 
 pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTask) {
@@ -37,6 +38,8 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
             st.toast(result.err().unwrap_or_else(|| "已启动 Moonlight".into()));
         }
     }
+    let file_permission = transfer::send_permission(st, net.active.as_ref(), &ctx);
+    let dragging_files = ctx.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty());
     let mut close = false;
     let mut want_keyframe = false;
     let mut open_term = None;
@@ -71,6 +74,23 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
                 }
             });
         }
+        ui.horizontal_wrapped(|ui| {
+            match file_permission {
+                Ok(()) => {
+                    let hint = if dragging_files { "松开鼠标，将文件发送到对方的接收目录" }
+                        else { "拖入文件发送到对方的接收目录" };
+                    ui.small(hint).on_hover_text(transfer::RECEIVE_LOCATION);
+                }
+                Err(reason) => {
+                    ui.colored_label(pal.danger, reason);
+                }
+            }
+            #[cfg(windows)]
+            if ui.add_enabled(file_permission.is_ok(), egui::Button::new("选择文件"))
+                .on_disabled_hover_text(file_permission.err().unwrap_or_default()).clicked() {
+                transfer::choose_file(st, net.active.as_ref(), &ctx);
+            }
+        });
     });
     let (stage, drawer_rect) = session_layout(ui.available_rect_before_wrap(), tools_open);
     let p = ui.painter().clone();
@@ -163,7 +183,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
             let img = fit_inside(size, stage);
             p.image(t.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             let local_dialog = st.term_open || st.dialog.is_some() || st.incoming.is_some() || st.lock_guide;
-            let interactive = !local_dialog && !ctx.memory(|m| m.any_popup_open());
+            let interactive = !local_dialog && !dragging_files && !ctx.memory(|m| m.any_popup_open());
             let local = capture_input(ui, img, size, drawer_id.with("pointer"), interactive && !st.sec_picking, net);
             if let Some(Active::Viewing { viewer, uploaded, .. }) = net.active.as_ref() {
                 viewer.with_canvas(|canvas| {
@@ -194,6 +214,10 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
             }
         }
         _ => waiting(&p, stage, &pal, ctx.input(|i| i.time), waiting_for_approval),
+    }
+    if dragging_files {
+        let color = if file_permission.is_ok() { pal.brand } else { pal.danger };
+        p.rect_stroke(stage, CornerRadius::ZERO, Stroke::new(2.0, color), egui::StrokeKind::Inside);
     }
 
 

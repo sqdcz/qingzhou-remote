@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.qingzhou.remote.core.Engine
 import com.qingzhou.remote.core.Event
@@ -18,9 +19,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 
@@ -29,7 +32,7 @@ internal object ConnectionProgressState {
     private val engine = Engine.instance
     var stages by mutableStateOf(emptyList<String>())
         private set
-    var failure by mutableStateOf<String?>(null)
+    var failure by mutableStateOf<Event.Failed?>(null)
         private set
     var cancelling by mutableStateOf(false)
         private set
@@ -42,7 +45,7 @@ internal object ConnectionProgressState {
                 when (event) {
                     is Event.Connecting -> if (event.stage != stages.lastOrNull()) stages = stages + event.stage
                     is Event.Failed -> {
-                        if (stages.isNotEmpty()) failure = event.reason
+                        if (stages.isNotEmpty()) failure = event
                         cancelling = false
                     }
                     is Event.Connected -> {
@@ -82,7 +85,7 @@ internal object ConnectionProgressState {
 internal fun ConnectionProgress(
     peer: String,
     stages: List<String>,
-    failure: String?,
+    failure: Event.Failed?,
     cancelling: Boolean,
     direct: Boolean,
     onLeave: () -> Unit,
@@ -90,6 +93,8 @@ internal fun ConnectionProgress(
 ) {
     val colors = MaterialTheme.colorScheme
     val history = rememberScrollState()
+    val clipboard = LocalClipboardManager.current
+    var copyStatus by remember(failure) { mutableStateOf<String?>(null) }
     LaunchedEffect(history.maxValue) { history.scrollTo(history.maxValue) }
     Box(Modifier.fillMaxSize().padding(horizontal = 20.dp), contentAlignment = Alignment.Center) {
         Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().padding(vertical = 12.dp)) {
@@ -110,15 +115,29 @@ internal fun ConnectionProgress(
                         }
                     }
                     if (failure != null) {
-                        val reason = failure.ifBlank { "连接未建立，客户端未收到具体原因。" }
+                        val reason = failure.reason.ifBlank { "连接未建立，客户端未收到具体原因。" }
                         Text(reason, color = colors.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                        if (direct && (failure.startsWith("局域网直连失败") || failure == "连接超时")) {
+                        if (direct && (failure.reason.startsWith("局域网直连失败") || failure.reason == "连接超时")) {
                             Text("请核对地址和端口，确认电脑端正在运行、两台设备可以互通，并使用电脑上当前显示的临时密码。")
                         }
                     }
                 }
             }
             Spacer(Modifier.height(12.dp))
+            if (failure != null) {
+                OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                    val method = if (direct) "局域网直连" else "设备 ID"
+                    val stage = failure.routeStage ?: "暂无记录"
+                    val report = "轻舟远程连接诊断（Android）\n连接方式：$method\n失败阶段：$stage"
+                    copyStatus = runCatching { clipboard.setText(AnnotatedString(report)) }.fold(
+                        onSuccess = { "已复制脱敏诊断" },
+                        onFailure = { "复制诊断失败" },
+                    )
+                }) { Text("复制诊断") }
+                copyStatus?.let {
+                    Text(it, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                }
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 TextButton(onClick = onLeave, enabled = !cancelling) {
                     Text(if (failure != null) "返回修改" else if (cancelling) "正在取消…" else "取消连接")
