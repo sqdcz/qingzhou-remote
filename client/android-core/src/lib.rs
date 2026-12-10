@@ -539,9 +539,11 @@ impl Core {
         std::thread::Builder::new()
             .name("qz-a-lan".into())
             .spawn(move || {
-                let res = match transport::try_direct_with_codecs(&qzoj_proto::endpoint::resolve_direct(&addr), sid, &pwd, &me, codec_pref()) {
-                    Some((conn, _, codec, _)) => DirectResult::Ok(conn, codec),
-                    None => DirectResult::Fail("局域网直连失败，请确认对方已打开且密码正确".into()),
+                let addresses = qzoj_proto::endpoint::resolve_direct(&addr);
+                let res = match transport::direct_with_failure(&addresses, sid, &pwd, &me, codec_pref()) {
+                    Ok((conn, _, codec, _)) => DirectResult::Ok(conn, codec),
+                    Err(transport::DirectFailure::Unreachable) => DirectResult::Fail("局域网地址不可达，请检查地址和防火墙".into()),
+                    Err(transport::DirectFailure::Authentication) => DirectResult::Fail("局域网认证未完成，请核对临时连接码并确认目标正在运行轻舟".into()),
                 };
                 let _ = tx.send(res);
             })
@@ -681,7 +683,7 @@ impl Core {
         // 记住链路，第一帧到了上报 connected 时一起带出去
         self.preferred_answer = None;
         self.pending_path = path;
-        self.diagnostics.stage = "接收首帧";
+        self.diagnostics.stage = if self.lan_mode { "等待授权" } else { "接收首帧" };
         self.viewer_is_direct = is_direct;
         // 起 viewer 后给一段时间等首帧。TCP 连上不代表对端真在发画面——
         // 跨网时服务端报的公网地址可能打到 NAT 上别的端口，连上了却永远没帧。
@@ -709,7 +711,7 @@ impl Core {
                 "\"peer\":{},\"path\":{},\"stage\":{}",
                 jstr(&self.peer_name),
                 jstr(&self.pending_path),
-                jstr("正在接收对方画面")
+                jstr(if self.lan_mode { "正在等待对方批准" } else { "正在接收对方画面" })
             ),
         );
     }
@@ -889,6 +891,13 @@ impl Core {
         // 2.5) Viewing：第一帧真正到了才报 connected。
         // 之前 Viewer::start 一返回就报，画面还没来，用户看到"连接成功"却是黑屏。
         if self.phase == Phase::Viewing && !self.announced_connected {
+            let approved = self.lan_mode && self.diagnostics.stage == "等待授权" && self.viewer.get()
+                .is_some_and(|viewer| viewer.shared.permissions.lock().is_ok_and(|slot| slot.is_some()));
+            if approved {
+                self.diagnostics.stage = "接收首帧";
+                self.first_frame_deadline = Some(Instant::now() + Duration::from_secs(10));
+                self.ev("connecting", r#""stage":"已批准，正在等待首帧""#);
+            }
             let frames = self.viewer.get()
                 .map(|v| v.shared.frames.load(std::sync::atomic::Ordering::Relaxed))
                 .unwrap_or(0);
@@ -921,7 +930,12 @@ impl Core {
                     self.announced_connected = false;
                     self.first_frame_deadline = None;
                     if self.lan_mode {
-                        self.fail("局域网连接未收到画面，请确认被控端是否批准及屏幕共享状态");
+                        let reason = if self.diagnostics.stage == "接收首帧" {
+                            "对方已批准，但未收到首帧，请检查被控端的屏幕共享状态"
+                        } else {
+                            "未收到对方的批准或首帧，请检查被控端"
+                        };
+                        self.fail(reason);
                     } else if !was_direct || !self.resume() {
                         self.fail("已连接，但收不到对方画面");
                     }
@@ -985,6 +999,7 @@ impl Core {
                     DirectResult::Ok(conn, codec) => self.open_viewer(conn, true, codec),
                     DirectResult::Fail(e) => {
                         if self.lan_mode {
+                            self.diagnostics.stage = if e.starts_with("局域网地址不可达") { "局域网拨号" } else { "局域网握手" };
                             self.fail(&e);
                             return;
                         }
@@ -1083,7 +1098,6 @@ impl Core {
         }
         if let Some(reason) = ended {
             if self.lan_mode && !self.announced_connected {
-                self.diagnostics.stage = "局域网授权或首帧";
                 self.fail(&reason);
             } else if reason == "对方结束了会话" || !self.resume() { self.end_session(&reason); }
         }
@@ -1973,6 +1987,17 @@ mod tests {
         }
         core.tick();
         assert!(core.phase == Phase::Viewing && !core.announced_connected);
+        assert_eq!(core.diagnostics.stage, "等待授权");
+        host.send(&Msg::Control(qzoj_proto::Control::HostPermissions(
+            qzoj_proto::permissions::HostPermissions { input: true, ..Default::default() },
+        ))).unwrap();
+        let deadline = Instant::now() + timeout;
+        while core.diagnostics.stage != "接收首帧" {
+            assert!(Instant::now() < deadline, "the approval did not change the connection stage");
+            core.tick();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!core.announced_connected);
         host.send(&Msg::Video(VideoFrame { seq: 1, x: 0, y: 0, w: 8, h: 8,
             screen_w: 8, screen_h: 8, key: true, data: vec![0xff, 0xd8, 0xff] })).unwrap();
         let deadline = Instant::now() + timeout;

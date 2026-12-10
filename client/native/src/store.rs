@@ -436,8 +436,7 @@ pub fn set_trust(id: &str, permissions: Option<HostPermissions>) -> std::io::Res
     write_trust(id, permissions.map(|p| (p, key)))
 }
 
-pub fn enroll_device_key(id: &str, key: [u8; 32]) -> std::io::Result<()> {
-    let permissions = trusted_permissions(id).ok_or(std::io::ErrorKind::NotFound)?;
+pub fn save_verified_device(id: &str, permissions: HostPermissions, key: [u8; 32]) -> std::io::Result<()> {
     write_trust(id, Some((permissions, Some(key))))
 }
 
@@ -477,14 +476,13 @@ mod trust_regression {
         assert_eq!(device_key("123456789"), None);
         let allowed = HostPermissions { files: true, ..Default::default() };
         set_trust("123456789", Some(allowed)).unwrap();
-        enroll_device_key("123456789", [7; 32]).unwrap();
+        save_verified_device("123456789", allowed, [7; 32]).unwrap();
         assert_eq!(device_key("123456789"), Some([7; 32]));
         assert_eq!(trusted_permissions("123456789"), Some(allowed));
         assert_eq!(trusted_permissions("987654321"), None);
         set_trust("123456789", None).unwrap();
         assert_eq!(trusted_permissions("123456789"), None);
         assert_eq!(device_key("123456789"), None);
-        assert!(enroll_device_key("123456789", [7; 32]).is_err());
     }
 }
 

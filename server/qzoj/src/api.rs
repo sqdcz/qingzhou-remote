@@ -46,6 +46,8 @@ pub async fn run(cfg: Config, db: Db) -> Result<(), String> {
         signal_port: cfg.signal_port,
         relay_port: cfg.relay_port,
         relay_secret: cfg.secret,
+        account_registration: std::env::var("QZOJ_ACCOUNT_REGISTRATION").as_deref() == Ok("1"),
+        account_workers: Arc::new(tokio::sync::Semaphore::new(2)),
     });
 
     loop {
@@ -67,6 +69,8 @@ struct Ctx {
     signal_port: u16,
     relay_port: u16,
     relay_secret: String,
+    account_registration: bool,
+    account_workers: Arc<tokio::sync::Semaphore>,
 }
 
 struct Req {
@@ -171,10 +175,10 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
 
     if account_path {
         use crate::account;
-        if let Some((mime, bytes)) = account::asset(&method, &path) {
-            return respond_with_headers(&mut sock, 200, mime, bytes, account::HEADERS).await;
+        if let Some((mime, bytes)) = account::asset(&method, &path, ctx.account_registration) {
+            return respond_with_headers(&mut sock, 200, mime, &bytes, account::HEADERS).await;
         }
-        if content_len > 4096 || (method == "POST" && !json_content) {
+        if content_len > account::body_limit(&path) || (method == "POST" && !json_content) {
             return respond(&mut sock, 400, "application/json", br#"{"error":"invalid_request"}"#).await;
         }
         let mut body = raw[head_end..].to_vec();
@@ -189,8 +193,17 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
                 Ok(owner) => crate::account_tailscale::devices(&owner).await,
                 Err(error) => error,
             }
+        } else if method == "POST" && (path == "/account/device/approve" || (path == "/account/register" && ctx.account_registration)) {
+            // Password hashing uses a bounded pool and runs outside the async executor.
+            let Ok(permit) = ctx.account_workers.clone().try_acquire_owned() else {
+                return respond_with_headers(&mut sock, 429, "application/json", br#"{"error":"slow_down"}"#, account::HEADERS).await;
+            };
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                account::route(&ctx.db, &method, &path, &auth, &body, _peer.ip(), ctx.account_registration)
+            }).await.unwrap_or_else(|_| (500, serde_json::json!({"error":"server_error"})))
         } else {
-            account::route(&ctx.db, &method, &path, &auth, &body, _peer.ip())
+            account::route(&ctx.db, &method, &path, &auth, &body, _peer.ip(), ctx.account_registration)
         };
         return respond_with_headers(&mut sock, status, "application/json", value.to_string().as_bytes(), account::HEADERS).await;
     }
@@ -528,11 +541,13 @@ async fn respond_with_headers(
 ) -> Result<(), String> {
     let reason = match status {
         200 => "OK",
+        201 => "Created",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",

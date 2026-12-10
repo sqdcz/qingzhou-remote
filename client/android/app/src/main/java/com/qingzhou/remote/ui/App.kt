@@ -260,6 +260,7 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
                     online = online,
                     lanDevices = lanDevices,
                     plan = nodePlan,
+                    onApplyPlan = ::applyPlan,
                     server = activeServer.takeIf { online && it.isNotBlank() } ?: nodePlan.selected.firstOrNull().orEmpty(),
                     peer = peer,
                     onPeerChange = {

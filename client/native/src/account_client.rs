@@ -1,4 +1,5 @@
 //! Blocking API for the native account panel. Run network operations on its worker.
+use qzoj_proto::profile::NodeProfile;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use std::{
@@ -36,6 +37,41 @@ pub struct TailscaleDevice {
     pub addresses: Vec<String>,
     pub os: String,
 }
+const SYNC_SCOPE: &str = "devices:read profiles:sync";
+
+#[derive(Deserialize)]
+pub struct SyncedProfile {
+    pub revision: u64,
+    pub profile: Option<NodeProfile>,
+}
+
+impl SyncedProfile {
+    fn validated(mut self) -> Result<Self, String> {
+        if (self.revision == 0) != self.profile.is_none() {
+            return Err("网关返回的节点配置版本无效".into());
+        }
+        self.profile = self
+            .profile
+            .map(|profile| profile.validated())
+            .transpose()?;
+        Ok(self)
+    }
+}
+
+pub enum ProfileSave {
+    Saved(SyncedProfile),
+    Conflict,
+}
+
+#[derive(Deserialize)]
+pub struct AccountSession {
+    pub id: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub current: bool,
+    pub scope: String,
+}
+
 #[derive(Clone)]
 pub struct Challenge {
     pub user_code: String,
@@ -43,6 +79,7 @@ pub struct Challenge {
     device_code: String,
     deadline: Instant,
     interval: Duration,
+    requests_sync: bool,
     origin: String,
 }
 #[derive(Clone)]
@@ -122,7 +159,7 @@ impl AccountClient {
         }
         req.send_string(&body.to_string())
     }
-    fn challenge(&self) -> Result<Challenge, String> {
+    fn challenge(&self, scope: &str) -> Result<Challenge, String> {
         #[derive(Deserialize)]
         struct Start {
             user_code: String,
@@ -131,8 +168,13 @@ impl AccountClient {
             interval: u64,
             expires_in: u64,
         }
+        let body = if scope == "devices:read" {
+            json!({})
+        } else {
+            json!({"scope": scope})
+        };
         let r: Start = response(
-            self.post("/account/device/start", json!({}), None)
+            self.post("/account/device/start", body, None)
                 .map_err(http_error)?,
         )?;
         let url = Url::parse(&self.origin)
@@ -156,12 +198,14 @@ impl AccountClient {
             device_code: r.device_code,
             verification_url: url.into(),
             origin: self.origin.clone(),
+            requests_sync: scope == SYNC_SCOPE,
             interval: Duration::from_secs(r.interval.max(1)),
             deadline,
         })
     }
-    pub fn start(&self) -> Result<Challenge, String> {
-        let c = self.challenge()?;
+    pub fn start(&self, sync: bool) -> Result<Challenge, String> {
+        let scope = if sync { SYNC_SCOPE } else { "devices:read" };
+        let c = self.challenge(scope)?;
         webbrowser::open(&c.verification_url).map_err(|_| "无法打开系统默认浏览器")?;
         Ok(c)
     }
@@ -198,7 +242,8 @@ impl AccountClient {
                 Ok(resp) => {
                     let grant: Grant = response(resp)?;
                     if !grant.token_type.eq_ignore_ascii_case("bearer")
-                        || grant.scope != "devices:read"
+                        || !(grant.scope == "devices:read"
+                            || (c.requests_sync && grant.scope == SYNC_SCOPE))
                         || !valid_token(&grant.access_token)
                     {
                         return Err("网关授权响应无效".into());
@@ -235,16 +280,37 @@ impl AccountClient {
     }
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
         let token = self.token()?.ok_or("请先登录轻舟账号")?;
-        match self
+        let result = self
             .http
             .get(&format!("{}{path}", self.origin))
             .set("Authorization", &format!("Bearer {token}"))
-            .call()
-        {
+            .call();
+        match (path, result) {
+            ("/account/profile" | "/account/sessions", Err(ureq::Error::Status(404 | 405, _))) => {
+                Err("当前网关版本未提供此功能，请联系管理员升级".into())
+            }
+            (_, result) => self.authorized_response(result, &token),
+        }
+    }
+
+    fn authorized_response<T: DeserializeOwned>(
+        &self,
+        result: Result<ureq::Response, ureq::Error>,
+        token: &str,
+    ) -> Result<T, String> {
+        match result {
             Ok(resp) => response(resp),
             Err(ureq::Error::Status(401, _)) => {
-                self.delete()?;
+                self.delete_if_current(token)?;
                 Err("授权已失效，请重新登录".into())
+            }
+            Err(ureq::Error::Status(403, resp)) => {
+                if response::<Value>(resp).is_ok_and(|body| body["error"] == "insufficient_scope") {
+                    return Err(
+                        "当前授权仅可读取设备。请退出后重新登录，并授权节点同步和会话管理。".into(),
+                    );
+                }
+                Err("账号网关返回 HTTP 403".into())
             }
             Err(err) => Err(http_error(err)),
         }
@@ -254,6 +320,65 @@ impl AccountClient {
     }
     pub fn tailscale_devices(&self) -> Result<TailscaleList, String> {
         self.get("/account/tailscale/devices")
+    }
+    pub fn profile(&self) -> Result<SyncedProfile, String> {
+        self.get::<SyncedProfile>("/account/profile")?.validated()
+    }
+    pub fn save_profile(
+        &self,
+        base_revision: u64,
+        profile: &NodeProfile,
+    ) -> Result<ProfileSave, String> {
+        let profile = profile.validated()?;
+        let token = self.token()?.ok_or("请先登录轻舟账号")?;
+        let result = self.post(
+            "/account/profile",
+            json!({"base_revision": base_revision, "profile": profile}),
+            Some(&token),
+        );
+        match result {
+            Err(ureq::Error::Status(409, reply)) => {
+                let reply: Value = response(reply)?;
+                if reply["error"] == "revision_conflict" && reply["revision"].as_u64().is_some() {
+                    return Ok(ProfileSave::Conflict);
+                }
+                Err("网关返回的冲突信息无效".into())
+            }
+            other => {
+                let saved = self
+                    .authorized_response::<SyncedProfile>(other, &token)?
+                    .validated()?;
+                if base_revision.checked_add(1) != Some(saved.revision)
+                    || saved.profile.as_ref() != Some(&profile)
+                {
+                    return Err("网关未确认保存所上传的节点配置".into());
+                }
+                Ok(ProfileSave::Saved(saved))
+            }
+        }
+    }
+    pub fn sessions(&self) -> Result<Vec<AccountSession>, String> {
+        #[derive(Deserialize)]
+        struct Sessions {
+            sessions: Vec<AccountSession>,
+        }
+        Ok(self.get::<Sessions>("/account/sessions")?.sessions)
+    }
+    pub fn revoke(&self, session_id: &str) -> Result<(), String> {
+        let token = self.token()?.ok_or("请先登录轻舟账号")?;
+        let result = self.post(
+            "/account/sessions/revoke",
+            json!({"session_id": session_id}),
+            Some(&token),
+        );
+        if matches!(result, Err(ureq::Error::Status(404, _))) {
+            return Err("会话不存在或已撤销，请刷新会话列表".into());
+        }
+        let reply: Value = self.authorized_response(result, &token)?;
+        if reply["ok"] != true {
+            return Err("网关未确认撤销会话".into());
+        }
+        Ok(())
     }
     pub fn logout(&self) -> Result<(), String> {
         if let Some(token) = self.token()? {
@@ -268,7 +393,7 @@ impl AccountClient {
                 Err(err) => return Err(http_error(err)),
                 _ => return Err("网关未确认解绑".into()),
             }
-            self.delete()?;
+            self.delete_if_current(&token)?;
         }
         Ok(())
     }
@@ -323,7 +448,10 @@ impl AccountClient {
         }
         Ok(())
     }
-    fn delete(&self) -> Result<(), String> {
+    fn delete_if_current(&self, token: &str) -> Result<(), String> {
+        if self.token()?.as_deref() != Some(token) {
+            return Ok(());
+        }
         if unsafe { CredDeleteW(self.target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() != Some(ERROR_NOT_FOUND as i32) {
@@ -364,6 +492,172 @@ mod tests {
         }
     }
 
+    #[test]
+    fn profile_revision_and_session_revocation_use_saved_credential() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let client = AccountClient::new(&origin).unwrap();
+        const TOKEN: &str = "qingzhou-test-sync-token";
+        const READ_TOKEN: &str = "qingzhou-test-read-token";
+        const OTHER: &str = "bc181f68911f38f0879b29757d240130";
+        assert!(!client.has_token().unwrap());
+        struct TestCredential<'a>(&'a AccountClient);
+        impl Drop for TestCredential<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.delete_if_current(TOKEN);
+                let _ = self.0.delete_if_current(READ_TOKEN);
+            }
+        }
+        let _cleanup = TestCredential(&client);
+        let profile = NodeProfile::validated(&NodeProfile {
+            name: "测试同步".into(),
+            version: qzoj_proto::profile::PROFILE_VERSION,
+            signals: vec!["b.example.com:21116".into(), "a.example.com:21116".into()],
+            relays: vec!["relay.example.com:21117".into()],
+            sunshine_hosts: vec!["game.example.com:47989".into()],
+            policy: qzoj_proto::profile::SelectionPolicy::ForcedRelay {
+                address: "relay.example.com:21117".into(),
+            },
+        })
+        .unwrap();
+        let wire_profile = serde_json::to_value(&profile).unwrap();
+        let requests = [
+            (
+                "GET /account/sessions",
+                None,
+                "403 Forbidden",
+                json!({"error":"insufficient_scope"}),
+            ),
+            (
+                "POST /account/sessions/revoke",
+                Some(json!({"session_id":OTHER})),
+                "403 Forbidden",
+                json!({"error":"insufficient_scope"}),
+            ),
+            (
+                "POST /account/logout",
+                Some(json!({})),
+                "200 OK",
+                json!({"ok":true}),
+            ),
+            (
+                "GET /account/profile",
+                None,
+                "200 OK",
+                json!({"revision":0,"profile":null}),
+            ),
+            (
+                "POST /account/profile",
+                Some(json!({"base_revision":0,"profile":wire_profile})),
+                "200 OK",
+                json!({"revision":1,"profile":wire_profile}),
+            ),
+            (
+                "POST /account/profile",
+                Some(json!({"base_revision":0,"profile":wire_profile})),
+                "409 Conflict",
+                json!({"error":"revision_conflict","revision":1}),
+            ),
+            (
+                "GET /account/sessions",
+                None,
+                "200 OK",
+                json!({"sessions":[
+                    { "id":"ae181f68911f38f0879b29757d240130", "current":true, "created_at":100,
+                      "expires_at":86500, "scope":SYNC_SCOPE },
+                    { "id":OTHER, "current":false, "created_at":200,
+                      "expires_at":86600, "scope":"devices:read" }
+                ]}),
+            ),
+            (
+                "POST /account/sessions/revoke",
+                Some(json!({"session_id":OTHER})),
+                "200 OK",
+                json!({"ok":true}),
+            ),
+            (
+                "POST /account/logout",
+                Some(json!({})),
+                "200 OK",
+                json!({"ok":true}),
+            ),
+        ];
+        let host = thread::spawn(move || {
+            for (index, (request, body, status, reply)) in requests.into_iter().enumerate() {
+                let token = if index < 3 { READ_TOKEN } else { TOKEN };
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), format!("{request} HTTP/1.1"));
+                let mut auth = false;
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("authorization") {
+                        auth = value.trim() == format!("Bearer {token}");
+                    } else if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                assert!(auth);
+                if let Some(body) = body {
+                    let mut data = vec![0; content_length];
+                    reader.read_exact(&mut data).unwrap();
+                    assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(), body);
+                } else {
+                    assert_eq!(content_length, 0);
+                }
+                let reply = reply.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+        });
+        client.save(READ_TOKEN).unwrap();
+        assert!(client.sessions().err().unwrap().contains("重新登录"));
+        assert!(client.revoke(OTHER).unwrap_err().contains("重新登录"));
+        assert!(client.has_token().unwrap());
+        client.logout().unwrap();
+        assert!(!client.has_token().unwrap());
+
+        client.save(TOKEN).unwrap();
+        let empty = client.profile().unwrap();
+        assert_eq!(empty.revision, 0);
+        assert!(empty.profile.is_none());
+        let ProfileSave::Saved(saved) = client.save_profile(0, &profile).unwrap() else {
+            panic!("expected an updated profile");
+        };
+        assert_eq!(saved.revision, 1);
+        assert_eq!(saved.profile.as_ref(), Some(&profile));
+        assert!(matches!(
+            client.save_profile(0, &profile).unwrap(),
+            ProfileSave::Conflict
+        ));
+        let sessions = client.sessions().unwrap();
+        assert!(sessions[0].current);
+        assert!(!sessions[1].current);
+        client.revoke(&sessions[1].id).unwrap();
+        assert!(client.has_token().unwrap());
+        client.logout().unwrap();
+        assert!(!client.has_token().unwrap());
+        host.join().unwrap();
+    }
+
     // This test requires an isolated gateway and a browser operator. The operator
     // approves, denies, expires a pending grant, then approves and expires a read session.
     #[test]
@@ -377,9 +671,9 @@ mod tests {
         let cancel = AtomicBool::new(false);
         for decision in ["approve", "deny", "expire", "session_expiry"] {
             let challenge = if decision == "approve" {
-                c.start().unwrap()
+                c.start(false).unwrap()
             } else {
-                c.challenge().unwrap()
+                c.challenge("devices:read").unwrap()
             };
             println!(
                 "LIVE {decision} {} {}",
@@ -434,7 +728,7 @@ mod tests {
                 _ => assert_eq!(result.unwrap_err(), "授权码已到期或失效"),
             }
         }
-        let pending = c.challenge().unwrap();
+        let pending = c.challenge("devices:read").unwrap();
         cancel.store(true, Ordering::Release);
         assert_eq!(c.wait(&pending, &cancel).unwrap_err(), "已取消授权");
         assert!(!c.has_token().unwrap());

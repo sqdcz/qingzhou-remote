@@ -94,6 +94,7 @@ internal fun HomeScreen(
     lanDevices: List<Event.LanDevice>,
     server: String,
     plan: NodePlan,
+    onApplyPlan: (NodePlan) -> Unit,
     peer: String,
     onPeerChange: (String) -> Unit,
     pwd: String,
@@ -220,7 +221,7 @@ internal fun HomeScreen(
                 }
                 HomePage.Account -> {
                     pageState.SaveableStateProvider(HomePage.Account.name) {
-                        AccountPanel(directory)
+                        AccountPanel(directory, plan, onApplyPlan)
                     }
                     if (directory.token.isNotEmpty()) {
                         TargetRow(Icons.Default.Devices, "查看账号设备", "打开设备列表") {

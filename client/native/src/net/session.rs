@@ -1196,7 +1196,7 @@ pub fn handshake_host(
     screen: (u32, u32),
     timeout: Duration,
 ) -> Result<u8, String> {
-    handshake_host_auth(conn, expect_session, pwd, screen, timeout).map(|(codec, _)| codec)
+    handshake_host_auth(conn, expect_session, pwd, || screen, timeout).map(|(codec, _)| codec)
 }
 
 /// 与 [`handshake_host`] 相同，但把通过认证的发起方身份带回来。
@@ -1205,7 +1205,27 @@ pub fn handshake_host_auth(
     conn: &mut Conn,
     expect_session: Option<SessionId>,
     pwd: &str,
-    screen: (u32, u32),
+    screen: impl FnOnce() -> (u32, u32),
+    timeout: Duration,
+) -> Result<(u8, Auth), String> {
+    handshake_host_with_passwords(conn, expect_session, &[pwd], screen, timeout)
+}
+
+/// The caller supplies only the current, unexpired one-time LAN codes.
+pub fn handshake_host_lan(
+    conn: &mut Conn,
+    codes: &[&str],
+    screen: impl FnOnce() -> (u32, u32),
+    timeout: Duration,
+) -> Result<(u8, Auth), String> {
+    handshake_host_with_passwords(conn, None, codes, screen, timeout)
+}
+
+fn handshake_host_with_passwords(
+    conn: &mut Conn,
+    expect_session: Option<SessionId>,
+    passwords: &[&str],
+    screen: impl FnOnce() -> (u32, u32),
     timeout: Duration,
 ) -> Result<(u8, Auth), String> {
     let deadline = Instant::now() + timeout;
@@ -1237,7 +1257,7 @@ pub fn handshake_host_auth(
         }
     }
 
-    if auth.digest != auth_digest(pwd, auth.session) {
+    let Some(pwd) = passwords.iter().copied().find(|pwd| auth.digest == auth_digest(pwd, auth.session)) else {
         let _ = conn.send(&Msg::AuthAck(AuthAck {
             ok: false,
             reason: "密码不正确".into(),
@@ -1245,7 +1265,7 @@ pub fn handshake_host_auth(
             codec: qzoj_proto::CODEC_JPEG,
         }));
         return Err("对方密码摘要不正确".into());
-    }
+    };
 
     // 校验通过才启用加密，之后双向都是密文
     let key = qzoj_proto::crypto::derive_key(pwd, auth.session);
@@ -1265,7 +1285,7 @@ pub fn handshake_host_auth(
     conn.send(&Msg::AuthAck(AuthAck {
         ok: true,
         reason: String::new(),
-        screen,
+        screen: screen(),
         codec,
     }))?;
     Ok((codec, auth))
@@ -1278,18 +1298,38 @@ pub fn try_direct(
     pwd: &str,
     viewer_name: &str,
 ) -> Option<(Conn, (u32, u32), u8, Instant)> {
+    try_direct_with_progress(candidates, session, pwd, viewer_name, || {}).ok()
+}
+
+pub enum DirectFailure {
+    Unreachable,
+    Authentication(String),
+}
+
+pub fn try_direct_with_progress(
+    candidates: &[String],
+    session: SessionId,
+    pwd: &str,
+    viewer_name: &str,
+    on_tcp: impl Fn(),
+) -> Result<(Conn, (u32, u32), u8, Instant), DirectFailure> {
+    let mut failure = DirectFailure::Unreachable;
     for (stream, started) in qzoj_proto::endpoint::direct_connections(candidates) {
         let Ok(peer) = stream.peer_addr() else { continue };
         let mut conn = Conn::adopt(stream, super::transport::Path::direct(peer.ip()));
+        on_tcp();
         match handshake_viewer(&mut conn, session, pwd, viewer_name, qzoj_proto::CODEC_ALL, Duration::from_millis(1500)) {
-            Ok((w, h, codec)) => return Some((conn, (w, h), codec, started)),
+            Ok((w, h, codec)) => return Ok((conn, (w, h), codec, started)),
             Err(e) => {
                 crate::app::log_line(&format!("{peer} 握手未通过（{e}），丢弃这条候选"));
                 conn.close();
+                if !matches!(failure, DirectFailure::Authentication(ref reason) if reason == "密码不正确") {
+                    failure = DirectFailure::Authentication(e);
+                }
             }
         }
     }
-    None
+    Err(failure)
 }
 
 pub fn is_private(addr: &str) -> bool {

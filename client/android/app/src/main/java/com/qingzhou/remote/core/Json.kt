@@ -22,7 +22,7 @@ object Json {
     internal fun routeFailureStage(report: String): String? {
         val stage = JSONObject(report).optJSONObject("last_failure")?.opt("stage") as? String
         return when (stage) {
-            "信令注册", "查询设备", "局域网握手", "等待授权", "设备查询", "设备授权",
+            "信令注册", "查询设备", "局域网拨号", "局域网握手", "等待授权", "设备查询", "设备授权",
             "上次成功中继配对", "指定中继分配", "直连握手", "中继连接与握手", "原会话恢复",
             "接收首帧", "中继分配", "中继身份认证", "中继拨号与配对", "局域网授权或首帧" -> stage
             else -> null

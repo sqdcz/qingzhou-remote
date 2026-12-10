@@ -1,31 +1,66 @@
-//! Self-hosted device authorization. Account and ownership changes are local operator actions.
+//! Self-hosted account authorization. Device ownership is assigned by a local operator.
+#[path = "account_credentials.rs"]
+mod credentials;
+#[path = "account_profile.rs"]
+mod profile;
+
 use crate::db::{now, Db};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::net::IpAddr;
+
+const READ_SCOPE: &str = "devices:read";
+const SYNC_SCOPE: &str = "devices:read profiles:sync";
+const SESSION_LIFETIME: i64 = 86_400;
+const MAX_ACTIVE_SESSIONS: i64 = 32;
+
+pub(crate) fn body_limit(path: &str) -> usize {
+    if path == profile::PATH {
+        profile::MAX_REQUEST_BYTES
+    } else {
+        4096
+    }
+}
 
 pub(crate) const HEADERS: &str = concat!(
     "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n",
     "Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n",
 );
 
-pub(crate) fn asset(method: &str, path: &str) -> Option<(&'static str, &'static [u8])> {
-    match (method, path) {
-        ("GET", "/account/activate") => Some((
+pub(crate) fn asset(
+    method: &str,
+    path: &str,
+    registration: bool,
+) -> Option<(&'static str, Cow<'static, [u8]>)> {
+    let (mime, bytes): (&'static str, &'static [u8]) = match (method, path) {
+        ("GET", "/account/activate") => {
+            let template = include_str!("../web/account.html");
+            if registration {
+                let html = template.replace(
+                    "<!-- registration -->",
+                    r#"<p><a href="/account/register">注册轻舟账号</a></p>"#,
+                );
+                return Some(("text/html; charset=utf-8", Cow::Owned(html.into_bytes())));
+            }
+            ("text/html; charset=utf-8", template.as_bytes())
+        }
+        ("GET", "/account/register") if registration => (
             "text/html; charset=utf-8",
-            include_bytes!("../web/account.html"),
-        )),
-        ("GET", "/account/activate.css") => Some((
+            include_bytes!("../web/account_register.html"),
+        ),
+        ("GET", "/account/activate.css") => (
             "text/css; charset=utf-8",
             include_bytes!("../web/account.css"),
-        )),
-        ("GET", "/account/activate.js") => Some((
+        ),
+        ("GET", "/account/activate.js") => (
             "text/javascript; charset=utf-8",
             include_bytes!("../web/account.js"),
-        )),
-        _ => None,
-    }
+        ),
+        _ => return None,
+    };
+    Some((mime, Cow::Borrowed(bytes)))
 }
 
 pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -41,7 +76,28 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         owner TEXT REFERENCES qz_accounts(name), denied INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS qz_read_sessions (
         secret TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES qz_accounts(name), expires INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS qz_session_expiry ON qz_read_sessions(expires);")
+        CREATE INDEX IF NOT EXISTS qz_session_expiry ON qz_read_sessions(expires);")?;
+    let has_scope: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('qz_read_sessions') WHERE name='scope')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_scope {
+        conn.execute_batch(
+            "ALTER TABLE qz_read_sessions ADD COLUMN id TEXT;
+             ALTER TABLE qz_read_sessions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE qz_read_sessions ADD COLUMN scope TEXT NOT NULL DEFAULT 'devices:read';
+             UPDATE qz_read_sessions SET id=lower(hex(randomblob(16))),created_at=expires-86400;
+             ALTER TABLE qz_device_grants ADD COLUMN scope TEXT NOT NULL DEFAULT 'devices:read';
+             ALTER TABLE qz_device_grants ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS qz_session_id ON qz_read_sessions(id);
+         CREATE INDEX IF NOT EXISTS qz_session_owner ON qz_read_sessions(owner,expires);",
+    )?;
+    credentials::migrate(conn)?;
+    profile::migrate(conn)
 }
 
 fn random<const N: usize>() -> Result<String, ()> {
@@ -54,16 +110,19 @@ fn digest(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
 
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+}
+
 pub(crate) fn provision(db: &Db, args: &[String]) -> Result<String, String> {
     let usage =
         "用法：qzoj-server account create <账号> | bind <账号> <设备ID> | unbind <账号> <设备ID>";
     let name = args.get(1).ok_or(usage)?;
-    if name.is_empty()
-        || name.len() > 64
-        || !name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
-    {
+    if !valid_name(name) {
         return Err("账号须为 1–64 位 ASCII 字母、数字、点、下划线或连字符".into());
     }
     let conn = db.lock().map_err(|_| "数据库不可用")?;
@@ -123,20 +182,52 @@ fn bearer(auth: &str) -> Result<&str, Reply> {
         .map(|(_, token)| token)
         .ok_or_else(|| error(401, "invalid_token"))
 }
-fn authenticated(conn: &Connection, auth: &str) -> Result<String, Reply> {
+struct Session {
+    owner: String,
+    id: String,
+    scope: String,
+}
+
+impl Session {
+    fn require_sync(&self) -> Result<(), Reply> {
+        if self.scope != SYNC_SCOPE {
+            return Err(error(403, "insufficient_scope"));
+        }
+        Ok(())
+    }
+}
+
+fn authenticated(conn: &Connection, auth: &str) -> Result<Session, Reply> {
     conn.query_row(
-        "SELECT owner FROM qz_read_sessions WHERE secret=?1 AND expires>?2",
+        "SELECT owner,id,scope FROM qz_read_sessions WHERE secret=?1 AND expires>?2",
         params![digest(bearer(auth)?), now()],
-        |r| r.get(0),
+        |r| {
+            Ok(Session {
+                owner: r.get(0)?,
+                id: r.get(1)?,
+                scope: r.get(2)?,
+            })
+        },
     )
     .optional()
     .map_err(internal)?
     .ok_or_else(|| error(401, "invalid_token"))
 }
+
+fn scope(value: Option<&Value>, default: &'static str) -> Result<&'static str, Reply> {
+    match value {
+        None => Ok(default),
+        Some(value) if value.as_str() == Some(READ_SCOPE) => Ok(READ_SCOPE),
+        Some(value) if value.as_str() == Some(SYNC_SCOPE) => Ok(SYNC_SCOPE),
+        _ => Err(error(400, "invalid_scope")),
+    }
+}
+
 pub(crate) fn identity(db: &Db, auth: &str) -> Result<String, Reply> {
     let conn = db.lock().map_err(internal)?;
-    authenticated(&conn, auth)
+    Ok(authenticated(&conn, auth)?.owner)
 }
+
 pub(crate) fn route(
     db: &Db,
     method: &str,
@@ -144,17 +235,35 @@ pub(crate) fn route(
     auth: &str,
     body: &[u8],
     peer: IpAddr,
+    registration: bool,
 ) -> Reply {
     let run = || -> Result<Reply, Reply> {
+        if body.len() > body_limit(path) {
+            return Err(error(400, "invalid_request"));
+        }
+        if path == profile::PATH && matches!(method, "GET" | "POST") {
+            let mut conn = db.lock().map_err(internal)?;
+            return profile::route(&mut conn, method, auth, body);
+        }
+        if method == "POST" && path == "/account/register" {
+            return credentials::register(db, body, registration);
+        }
         let data = if method == "POST" {
             serde_json::from_slice(body).map_err(|_| error(400, "invalid_request"))?
         } else {
             Value::Null
         };
+        if method == "POST" && path == "/account/device/approve" {
+            return credentials::approve(db, &data);
+        }
         let mut conn = db.lock().map_err(internal)?;
         let ts = now();
         match (method, path) {
             ("POST", "/account/device/start") => {
+                if !data.is_object() {
+                    return Err(error(400, "invalid_request"));
+                }
+                let scope = scope(data.get("scope"), READ_SCOPE)?;
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(internal)?;
@@ -175,8 +284,8 @@ pub(crate) fn route(
                 let secret = random::<32>().map_err(internal)?;
                 let code = random::<6>().map_err(internal)?.to_ascii_uppercase();
                 tx.execute(
-                    "INSERT INTO qz_device_grants(secret,code,expires,peer) VALUES(?1,?2,?3,?4)",
-                    params![digest(&secret), digest(&code), ts + 600, peer.to_string()],
+                    "INSERT INTO qz_device_grants(secret,code,expires,peer,scope) VALUES(?1,?2,?3,?4,?5)",
+                    params![digest(&secret), digest(&code), ts + 600, peer.to_string(), scope],
                 )
                 .map_err(internal)?;
                 tx.commit().map_err(internal)?;
@@ -185,38 +294,25 @@ pub(crate) fn route(
                     json!({"device_code":secret,"user_code":code,"verification_uri":"/account/activate","expires_in":600,"interval":5}),
                 ))
             }
-            ("POST", "/account/device/approve") => {
-                let denied = match field(&data, "decision")? {
-                    "approve" => false,
-                    "deny" => true,
-                    _ => return Err(error(400, "invalid_request")),
-                };
-                let key = field(&data, "login_key")?;
-                let name = field(&data, "account")?;
-                let code = field(&data, "user_code")?.trim().to_ascii_uppercase();
-                let n = conn
-                    .execute(
-                        "UPDATE qz_device_grants SET owner=?1,denied=?2
-                     WHERE code=?3 AND expires>?4 AND owner IS NULL
-                     AND EXISTS(SELECT 1 FROM qz_accounts WHERE name=?1 AND login_hash=?5)",
-                        params![name, denied, digest(&code), ts, digest(key)],
-                    )
-                    .map_err(internal)?;
-                if n != 1 {
-                    return Err(error(400, "invalid_grant"));
-                }
-                Ok((200, json!({"ok":true})))
+            ("POST", "/account/device/scope") => {
+                let code = credentials::code_hash(&data)?;
+                let scope: String = conn.query_row(
+                    "SELECT scope FROM qz_device_grants WHERE code=?1 AND expires>?2 AND owner IS NULL",
+                    params![code, ts], |r| r.get(0),
+                ).optional().map_err(internal)?.ok_or_else(|| error(400, "invalid_grant"))?;
+                Ok((200, json!({"scope":scope})))
             }
             ("POST", "/account/device/token") => {
                 let hash = digest(field(&data, "device_code")?);
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(internal)?;
-                let row: Option<(Option<String>, bool, i64)> = tx.query_row(
-                    "SELECT owner,denied,next_poll FROM qz_device_grants WHERE secret=?1 AND expires>?2",
-                    params![hash, ts], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                let row: Option<(Option<String>, bool, i64, String)> = tx.query_row(
+                    "SELECT owner,denied,next_poll,scope FROM qz_device_grants WHERE secret=?1 AND expires>?2",
+                    params![hash, ts], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 ).optional().map_err(internal)?;
-                let (owner, denied, next) = row.ok_or_else(|| error(400, "invalid_grant"))?;
+                let (owner, denied, next, scope) =
+                    row.ok_or_else(|| error(400, "invalid_grant"))?;
                 if next > ts {
                     return Err(error(400, "slow_down"));
                 }
@@ -235,20 +331,31 @@ pub(crate) fn route(
                     tx.commit().map_err(internal)?;
                     return Err(error(400, "access_denied"));
                 }
+                let count: i64 = tx
+                    .query_row(
+                        "SELECT count(*) FROM qz_read_sessions WHERE owner=?1 AND expires>?2",
+                        params![owner, ts],
+                        |r| r.get(0),
+                    )
+                    .map_err(internal)?;
+                if count >= MAX_ACTIVE_SESSIONS {
+                    return Err(error(429, "session_limit"));
+                }
                 let token = format!("qza_{}", random::<32>().map_err(internal)?);
+                let id = random::<16>().map_err(internal)?;
                 tx.execute(
-                    "INSERT INTO qz_read_sessions(secret,owner,expires) VALUES(?1,?2,?3)",
-                    params![digest(&token), owner, ts + 86400],
+                    "INSERT INTO qz_read_sessions(secret,owner,expires,id,created_at,scope) VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![digest(&token), owner, ts + SESSION_LIFETIME, id, ts, scope],
                 )
                 .map_err(internal)?;
                 tx.commit().map_err(internal)?;
                 Ok((
                     200,
-                    json!({"account":owner,"access_token":token,"expires_in":86400,"scope":"devices:read","token_type":"Bearer"}),
+                    json!({"account":owner,"access_token":token,"expires_in":SESSION_LIFETIME,"scope":scope,"token_type":"Bearer"}),
                 ))
             }
             ("GET", "/account/devices") => {
-                let owner = authenticated(&conn, auth)?;
+                let owner = authenticated(&conn, auth)?.owner;
                 let mut stmt = conn
                     .prepare(
                         "SELECT d.id,d.name,d.platform,d.online,d.last_seen FROM devices d
@@ -268,13 +375,44 @@ pub(crate) fn route(
                     .map_err(internal)?;
                 Ok((200, json!({"account":owner,"devices":devices})))
             }
-            ("POST", "/account/logout") => {
-                authenticated(&conn, auth)?;
-                conn.execute(
-                    "DELETE FROM qz_read_sessions WHERE secret=?1",
-                    [digest(bearer(auth)?)],
-                )
-                .map_err(internal)?;
+            ("GET", "/account/sessions") => {
+                let tx = conn.transaction().map_err(internal)?;
+                let session = authenticated(&tx, auth)?;
+                session.require_sync()?;
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id,created_at,expires,scope FROM qz_read_sessions
+                     WHERE owner=?1 AND expires>?2 ORDER BY created_at DESC,id",
+                    )
+                    .map_err(internal)?;
+                let sessions = stmt.query_map(params![session.owner,ts], |r| {
+                    let id: String = r.get(0)?;
+                    Ok(json!({"id":id,"created_at":r.get::<_,i64>(1)?,"expires_at":r.get::<_,i64>(2)?,
+                              "scope":r.get::<_,String>(3)?,"current":id==session.id}))
+                }).map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
+                Ok((200, json!({"sessions":sessions})))
+            }
+            ("POST", "/account/logout" | "/account/sessions/revoke") => {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(internal)?;
+                let session = authenticated(&tx, auth)?;
+                let target = if path == "/account/logout" {
+                    session.id.as_str()
+                } else {
+                    session.require_sync()?;
+                    field(&data, "session_id")?
+                };
+                let n = tx
+                    .execute(
+                        "DELETE FROM qz_read_sessions WHERE id=?1 AND owner=?2 AND expires>?3",
+                        params![target, session.owner, ts],
+                    )
+                    .map_err(internal)?;
+                if n != 1 {
+                    return Err(error(404, "session_not_found"));
+                }
+                tx.commit().map_err(internal)?;
                 Ok((200, json!({"ok":true})))
             }
             _ => Err(error(404, "not_found")),

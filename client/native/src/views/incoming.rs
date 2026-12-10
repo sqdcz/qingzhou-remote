@@ -101,7 +101,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
             );
 
             // 倒计时
-            let left = crate::net_task::CONSENT_TIMEOUT.saturating_sub(req.at.elapsed()).as_secs();
+            let left = req.remaining().as_secs();
             text(
                 &p,
                 pos2(rect.right() - 20.0, rect.top() + 30.0),
@@ -190,7 +190,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                     &p,
                     pos2(box_r.right() + 8.0, trust_r.center().y),
                     Align2::LEFT_CENTER,
-                    "信任此设备，验证设备密钥后可按此权限接入",
+                    "验证设备后保存权限，每次连接仍需确认",
                     theme::FONT_SMALL,
                     pal.text_secondary,
                 );

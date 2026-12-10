@@ -4,22 +4,39 @@ use std::sync::{
     mpsc, Arc,
 };
 
-use crate::account_client::{AccountClient, DeviceList, TailscaleList};
+use qzoj_proto::profile::{NodeProfile, SelectionPolicy};
+
+use crate::account_client::{
+    AccountClient, AccountSession, DeviceList, ProfileSave, SyncedProfile, TailscaleList,
+};
 use crate::app::State;
 use crate::widgets::{button, card_ret, BtnKind};
 
 enum Request {
     Restore,
-    Login,
+    Login { sync: bool },
     Refresh,
     Logout,
     Tailscale,
+    ReadProfile,
+    SaveProfile { revision: u64, profile: NodeProfile },
+    Sessions,
+    Revoke(String),
+}
+
+enum ProfileConfirmation {
+    Publish { revision: u64, profile: NodeProfile },
+    Restore(NodeProfile),
 }
 enum Event {
     Code(String, String),
     HasToken(bool),
     Devices(DeviceList),
     Tailscale(TailscaleList),
+    Profile(Option<SyncedProfile>),
+    Sessions(Vec<AccountSession>),
+    Revoked(String),
+    Notice(&'static str),
     Finished(Result<(), String>),
 }
 
@@ -27,8 +44,13 @@ pub struct AccountPanel {
     origin: String,
     restore: bool,
     signed_in: bool,
+    request_sync: bool,
     list: Option<DeviceList>,
     tailscale: Option<TailscaleList>,
+    profile: Option<SyncedProfile>,
+    profile_confirmation: Option<ProfileConfirmation>,
+    sessions: Option<Vec<AccountSession>>,
+    notice: &'static str,
     pending: Option<mpsc::Receiver<Event>>,
     cancel: Arc<AtomicBool>,
     code: Option<(String, String)>,
@@ -49,8 +71,13 @@ impl AccountPanel {
             restore: !origin.is_empty(),
             origin,
             signed_in: false,
+            request_sync: true,
             list: None,
             tailscale: None,
+            profile: None,
+            profile_confirmation: None,
+            sessions: None,
+            notice: "",
             pending: None,
             cancel: Default::default(),
             code: None,
@@ -63,6 +90,7 @@ impl AccountPanel {
             return;
         }
         self.error.clear();
+        self.notice = "";
         let origin = self.origin.trim().to_owned();
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
@@ -74,48 +102,83 @@ impl AccountPanel {
                 let _ = tx.send(event);
                 ctx.request_repaint();
             };
-            let result = (|| {
-                let client = AccountClient::new(&origin)?;
-                match request {
-                    Request::Login => {
+            let result = AccountClient::new(&origin).and_then(|client| {
+                let result = (|| match request {
+                    Request::Login { sync } => {
                         crate::store::write_atomic(
                             &crate::store::data_dir().join("account-origin.txt"),
                             origin.as_bytes(),
                         )
                         .map_err(|e| format!("保存账号服务地址失败：{e}"))?;
-                        let challenge = client.start()?;
+                        let challenge = client.start(sync)?;
                         emit(Event::Code(
                             challenge.user_code.clone(),
                             challenge.verification_url.clone(),
                         ));
                         client.wait(&challenge, &cancel)?;
+                        emit(Event::HasToken(true));
+                        emit(Event::Devices(client.devices()?));
+                        Ok(())
                     }
                     Request::Logout => {
-                        let result = client.logout();
-                        emit(Event::HasToken(client.has_token()?));
-                        return result;
+                        client.logout()?;
+                        emit(Event::HasToken(false));
+                        emit(Event::Notice("当前账号会话已撤销"));
+                        Ok(())
                     }
                     Request::Tailscale => {
-                        let devices = client.tailscale_devices();
-                        if devices.is_err() {
-                            emit(Event::HasToken(client.has_token()?));
+                        emit(Event::Tailscale(client.tailscale_devices()?));
+                        Ok(())
+                    }
+                    Request::ReadProfile => {
+                        emit(Event::Profile(None));
+                        emit(Event::Profile(Some(client.profile()?)));
+                        Ok(())
+                    }
+                    Request::SaveProfile { revision, profile } => {
+                        // A lost response may follow a successful write. Read the revision before retrying.
+                        emit(Event::Profile(None));
+                        match client.save_profile(revision, &profile)? {
+                            ProfileSave::Saved(profile) => {
+                                emit(Event::Profile(Some(profile)));
+                                emit(Event::Notice("本机节点配置已上传"));
+                                Ok(())
+                            }
+                            ProfileSave::Conflict => match client.profile() {
+                                Ok(profile) => {
+                                    emit(Event::Profile(Some(profile)));
+                                    Err("服务器配置已更新。请查看最新配置后再决定是否覆盖。".into())
+                                }
+                                Err(error) => {
+                                    Err(format!("服务器配置已更新，读取最新配置失败：{error}"))
+                                }
+                            },
                         }
-                        emit(Event::Tailscale(devices?));
-                        return Ok(());
                     }
-                    Request::Refresh | Request::Restore => {}
-                }
-                let present = client.has_token()?;
-                emit(Event::HasToken(present));
-                if present {
-                    let devices = client.devices();
-                    if devices.is_err() {
-                        emit(Event::HasToken(client.has_token()?));
+                    Request::Sessions => {
+                        emit(Event::Sessions(client.sessions()?));
+                        Ok(())
                     }
-                    emit(Event::Devices(devices?));
+                    Request::Revoke(id) => {
+                        client.revoke(&id)?;
+                        emit(Event::Revoked(id));
+                        emit(Event::Notice("所选账号会话已撤销"));
+                        Ok(())
+                    }
+                    Request::Refresh | Request::Restore => {
+                        let present = client.has_token()?;
+                        emit(Event::HasToken(present));
+                        if present {
+                            emit(Event::Devices(client.devices()?));
+                        }
+                        Ok(())
+                    }
+                })();
+                if result.is_err() && matches!(client.has_token(), Ok(false)) {
+                    emit(Event::HasToken(false));
                 }
-                Ok(())
-            })();
+                result
+            });
             emit(Event::Finished(result));
         });
     }
@@ -132,10 +195,21 @@ impl AccountPanel {
                     if !signed_in {
                         self.list = None;
                         self.tailscale = None;
+                        self.profile = None;
+                        self.profile_confirmation = None;
+                        self.sessions = None;
                     }
                 }
                 Ok(Event::Devices(list)) => self.list = Some(list),
                 Ok(Event::Tailscale(list)) => self.tailscale = Some(list),
+                Ok(Event::Profile(profile)) => self.profile = profile,
+                Ok(Event::Sessions(sessions)) => self.sessions = Some(sessions),
+                Ok(Event::Revoked(id)) => {
+                    if let Some(sessions) = &mut self.sessions {
+                        sessions.retain(|session| session.id != id);
+                    }
+                }
+                Ok(Event::Notice(notice)) => self.notice = notice,
                 Ok(Event::Finished(result)) => {
                     self.error = result.err().unwrap_or_default();
                     self.code = None;
@@ -185,9 +259,15 @@ pub fn settings(ui: &mut egui::Ui, st: &mut State) {
         ui.label(account.status());
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            if ui.button("查看账号设备").clicked() {
+            if ui.button("管理设备、节点和会话").clicked() {
                 super::devices::open_account(st);
-            } else if ui.add_enabled(st.account.pending.is_none(), egui::Button::new("退出登录")).clicked() {
+            } else if ui
+                .add_enabled(
+                    st.account.pending.is_none(),
+                    egui::Button::new("退出并撤销本机会话"),
+                )
+                .clicked()
+            {
                 st.account.start(ui.ctx(), Request::Logout);
             }
         });
@@ -198,7 +278,7 @@ pub fn settings(ui: &mut egui::Ui, st: &mut State) {
 }
 
 fn login_form(ui: &mut egui::Ui, account: &mut AccountPanel) {
-    ui.label("输入管理员提供的账号服务地址，再在浏览器中确认授权。");
+    ui.label("打开自托管账号服务，在浏览器中登录并授权。可用的注册入口由管理员开启。");
     ui.label("账号服务地址");
     ui.add_enabled(
         account.pending.is_none(),
@@ -219,11 +299,24 @@ fn login_form(ui: &mut egui::Ui, account: &mut AccountPanel) {
                 account.cancel.store(true, Ordering::Release);
             }
         });
-    } else if ui.add_enabled(
-        account.pending.is_none() && !account.origin.trim().is_empty(),
-        egui::Button::new("登录轻舟账号"),
-    ).clicked() {
-        account.start(ui.ctx(), Request::Login);
+    } else {
+        ui.add_enabled_ui(account.pending.is_none(), |ui| {
+            ui.checkbox(&mut account.request_sync, "同时授权节点同步和会话管理");
+            if ui
+                .add_enabled(
+                    !account.origin.trim().is_empty(),
+                    egui::Button::new("登录轻舟账号"),
+                )
+                .clicked()
+            {
+                account.start(
+                    ui.ctx(),
+                    Request::Login {
+                        sync: account.request_sync,
+                    },
+                );
+            }
+        });
     }
 }
 
@@ -232,11 +325,17 @@ fn request_status(ui: &mut egui::Ui, account: &AccountPanel) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.spinner();
-            ui.weak(if account.code.is_some() { "正在等待浏览器授权…" } else { "正在等待账号服务…" });
+            ui.weak(if account.code.is_some() {
+                "正在等待浏览器授权…"
+            } else {
+                "正在等待账号服务…"
+            });
         });
     }
     if !account.error.is_empty() {
         ui.colored_label(ui.visuals().error_fg_color, &account.error);
+    } else if !account.notice.is_empty() {
+        ui.label(account.notice);
     }
 }
 
@@ -309,13 +408,188 @@ mod account_ui_tests {
     }
 }
 
+fn show_profile(ui: &mut egui::Ui, profile: &NodeProfile) {
+    ui.strong(&profile.name);
+    ui.label(format!("信令：{}", profile.signals.join("、")));
+    if !profile.relays.is_empty() {
+        ui.label(format!("中继：{}", profile.relays.join("、")));
+    }
+    if !profile.sunshine_hosts.is_empty() {
+        ui.label(format!(
+            "Sunshine 候选地址：{}",
+            profile.sunshine_hosts.join("、")
+        ));
+    }
+    let policy = match &profile.policy {
+        SelectionPolicy::Automatic => "自动".into(),
+        SelectionPolicy::Ordered => "按顺序".into(),
+        SelectionPolicy::LockedSignal { address } => format!("锁定信令 {address}"),
+        SelectionPolicy::ForcedRelay { address } => format!("强制中继 {address}"),
+    };
+    ui.label(format!("选路：{policy}"));
+}
+
+fn profile_sync(ui: &mut egui::Ui, account: &mut AccountPanel) -> Option<NodeProfile> {
+    ui.strong("节点配置同步");
+    ui.label("同步当前节点配置、地址顺序和选路策略。远控密码、授权凭据和设备权限仍由各端管理。");
+    let mut action = None;
+    let mut restore = None;
+    ui.add_enabled_ui(account.pending.is_none(), |ui| {
+        if let Some(cloud) = &account.profile {
+            if let Some(profile) = &cloud.profile {
+                ui.collapsing(
+                    format!("服务器配置 · 版本 {}", cloud.revision),
+                    |ui| {
+                        show_profile(ui, profile);
+                    },
+                );
+            } else {
+                ui.weak("服务器暂无节点配置");
+            }
+        }
+        if let Some(confirmation) = &account.profile_confirmation {
+            match confirmation {
+                ProfileConfirmation::Publish { revision, profile } => {
+                    ui.label(if *revision == 0 {
+                        "将以下本机配置保存到账号服务。"
+                    } else {
+                        "将以下本机配置覆盖服务器配置。"
+                    });
+                    show_profile(ui, profile);
+                    if ui.button("确认上传本机配置").clicked() {
+                        action = Some(Request::SaveProfile {
+                            revision: *revision,
+                            profile: profile.clone(),
+                        });
+                    }
+                }
+                ProfileConfirmation::Restore(profile) => {
+                    ui.label("将激活下列配置，覆盖本机同名配置，并重新连接信令。");
+                    show_profile(ui, profile);
+                    if ui.button("确认恢复并应用").clicked() {
+                        restore = Some(profile.clone());
+                    }
+                }
+            }
+            if action.is_some() || restore.is_some() || ui.small_button("取消").clicked() {
+                account.profile_confirmation = None;
+            }
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("读取服务器配置").clicked() {
+                    action = Some(Request::ReadProfile);
+                }
+                if let Some(cloud) = &account.profile {
+                    if ui.button("上传本机配置…").clicked() {
+                        match crate::store::load_active_profile() {
+                            Ok(profile) => {
+                                account.error.clear();
+                                account.notice = "";
+                                account.profile_confirmation = Some(ProfileConfirmation::Publish {
+                                    revision: cloud.revision,
+                                    profile,
+                                });
+                            }
+                            Err(error) => account.error = error,
+                        }
+                    }
+                    if let Some(profile) = &cloud.profile {
+                        if ui.button("恢复服务器配置…").clicked() {
+                            account.error.clear();
+                            account.notice = "";
+                            account.profile_confirmation =
+                                Some(ProfileConfirmation::Restore(profile.clone()));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if let Some(request) = action {
+        account.start(ui.ctx(), request);
+    }
+    restore
+}
+
+fn session_duration(seconds: i64) -> String {
+    if seconds >= 3600 {
+        format!("{} 小时", seconds / 3600)
+    } else if seconds >= 60 {
+        format!("{} 分钟", seconds / 60)
+    } else {
+        format!("{seconds} 秒")
+    }
+}
+
+fn account_sessions(ui: &mut egui::Ui, account: &mut AccountPanel) {
+    ui.strong("账号登录会话");
+    let mut action = None;
+    ui.add_enabled_ui(account.pending.is_none(), |ui| {
+        if ui.button("刷新会话列表").clicked() {
+            action = Some(Request::Sessions);
+        }
+        let Some(sessions) = &account.sessions else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        for session in sessions {
+            ui.push_id(&session.id, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if session.current {
+                        ui.strong("本机会话");
+                    } else {
+                        ui.label("其他会话");
+                        ui.monospace(&session.id);
+                    }
+                    let scope = if session
+                        .scope
+                        .split_whitespace()
+                        .any(|s| s == "profiles:sync")
+                    {
+                        "读取设备、同步节点、管理会话"
+                    } else {
+                        "读取设备"
+                    };
+                    ui.weak(scope);
+                    let age = session_duration(now.saturating_sub(session.created_at).max(0));
+                    let remaining = session_duration(session.expires_at.saturating_sub(now).max(0));
+                    ui.weak(format!("创建于 {age}前 · {remaining}后到期"));
+                    let label = if session.current {
+                        "退出并撤销本机会话"
+                    } else {
+                        "撤销"
+                    };
+                    if ui.button(label).clicked() {
+                        action = Some(if session.current {
+                            Request::Logout
+                        } else {
+                            Request::Revoke(session.id.clone())
+                        });
+                    }
+                });
+            });
+        }
+    });
+    if let Some(request) = action {
+        account.start(ui.ctx(), request);
+    }
+}
+
 pub fn devices(ui: &mut egui::Ui, st: &mut State) {
     let pal = st.pal();
     let account = &mut st.account;
     account.poll(ui.ctx());
     let mut target = None;
     card_ret(ui, &pal, egui::Margin::same(16), |ui| {
-        ui.label(egui::RichText::new("轻舟账号设备").size(17.0).strong().color(pal.text));
+        ui.label(
+            egui::RichText::new("轻舟账号设备")
+                .size(17.0)
+                .strong()
+                .color(pal.text),
+        );
         if account.signed_in {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
@@ -324,7 +598,7 @@ pub fn devices(ui: &mut egui::Ui, st: &mut State) {
                     if ui.button("刷新设备").clicked() {
                         account.start(ui.ctx(), Request::Refresh);
                     }
-                    if ui.button("退出登录").clicked() {
+                    if ui.button("退出并撤销本机会话").clicked() {
                         account.start(ui.ctx(), Request::Logout);
                     }
                 });
@@ -335,17 +609,30 @@ pub fn devices(ui: &mut egui::Ui, st: &mut State) {
                     ui.label("请管理员将设备绑定到此账号，完成后点击刷新设备。");
                 }
                 for d in &list.devices {
-                    egui::Frame::new().fill(pal.bg_subtle).corner_radius(8)
-                        .inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                    egui::Frame::new()
+                        .fill(pal.bg_subtle)
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.strong(&d.name);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.weak(format!("{} · {}", d.id, d.platform));
-                                ui.colored_label(if d.online { pal.success } else { pal.text_secondary }, if d.online { "在线" } else { "离线" });
+                                ui.colored_label(
+                                    if d.online {
+                                        pal.success
+                                    } else {
+                                        pal.text_secondary
+                                    },
+                                    if d.online { "在线" } else { "离线" },
+                                );
                                 if d.id == st.id {
                                     ui.small("本机");
-                                } else if ui.add_enabled(d.online, egui::Button::new("连接")).clicked() {
+                                } else if ui
+                                    .add_enabled(d.online, egui::Button::new("连接"))
+                                    .clicked()
+                                {
                                     target = Some((d.id.clone(), d.name.clone()));
                                 }
                             });
@@ -353,29 +640,71 @@ pub fn devices(ui: &mut egui::Ui, st: &mut State) {
                 }
             }
         } else {
-            ui.label(egui::RichText::new("登录后可查看管理员分配给你的设备。").color(pal.text_secondary));
+            ui.label(
+                egui::RichText::new("登录后可查看管理员分配给你的设备。").color(pal.text_secondary),
+            );
             ui.add_space(6.0);
             login_form(ui, account);
         }
-        request_status(ui, account);
     });
+
+    if account.signed_in {
+        ui.add_space(12.0);
+        let restored = card_ret(ui, &pal, egui::Margin::same(16), |ui| {
+            profile_sync(ui, account)
+        });
+        if let Some(profile) = restored {
+            match crate::store::activate_profile(&profile) {
+                Ok(()) => {
+                    st.services.reconnect = true;
+                    account.notice = "服务器节点配置已应用";
+                }
+                Err(error) => account.error = error,
+            }
+        }
+        ui.add_space(12.0);
+        card_ret(ui, &pal, egui::Margin::same(16), |ui| {
+            account_sessions(ui, account)
+        });
+    }
+    request_status(ui, account);
 
     ui.add_space(12.0);
     card_ret(ui, &pal, egui::Margin::same(16), |ui| {
-        ui.label(egui::RichText::new("第三方设备入口").size(17.0).strong().color(pal.text));
-        ui.label(egui::RichText::new("在服务商页面登录后查看各自的设备。").color(pal.text_secondary));
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            ui.hyperlink_to("打开 Osmium 账号页", "https://web.osmiumremote.org/");
-            ui.hyperlink_to("打开 Tailscale 设备页", "https://login.tailscale.com/admin/machines");
-        });
+        ui.label(
+            egui::RichText::new("第三方设备入口")
+                .size(17.0)
+                .strong()
+                .color(pal.text),
+        );
+        ui.strong("Osmium");
+        ui.label("在 Osmium 网页登录，账号设备在该网页查看。");
+        ui.hyperlink_to("打开 Osmium 账号页", "https://web.osmiumremote.org/");
+        ui.strong("CrossDesk");
+        ui.label("在设置的「服务器与第三方服务」打开 CrossDesk 节点，使用设备 ID 和密码配对。");
+        ui.strong("Tailscale");
+        ui.label("管理员可将 tailnet 设备分配给你的轻舟账号，供只读查看。");
+        ui.hyperlink_to(
+            "打开 Tailscale 设备页",
+            "https://login.tailscale.com/admin/machines",
+        );
         if account.signed_in {
             ui.add_space(6.0);
             ui.separator();
             ui.label("管理员配置的 Tailscale 只读目录");
-            if ui.add_enabled_ui(account.pending.is_none(), |ui| {
-                button(ui, &pal, "读取 Tailscale 设备", BtnKind::Ghost, egui::vec2(145.0, 30.0)).clicked()
-            }).inner {
+            if ui
+                .add_enabled_ui(account.pending.is_none(), |ui| {
+                    button(
+                        ui,
+                        &pal,
+                        "读取 Tailscale 设备",
+                        BtnKind::Ghost,
+                        egui::vec2(145.0, 30.0),
+                    )
+                    .clicked()
+                })
+                .inner
+            {
                 account.start(ui.ctx(), Request::Tailscale);
             }
             if let Some(list) = &account.tailscale {

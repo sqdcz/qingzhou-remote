@@ -9,6 +9,7 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import com.qingzhou.remote.NodePlan
 import kotlinx.coroutines.CancellationException
 import androidx.compose.runtime.*
 import java.io.File
@@ -38,7 +39,23 @@ internal fun verificationPage(base: URI, path: String): URI {
 
 internal data class DirectoryDevice(val id: String, val name: String, val platform: String, val online: Boolean, val lastSeen: Long)
 internal data class TailDevice(val name: String, val addresses: List<String>, val os: String)
-internal class AccountError(val status: Int, val reason: String) : Exception("账号服务返回 HTTP $status")
+internal const val DIRECTORY_SCOPE = "devices:read"
+internal const val PROFILE_SCOPE = "profiles:sync"
+
+internal fun hasSyncScope(scope: String): Boolean = PROFILE_SCOPE in scope.split(' ')
+
+internal data class AccountProfile(val revision: Long, val plan: NodePlan?)
+internal data class AccountSession(val id: String, val createdAt: Long, val expiresAt: Long, val current: Boolean, val scope: String)
+internal class AccountError(val status: Int, val reason: String) : Exception("账号服务返回 HTTP $status") {
+    val revisionConflict get() = status == 409 && reason == "revision_conflict"
+}
+
+private fun JSONObject.accountProfile(): AccountProfile {
+    val revision = getLong("revision")
+    val profile = if (get("profile") == JSONObject.NULL) null else getJSONObject("profile")
+    check(revision >= 0 && (revision == 0L) == (profile == null)) { "服务器节点版本无效" }
+    return AccountProfile(revision, profile?.let { NodePlan.imported(it.toString()) })
+}
 
 internal class AccountDirectory(context: Context) {
     private val file = AtomicFile(File(context.noBackupFilesDir, "account-directory.enc"))
@@ -63,6 +80,11 @@ internal class AccountDirectory(context: Context) {
         private set
     var token by mutableStateOf(saved.optString("token"))
         private set
+    var scope by mutableStateOf(saved.optString("scope", DIRECTORY_SCOPE))
+        private set
+    val hasSyncGrant get() = hasSyncScope(scope)
+    var sessions by mutableStateOf<List<AccountSession>?>(null)
+        private set
     var deviceCode by mutableStateOf(saved.optString("deviceCode"))
         private set
     var userCode by mutableStateOf(saved.optString("userCode"))
@@ -85,7 +107,7 @@ internal class AccountDirectory(context: Context) {
     private fun persist() {
         val json = JSONObject().put("origin", origin).put("account", account).put("token", token)
             .put("deviceCode", deviceCode).put("userCode", userCode).put("browserUrl", browserUrl)
-            .put("expires", expires).put("interval", interval)
+            .put("expires", expires).put("interval", interval).put("scope", scope)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key())
         val sealedBytes = cipher.iv + cipher.doFinal(json.toString().toByteArray())
@@ -118,7 +140,7 @@ internal class AccountDirectory(context: Context) {
 
     suspend fun start(input: String) {
         val base = accountOrigin(input)
-        val result = request(base, "account/device/start", JSONObject())
+        val result = request(base, "account/device/start", JSONObject().put("scope", "$DIRECTORY_SCOPE $PROFILE_SCOPE"))
         val url = verificationPage(base, result.getString("verification_uri"))
         val code = result.getString("device_code")
         val display = result.getString("user_code")
@@ -137,7 +159,10 @@ internal class AccountDirectory(context: Context) {
         if (code != deviceCode) return
         val name = response.getString("account")
         val access = response.getString("access_token")
+        check(name.isNotBlank() && access.isNotBlank()) { "账号服务返回了空会话" }
+        check(response.optString("token_type", "Bearer").equals("Bearer", ignoreCase = true)) { "账号服务返回了未知会话类型" }
         account = name
+        scope = response.optString("scope", DIRECTORY_SCOPE)
         token = access
         clearChallenge()
         notice = ""
@@ -185,12 +210,54 @@ internal class AccountDirectory(context: Context) {
         }
     }
 
+    suspend fun loadProfile(): AccountProfile =
+        request(accountOrigin(origin), "account/profile", bearer = token).accountProfile()
+
+    suspend fun uploadProfile(plan: NodePlan, baseRevision: Long): AccountProfile {
+        val profile = JSONObject(plan.exportProfile())
+        val body = JSONObject().put("base_revision", baseRevision).put("profile", profile)
+        return request(accountOrigin(origin), "account/profile", body, token).accountProfile()
+    }
+
+    suspend fun loadSessions() {
+        val access = token
+        val rows = request(accountOrigin(origin), "account/sessions", bearer = access).getJSONArray("sessions")
+        val loaded = List(rows.length()) { index -> rows.getJSONObject(index).let {
+            AccountSession(it.getString("id"), it.getLong("created_at"), it.getLong("expires_at"),
+                it.getBoolean("current"), it.getString("scope"))
+        } }
+        if (token == access) sessions = loaded
+    }
+
+    suspend fun revokeSession(session: AccountSession): Boolean {
+        val access = token
+        val revoked = try {
+            val response = request(accountOrigin(origin), "account/sessions/revoke",
+                JSONObject().put("session_id", session.id), access)
+            check(response.getBoolean("ok")) { "服务器未确认撤销" }
+            true
+        } catch (e: AccountError) {
+            if (e.status != 404 || e.reason != "session_not_found" || session.current) throw e
+            false
+        }
+        if (token != access) return revoked
+        if (session.current) {
+            clearLogin()
+            notice = "此会话已撤销，本机已退出。"
+        } else {
+            sessions = sessions?.filterNot { it.id == session.id }
+        }
+        return revoked
+    }
+
     suspend fun logout() {
         val access = token
         val base = accountOrigin(origin)
         clearLogin()
-        try { request(base, "account/logout", JSONObject(), access) }
-        catch (e: CancellationException) { throw e }
+        try {
+            check(request(base, "account/logout", JSONObject(), access).getBoolean("ok")) { "服务器未确认撤销" }
+            notice = "已退出账号。"
+        } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             if (e !is AccountError || e.status != 401) notice = "本机已退出，服务器尚未确认撤销。"
         }
@@ -199,6 +266,8 @@ internal class AccountDirectory(context: Context) {
     fun clearLogin() {
         token = ""
         account = ""
+        scope = DIRECTORY_SCOPE
+        sessions = null
         devices = emptyList()
         tailDevices = emptyList()
         tailStatus = ""

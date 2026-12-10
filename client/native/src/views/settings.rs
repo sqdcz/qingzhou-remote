@@ -612,7 +612,7 @@ fn security(ui: &mut Ui, st: &mut State) {
             &pal,
             "安全密码",
             if st.fixed_pwd_set {
-                "已设置，解锁客户端时使用（加盐存储，不保存明文）"
+                "用于本机解锁和设备 ID 连接。局域网直连请用一次性码"
             } else {
                 "尚未设置，开启锁定前必须先设一个"
             },
@@ -697,7 +697,7 @@ fn security(ui: &mut Ui, st: &mut State) {
             ui,
             &pal,
             "信任的设备",
-            &format!("已保存 {} 台；有设备密钥可验证回访，旧版仍需确认", trusted.len()),
+            &format!("已保存 {} 台，每次连接均需在本机确认", trusted.len()),
             |ui| {
                 if button(ui, &pal, if st.show_trusted { "收起" } else { "管理" }, BtnKind::Ghost, vec2(76.0, 30.0)).clicked() {
                     st.show_trusted = !st.show_trusted;
@@ -711,7 +711,7 @@ fn security(ui: &mut Ui, st: &mut State) {
                     ui.painter(),
                     pos2(ui.cursor().min.x + 4.0, ui.cursor().min.y + 10.0),
                     egui::Align2::LEFT_TOP,
-                    "暂无信任设备。在被控端连接确认框勾选「信任此设备」即可添加。",
+                    "暂无信任设备。批准连接时可保存经密钥验证的设备权限。",
                     theme::FONT_SMALL,
                     pal.text_tertiary,
                 );

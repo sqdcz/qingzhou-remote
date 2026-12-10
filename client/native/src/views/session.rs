@@ -70,7 +70,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
                         viewer.video_bitrate_kbps() as f64 / 1000.0));
                     ui.small(format!("{:.1} 次更新/秒", sess.fps));
                 } else {
-                    ui.small(if waiting_for_approval { "等待对方批准或开始共享" } else { "等待首帧" });
+                    ui.small(if waiting_for_approval { "一次性码已校验，等待对方批准" } else { "等待首帧" });
                 }
             });
         }
@@ -412,7 +412,7 @@ fn capture_input(ui: &egui::Ui, img: Rect, size: Vec2, id: egui::Id, enabled: bo
 fn waiting(p: &egui::Painter, stage: Rect, pal: &Palette, time: f64, waiting_for_approval: bool) {
     let center = stage.center();
     widgets::spinner(p, center - vec2(0.0, 20.0), 12.0, pal.brand, time);
-    let message = if waiting_for_approval { "已建立直连，请让对方批准连接" } else { "已连接，正在等待首帧" };
+    let message = if waiting_for_approval { "一次性码已校验，请让对方批准连接" } else { "已获批准，正在等待首帧" };
     text(p, center + vec2(0.0, 12.0), Align2::CENTER_CENTER, message, theme::FONT_BODY, Color32::WHITE);
 }
 

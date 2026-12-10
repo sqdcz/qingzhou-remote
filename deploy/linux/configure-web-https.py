@@ -31,8 +31,8 @@ def render(host, port, upstream, cert, key):
         proxy_read_timeout 1h;
         proxy_send_timeout 1h;
     }}
-    location ~ ^/account/(?:device/(?:start|token|approve)|activate(?:[.](?:js|css))?|devices|logout|tailscale/devices)$ {{
-        client_max_body_size 8k;
+    location ~ ^/account/(?:device/(?:start|token|approve|scope)|activate(?:[.](?:js|css))?|register|profile|sessions(?:/revoke)?|devices|logout|tailscale/devices)$ {{
+        client_max_body_size 36k;
         proxy_pass http://127.0.0.1:{upstream};
         proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-Proto https;

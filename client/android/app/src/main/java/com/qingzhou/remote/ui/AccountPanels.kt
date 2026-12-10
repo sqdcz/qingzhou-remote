@@ -12,6 +12,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import com.qingzhou.remote.NodePlan
 import kotlinx.coroutines.CancellationException
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
@@ -28,18 +29,21 @@ internal fun DeviceCard(title: String, content: @Composable ColumnScope.() -> Un
     }
 }
 
-private suspend fun AccountDirectory.perform(action: suspend () -> Unit) {
+internal suspend fun AccountDirectory.perform(report: (String) -> Unit = { notice = it }, action: suspend () -> Unit) {
     if (busy) return
     busy = true
-    try { notice = ""; action() }
+    try { report(""); action() }
     catch (e: CancellationException) { throw e }
     catch (e: Exception) {
         if (e is AccountError && e.status == 401) { clearLogin(); notice = "授权已过期，请重新登录。" }
-        else notice = when (e) {
-            is IllegalArgumentException -> "请输入有效的 HTTPS 网关地址。"
-            is AccountError -> e.message.orEmpty()
-            else -> "无法访问账号服务，请检查网关地址和网络后重试。"
-        }
+        else report(when {
+            e is AccountError && e.revisionConflict -> "服务器节点配置已被其他客户端修改，本次上传未写入。请重新查看服务器配置后再确认。"
+            e is AccountError && e.status == 403 -> "当前会话缺少此操作的权限，请重新登录授权。"
+            e is AccountError && e.reason == "invalid_profile" -> "网关拒绝了此节点配置，请检查节点后重试。"
+            e is AccountError && e.reason == "slow_down" -> "请求过于频繁，请稍后重试。"
+            e is AccountError -> e.message.orEmpty()
+            else -> "无法完成操作，请检查网络和账号网关后重试。"
+        })
     } finally { busy = false }
 }
 
@@ -63,9 +67,15 @@ internal fun DirectoryEffects(directory: AccountDirectory) {
             try { directory.poll(code) }
             catch (e: CancellationException) { throw e }
             catch (e: AccountError) {
-                when (e.reason) {
-                    "authorization_pending" -> Unit
-                    "slow_down" -> wait = (wait + 5).coerceAtMost(120)
+                when {
+                    e.reason == "authorization_pending" -> directory.notice = ""
+                    e.reason == "session_limit" -> {
+                        directory.clearChallenge()
+                        directory.notice = "此账号的会话数已达上限，请在已登录的客户端撤销一个会话后重试。"
+                    }
+                    e.reason == "slow_down" || e.status == 429 -> wait = (wait + 5).coerceAtMost(120)
+                    e.reason == "access_denied" -> { directory.clearChallenge(); directory.notice = "你已在浏览器拒绝授权。" }
+                    e.status in 500..599 -> directory.notice = "暂时无法查询授权状态，将自动重试。"
                     else -> { directory.clearChallenge(); directory.notice = "授权已失效，请重新获取授权码。" }
                 }
             } catch (e: Exception) { directory.notice = "暂时无法查询授权状态，将自动重试。" }
@@ -74,7 +84,7 @@ internal fun DirectoryEffects(directory: AccountDirectory) {
 }
 
 @Composable
-internal fun AccountPanel(directory: AccountDirectory) {
+internal fun AccountPanel(directory: AccountDirectory, plan: NodePlan, onApply: (NodePlan) -> Unit) {
     val context = LocalContext.current
     val clip = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
@@ -85,7 +95,7 @@ internal fun AccountPanel(directory: AccountDirectory) {
             Text(directory.origin, style = MaterialTheme.typography.bodySmall)
             TextButton(enabled = !directory.busy, onClick = { scope.launch { directory.perform { directory.logout() } } }) { Text("退出账号") }
         } else if (directory.deviceCode.isNotEmpty()) {
-            Text("在浏览器中输入授权码")
+            Text("在浏览器中输入授权码。网关开放注册时，可在同一页面创建账号。")
             Text(directory.userCode, style = MaterialTheme.typography.headlineSmall)
             Button(onClick = {
                 clip.setText(AnnotatedString(directory.userCode))
@@ -96,11 +106,21 @@ internal fun AccountPanel(directory: AccountDirectory) {
         } else {
             OutlinedTextField(origin, { origin = it }, Modifier.fillMaxWidth(), singleLine = true,
                 label = { Text("自托管账号网关") }, placeholder = { Text("https://gateway.example.org") })
-            Text("登录后可查看账号设备。远程连接仍需设备授权。", style = MaterialTheme.typography.bodyMedium)
-            Button(enabled = !directory.busy && origin.isNotBlank(), onClick = { scope.launch { directory.perform { directory.start(origin) } } }) { Text("获取授权码") }
+            Text("在网关浏览器页面授权后，可查看账号设备。新版授权支持手动同步节点配置，并查看和撤销登录会话。远程连接仍需设备授权。", style = MaterialTheme.typography.bodyMedium)
+            Button(enabled = !directory.busy && origin.isNotBlank(), onClick = {
+                if (runCatching { accountOrigin(origin) }.isFailure) directory.notice = "请输入有效的 HTTPS 网关地址。"
+                else scope.launch { directory.perform { directory.start(origin) } }
+            }) { Text("获取授权码") }
         }
         if (directory.notice.isNotEmpty()) Text(directory.notice)
     }
+    if (directory.token.isNotEmpty()) {
+        key(directory.token) {
+            AccountSyncPanel(directory, plan, onApply)
+            AccountSessionsPanel(directory)
+        }
+    }
+    DeviceCard("账号提供方") { ProviderCapabilities(directory) }
 }
 
 @Composable
@@ -108,8 +128,6 @@ internal fun AccountDevices(directory: AccountDirectory, openAccount: () -> Unit
     val scope = rememberCoroutineScope()
     var visibleDevices by rememberSaveable(directory.account) { mutableIntStateOf(12) }
     var visibleTailDevices by rememberSaveable(directory.account) { mutableIntStateOf(12) }
-    val context = LocalContext.current
-    var showProviders by rememberSaveable { mutableStateOf(false) }
     DeviceCard("账号设备") {
         if (directory.token.isEmpty()) {
             Text("登录后可查看此账号的设备。")
@@ -145,15 +163,25 @@ internal fun AccountDevices(directory: AccountDirectory, openAccount: () -> Unit
             }
             TextButton(enabled = !directory.busy, onClick = { scope.launch { directory.perform { directory.refresh() } } }) { Text("刷新设备") }
         }
-        TextButton(onClick = { showProviders = !showProviders }) { Text(if (showProviders) "收起服务商账号页" else "服务商账号页") }
-        if (showProviders) {
-            Text("用系统浏览器登录，在服务商页面查看该账号的设备。", style = MaterialTheme.typography.bodySmall)
-            for ((name, url) in listOf("Osmium 账号页" to "https://web.osmiumremote.org/", "Tailscale 设备页" to "https://login.tailscale.com/admin/machines")) {
-                TextButton(onClick = {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)
-                    try { context.startActivity(intent) } catch (e: android.content.ActivityNotFoundException) { directory.notice = "没有可用的浏览器。" }
-                }) { Text(name) }
-            }
-        }
+        ProviderCapabilities(directory)
+    }
+}
+
+@Composable
+private fun ProviderCapabilities(directory: AccountDirectory) {
+    val context = LocalContext.current
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起提供方说明" else "查看提供方能力") }
+    if (!expanded) return
+    Text("轻舟自托管网关可列出账号设备，支持时也可同步节点配置和撤销账号会话。", style = MaterialTheme.typography.bodySmall)
+    Text("Osmium 设备在其网页账号内查看，轻舟使用所选节点和设备授权连接。", style = MaterialTheme.typography.bodySmall)
+    Text("CrossDesk 通过所选节点和设备 ID、密码配对。该入口仅提供手动连接。", style = MaterialTheme.typography.bodySmall)
+    Text("Tailscale 的轻舟目录来自管理员配置，只读且受可见设备范围限制。连接私网地址需要本机能访问对应网络。", style = MaterialTheme.typography.bodySmall)
+    for ((name, url) in listOf("打开 Osmium 账号页" to "https://web.osmiumremote.org/", "打开 Tailscale 设备页" to "https://login.tailscale.com/admin/machines")) {
+        TextButton(onClick = {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)
+            try { context.startActivity(intent) }
+            catch (e: android.content.ActivityNotFoundException) { directory.notice = "没有可用的浏览器。" }
+        }) { Text(name) }
     }
 }

@@ -578,6 +578,19 @@ pub fn try_direct_with_codecs(
     viewer_name: &str,
     codecs: u8,
 ) -> Option<(Conn, (u32, u32), u8, std::time::Instant)> {
+    direct_with_failure(candidates, session, pwd, viewer_name, codecs).ok()
+}
+
+pub(crate) enum DirectFailure { Unreachable, Authentication }
+
+pub(crate) fn direct_with_failure(
+    candidates: &[String],
+    session: SessionId,
+    pwd: &str,
+    viewer_name: &str,
+    codecs: u8,
+) -> Result<(Conn, (u32, u32), u8, std::time::Instant), DirectFailure> {
+    let mut failure = DirectFailure::Unreachable;
     for (stream, started) in qzoj_proto::endpoint::direct_connections(candidates) {
         let Ok(peer) = stream.peer_addr() else { continue };
         let path = match direct_network(peer.ip()) {
@@ -587,11 +600,14 @@ pub fn try_direct_with_codecs(
         };
         let mut conn = Conn::adopt(stream, path);
         match handshake_viewer_with_codecs(&mut conn, session, pwd, viewer_name, codecs, Duration::from_millis(1500)) {
-            Ok((w, h, codec)) => return Some((conn, (w, h), codec, started)),
-            Err(_) => conn.close(),
+            Ok((w, h, codec)) => return Ok((conn, (w, h), codec, started)),
+            Err(_) => {
+                failure = DirectFailure::Authentication;
+                conn.close();
+            }
         }
     }
-    None
+    Err(failure)
 }
 
 pub fn is_private(addr: &str) -> bool {

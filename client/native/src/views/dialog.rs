@@ -29,13 +29,15 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
         };
         ui.label(RichText::new(target).color(pal.text_secondary));
         if direct {
-            ui.label("请输入对方当前的一次性密码，并请对方在本机批准连接。");
+            ui.label("请输入对方当前的一次性密码或协助短码，请对方在本机批准连接。");
+        } else {
+            ui.label("信令节点可读取连接密码，建议使用对方当前的一次性密码。");
         }
         ui.add_space(6.0);
         let password = ui.add(egui::TextEdit::singleline(&mut dialog.pwd)
             .id(password_id)
             .password(true)
-            .hint_text(if direct { "一次性密码" } else { "一次性密码或固定密码" })
+            .hint_text(if direct { "一次性密码或协助短码" } else { "一次性密码或固定密码" })
             .desired_width(f32::INFINITY));
         if focus_password {
             password.request_focus();
@@ -44,7 +46,8 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
             dialog.error = false;
         }
         if dialog.error {
-            ui.label(RichText::new("请输入密码").color(pal.danger));
+            let error = if direct { "请输入 8 位一次性密码或带连字符的协助短码" } else { "请输入密码" };
+            ui.label(RichText::new(error).color(pal.danger));
         }
         if busy {
             ui.label(RichText::new("本机正在等待对方接入，请先结束当前请求。").color(pal.warning));
@@ -63,7 +66,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
     if cancel || response.should_close() {
         st.dialog = None;
     } else if connect {
-        if dialog.pwd.trim().is_empty() {
+        if dialog.pwd.trim().is_empty() || (direct && crate::net_task::lan_code(&dialog.pwd).is_none()) {
             dialog.error = true;
             ctx.memory_mut(|memory| memory.request_focus(password_id));
         } else if let Some(dialog) = st.dialog.take() {
@@ -111,8 +114,8 @@ mod lan_ui_tests {
         assert!(st.dialog.as_ref().unwrap().error);
         assert!(st.pending_request.is_none());
 
-        frame(&ctx, &mut st, vec![egui::Event::Text("one-time".into()), enter()]);
+        frame(&ctx, &mut st, vec![egui::Event::Text("abcd-2345".into()), enter()]);
         assert!(st.dialog.is_none());
-        assert_eq!(st.pending_request, Some((address.into(), "电脑".into(), "one-time".into())));
+        assert_eq!(st.pending_request, Some((address.into(), "电脑".into(), "abcd-2345".into())));
     }
 }

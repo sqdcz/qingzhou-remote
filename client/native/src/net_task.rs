@@ -9,6 +9,8 @@
 //! 真正的网络 IO 全在 `net::*` 的后台线程里，这里只碰 channel，
 //! 所以无论网络多慢，界面都不会卡。
 
+use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +26,27 @@ use crate::net::signal_pool::SignalClient;
 use crate::net::transport::{self, Conn};
 
 pub const CONSENT_TIMEOUT: Duration = Duration::from_secs(180);
+// Leave time for the Answer before the signal service expires the route at 120s.
+const SIGNAL_CONSENT_TIMEOUT: Duration = Duration::from_secs(110);
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const AUTH_WINDOW: Duration = Duration::from_secs(30);
+const AUTH_PER_SOURCE: usize = 5;
+const AUTH_TOTAL: usize = 24;
+
+struct AuthAttempts<K>(VecDeque<(Instant, K)>);
+
+impl<K: Eq> AuthAttempts<K> {
+    fn allow(&mut self, source: K, now: Instant) -> bool {
+        while self.0.front().is_some_and(|(at, _)| now.duration_since(*at) >= AUTH_WINDOW) {
+            self.0.pop_front();
+        }
+        if self.0.len() >= AUTH_TOTAL || self.0.iter().filter(|(_, key)| *key == source).count() >= AUTH_PER_SOURCE {
+            return false;
+        }
+        self.0.push_back((now, source));
+        true
+    }
+}
 
 /// 连接一个设备的完整流程
 ///
@@ -59,6 +82,10 @@ impl HostGrant {
 
 pub struct NetTask {
     lan_consent: Option<(Conn, u8)>,
+    lan_attempts: AuthAttempts<IpAddr>,
+    signal_auth_attempts: AuthAttempts<String>,
+    lan_auth_started: Option<Arc<AtomicBool>>,
+    lan_approved_at: Option<Instant>,
     paired_key: Option<[u8; 32]>,
     device_proof: Option<std::sync::mpsc::Receiver<(Conn, u8, Option<[u8; 32]>)>>,
     pub signal: Option<SignalClient>,
@@ -227,6 +254,10 @@ impl NetTask {
             frames: 0,
             offer_pwd: String::new(),
             lan_consent: None,
+            lan_attempts: AuthAttempts(VecDeque::new()),
+            signal_auth_attempts: AuthAttempts(VecDeque::new()),
+            lan_auth_started: None,
+            lan_approved_at: None,
             paired_key: None,
             device_proof: None,
             pwd_ok: false,
@@ -347,10 +378,14 @@ impl NetTask {
             self.connection_failed(st, "直连地址须填写主机名或 IP 及端口，例如 desktop:21118".into());
             return;
         }
+        let Some(pwd) = lan_code(&pwd) else {
+            self.connection_failed(st, "局域网直连需要对方当前的一次性密码或协助短码".into());
+            return;
+        };
         let session_id = new_session_id();
         st.phase = Some(ConnectPhase::Connecting {
             peer: name.to_string(),
-            stage: "正在通过局域网直连".into(),
+            stage: "正在连接局域网地址".into(),
             started: Instant::now(),
         });
         st.pending_pwd = pwd.clone();
@@ -362,12 +397,21 @@ impl NetTask {
         let (tx, rx) = std::sync::mpsc::channel();
         self.connect_rx = Some(rx);
         let my_name = st.device_name.clone();
+        let auth_started = Arc::new(AtomicBool::new(false));
+        self.lan_auth_started = Some(auth_started.clone());
         std::thread::Builder::new()
             .name("qz-lan-connect".into())
             .spawn(move || {
-                let r = crate::net::session::try_direct(&qzoj_proto::endpoint::resolve_direct(&addr), session_id, &pwd, &my_name)
-                    .map(|(conn, screen, codec, _)| (conn, screen, codec))
-                    .ok_or_else(|| "局域网直连失败，请确认对方已打开且密码正确".to_string());
+                use crate::net::session::{try_direct_with_progress, DirectFailure};
+                let r = try_direct_with_progress(&qzoj_proto::endpoint::resolve_direct(&addr), session_id, &pwd, &my_name, || {
+                    auth_started.store(true, Ordering::Release);
+                })
+                .map(|(conn, screen, codec, _)| (conn, screen, codec))
+                .map_err(|error| match error {
+                    DirectFailure::Unreachable => "无法连接地址，请确认对方已打开轻舟且地址、端口可达".into(),
+                    DirectFailure::Authentication(reason) if reason == "密码不正确" => "一次性密码或协助短码无效，请向对方确认当前有效码".into(),
+                    DirectFailure::Authentication(_) => "地址可达，但对方未完成认证，请确认是否为轻舟并稍后重试".into(),
+                });
                 let _ = tx.send(r);
             })
             .ok();
@@ -567,7 +611,13 @@ impl NetTask {
             st.status.auto_retry_at = None;
             self.reconnect_signal(st, ctx);
         }
-        if st.incoming.as_ref().is_some_and(|r| r.at.elapsed() > CONSENT_TIMEOUT) {
+        if self.lan_consent.as_ref().is_some_and(|(conn, _)| !conn.alive()) {
+            self.clear_host_offer();
+            st.incoming = None;
+            st.host_wait = None;
+            st.toast("对方已结束连接请求");
+        }
+        if st.incoming.as_ref().is_some_and(|r| r.remaining().is_zero()) {
             pending_accept(st, false);
             st.toast("连接请求已超时");
         }
@@ -649,65 +699,9 @@ impl NetTask {
                 }
                 SignalEvent::Online(_) => {}
                 SignalEvent::Incoming(inc) => {
-                    // 有人要连我：记下来，等用户确认
-                    crate::app::log_line(&format!("{} 请求连接本机", inc.from_name));
-                    crate::store::audit("收到连接请求", &format!("{} ({})", inc.from_name, inc.from));
-                    let trusted = crate::store::trusted_permissions(&inc.from);
-                    if trusted.is_some() {
-                        crate::app::log_line(&format!("{} 在可信设备名单中", inc.from_name));
+                    if let Some(answer) = self.receive_signal_offer(st, inc, ctx) {
+                        if let Some(sig) = &self.signal { sig.send(Msg::Answer(answer)); }
                     }
-                    // 被控端自己核对密码：比对首页那串一次性密码，以及设置里的固定密码。
-                    // 服务端只负责把密码原样转过来，无法冒充任何一方。
-                    let ok = pwd_matches(st, &inc.pwd);
-                    let busy = self.active.is_some() || st.incoming.is_some() || st.host_wait.is_some()
-                        || matches!(st.phase, Some(ConnectPhase::Connecting { .. }));
-                    if !ok || busy {
-                        // 不弹框打扰用户，直接回绝；原因写清楚，别让对方以为是点了拒绝
-                        if let Some(sig) = self.signal.as_ref() {
-                            sig.send(Msg::Answer(Answer {
-                                session: inc.session,
-                                accept: false,
-                                reason: if busy { "设备正在使用中" } else { "密码不正确" }.into(),
-                                pwd_ok: false,
-                            }));
-                        }
-                        continue;
-                    }
-                    if temporary_matches(st, &inc.pwd) { rotate_temporary(st); }
-                    st.host_grant = None;
-                    self.clear_host_offer();
-                    st.host_wait = None;
-                    st.incoming = None;
-                    self.host_session = Some(inc.session);
-                    self.host_peer = Some((inc.from.clone(), inc.from_name.clone()));
-                    self.offer_pwd = inc.pwd.clone();
-                    self.pwd_ok = true;
-                    // The signal ID is self-asserted. Saved permissions still require local confirmation.
-                    let template = trusted.filter(|_| inc.from_platform != Platform::Web);
-                    self.paired_key = template.and_then(|_| crate::store::device_key(&inc.from));
-                    if self.paired_key.is_some() {
-                        // Answer permits the data handshake. No capture starts until the viewer proves the pinned key.
-                        st.incoming_permissions = template.unwrap_or_default();
-                        st.incoming_trust = true;
-                        st.host_wait = Some(crate::app::HostWait { peer: inc.from_name, id: inc.from,
-                            stage: "正在验证可信设备密钥".into(), started: Instant::now(), failed: None });
-                        st.answer_now = Some((inc.session, true));
-                        continue;
-                    }
-                    st.incoming_trust = false;
-                    st.incoming_permissions = template.unwrap_or_default();
-                    st.incoming = Some(IncomingReq {
-                        session: inc.session,
-                        from: inc.from,
-                        from_name: inc.from_name,
-                        platform: inc.from_platform.label().to_string(),
-                        can_trust: inc.from_platform != Platform::Web,
-                        at: Instant::now(),
-                        pwd_ok: ok,
-                    });
-                    #[cfg(windows)]
-                    crate::tray::show_consent_request();
-                    ctx.request_repaint();
                 }
                 SignalEvent::DataPortQuery(q, observed) => {
                     // 对方想直连我：把本机的可用地址告他。
@@ -751,17 +745,65 @@ impl NetTask {
         }
     }
 
+    fn receive_signal_offer(&mut self, st: &mut State, inc: Incoming, ctx: &egui::Context) -> Option<Answer> {
+        let busy = self.active.is_some() || self.host_hs_rx.is_some() || st.incoming.is_some() || st.host_wait.is_some()
+            || matches!(st.phase, Some(ConnectPhase::Connecting { .. }));
+        let denial = if busy {
+            Some("设备正在使用中")
+        } else if !self.signal_auth_attempts.allow(inc.from.clone(), Instant::now()) {
+            Some("密码尝试过多，请稍后重试")
+        } else if !pwd_matches(st, &inc.pwd) {
+            Some("密码不正确")
+        } else {
+            None
+        };
+        if let Some(reason) = denial {
+            return Some(Answer { session: inc.session, accept: false, reason: reason.into(), pwd_ok: false });
+        }
+
+        crate::app::log_line(&format!("{} 请求连接本机", inc.from_name));
+        crate::store::audit("收到连接请求", &format!("{} ({})", inc.from_name, inc.from));
+        if temporary_matches(st, &inc.pwd) { rotate_temporary(st); }
+        st.host_grant = None;
+        self.clear_host_offer();
+        self.host_session = Some(inc.session);
+        self.host_peer = Some((inc.from.clone(), inc.from_name.clone()));
+        self.offer_pwd = inc.pwd;
+        self.pwd_ok = true;
+        let can_trust = inc.from_platform != Platform::Web;
+        let template = can_trust.then(|| crate::store::trusted_permissions(&inc.from)).flatten();
+        self.paired_key = template.and_then(|_| crate::store::device_key(&inc.from));
+        st.incoming_trust = false;
+        st.incoming_permissions = template.unwrap_or_default();
+        st.incoming = Some(IncomingReq {
+            session: inc.session,
+            from: inc.from,
+            from_name: inc.from_name,
+            platform: inc.from_platform.label().into(),
+            can_trust,
+            at: Instant::now(),
+            consent_timeout: SIGNAL_CONSENT_TIMEOUT,
+            pwd_ok: true,
+        });
+        #[cfg(windows)]
+        crate::tray::show_consent_request();
+        ctx.request_repaint();
+        None
+    }
+
     /* ---------------- 被控端：等直连 ---------------- */
 
     fn pump_listener(&mut self, st: &mut State) {
         let Some(l) = self.listener.as_ref() else { return };
         let mut got = None;
-        while let Some(s) = l.accept() {
-            got = Some(s);
+        for _ in 0..16 {
+            let Some(stream) = l.accept() else { break };
+            got = Some(stream);
         }
         let Some(stream) = got else { return };
         if self.registered_profile.as_ref().is_some_and(|p| p.forced_relay().is_some() || (self.host_session.is_none() && matches!(p.policy, profile::SelectionPolicy::LockedSignal {..}))) { return; }
         if self.resume_until.is_some() || self.active.is_some() || self.host_hs_rx.is_some() || st.incoming.is_some()
+            || matches!(st.phase, Some(ConnectPhase::Connecting { .. }))
             || (self.host_session.is_some() && st.host_wait.is_none()) {
             crate::app::log_line("已有会话或正在握手，忽略新的直连");
             return;
@@ -770,10 +812,16 @@ impl NetTask {
         // 没有待接入的会话就一律不开屏——数据端口是监听在 0.0.0.0 上的，
         // 谁都能连进来，不校验等于把屏幕公开。
         let expect = self.host_session;
-        let pwd = if self.offer_pwd.is_empty() {
-            st.pwd.clone()
+        let pwd = self.offer_pwd.clone();
+        let codes = if expect.is_none() {
+            let Ok(peer) = stream.peer_addr() else { return };
+            if st.temporary_issued.elapsed() >= TEMPORARY_TTL
+                || !self.lan_attempts.allow(peer.ip().to_canonical(), Instant::now()) {
+                return;
+            }
+            Some((st.pwd.clone(), st.quick_code.clone()))
         } else {
-            self.offer_pwd.clone()
+            None
         };
         let (tx, rx) = std::sync::mpsc::channel();
         self.host_hs_rx = Some(rx);
@@ -781,19 +829,14 @@ impl NetTask {
             .name("qz-hs-host".into())
             .spawn(move || {
                 let path = stream.local_addr().map(|addr| transport::Path::direct(addr.ip())).unwrap_or(transport::Path::Lan);
-        let mut conn = Conn::adopt(stream, path);
-                // 抓屏器在握手线程里建：只在真正要开屏时才付这份开销，
-                // 而且握手应答里要带真实屏幕尺寸
-                let mut cap = crate::platform::capturer();
-                let screen = cap.size();
-                drop(cap);
-                let r = crate::net::session::handshake_host_auth(
-                    &mut conn,
-                    expect,
-                    &pwd,
-                    screen,
-                    Duration::from_secs(3),
-                );
+                let mut conn = Conn::adopt(stream, path);
+                let screen = || crate::platform::capturer().size();
+                let timeout = Duration::from_secs(3);
+                let r = if let Some((password, short_code)) = codes {
+                    crate::net::session::handshake_host_lan(&mut conn, &[&password, &short_code], screen, timeout)
+                } else {
+                    crate::net::session::handshake_host_auth(&mut conn, expect, &pwd, screen, timeout)
+                };
                 let _ = tx.send(match r {
                     Ok((codec, auth)) => Ok((conn, codec, auth)),
                     Err(e) => Err(e),
@@ -819,12 +862,13 @@ impl NetTask {
                 if self.host_session == Some(auth.session) {
                     self.start_host_conn(st, conn, codec);
                 } else {
-                    // 无信令的局域网直连：握手已用本机临时密码验证通过。
-                    // 把它补成一次完整的被控会话，后续清理/统计逻辑与信令会话一致。
                     if self.host_session.is_some() || st.incoming.is_some() || self.active.is_some()
+                        || matches!(st.phase, Some(ConnectPhase::Connecting { .. }))
                         || st.temporary_issued.elapsed() >= TEMPORARY_TTL
-                        || auth.digest != crate::net::session::auth_digest(&st.pwd, auth.session) { return; }
+                        || ![&st.pwd, &st.quick_code].iter().any(|code| auth.digest == crate::net::session::auth_digest(code, auth.session)) { return; }
                     rotate_temporary(st);
+                    st.host_grant = None;
+                    self.clear_host_offer();
                     let id = format!("lan:{}", conn.peer);
                     self.host_session = Some(auth.session);
                     self.host_peer = Some((id.clone(), auth.viewer_name.clone()));
@@ -832,7 +876,8 @@ impl NetTask {
                     st.incoming_permissions = Default::default();
                     st.incoming_trust = false;
                     st.incoming = Some(IncomingReq { session: auth.session, from: id, from_name: auth.viewer_name,
-                        platform: "局域网".into(), can_trust: false, at: Instant::now(), pwd_ok: true });
+                        platform: "局域网".into(), can_trust: false, at: Instant::now(),
+                        consent_timeout: CONSENT_TIMEOUT, pwd_ok: true });
                     #[cfg(windows)]
                     crate::tray::show_consent_request();
                 }
@@ -876,18 +921,25 @@ impl NetTask {
         if grant.revoked.load(Ordering::Acquire) || self.host_session != Some(grant.session) || st.host_wait.is_none()
             || self.resume_until.map_or(grant.issued.elapsed() >= Duration::from_secs(40), |until| Instant::now() >= until) { return; }
         if let Some(required) = self.paired_key {
-            if received != Some(required) || crate::store::device_key(&grant.device) != Some(required)
-                || crate::store::trusted_permissions(&grant.device) != Some(grant.permissions) {
+            if received != Some(required) || crate::store::device_key(&grant.device) != Some(required) {
                 crate::store::audit("拒绝设备密钥验证失败的连接", &grant.device);
                 st.toast("可信设备密钥验证失败，已拒绝连接");
                 self.clear_host_offer();
                 st.host_wait = None;
                 return;
             }
-        } else if let Some(key) = received {
-            if crate::store::enroll_device_key(&grant.device, key).is_ok() {
-                self.paired_key = Some(key);
-                crate::store::audit("已绑定可信设备密钥", &grant.device);
+        }
+        if st.incoming_trust {
+            if let Some(key) = received {
+                match crate::store::save_verified_device(&grant.device, grant.permissions, key) {
+                    Ok(()) => {
+                        self.paired_key = Some(key);
+                        crate::store::audit("已保存可信设备权限", &grant.device);
+                    }
+                    Err(_) => st.toast("保存可信设备失败，仅允许本次连接"),
+                }
+            } else {
+                st.toast("对方未证明设备密钥，仅允许本次连接");
             }
         }
         self.start_verified_host(st, conn, codec);
@@ -1019,16 +1071,28 @@ impl NetTask {
                         _ => {}
                     }
                 }
+                if self.connect_lan && self.lan_approved_at.is_none() && viewer.host_permissions().is_some() {
+                    self.lan_approved_at = Some(Instant::now());
+                    self.diagnostics.stage = "局域网首帧";
+                }
                 if !viewer_alive(viewer) {
-                    end_reason = Some("数据通道已断开");
+                    end_reason = Some(if self.connect_lan && stats.frames == 0 {
+                        if self.lan_approved_at.is_some() { "对方已批准，数据通道在收到首帧前断开" }
+                        else { "等待批准时连接已关闭，请确认对方是否拒绝或取消" }
+                    } else { "数据通道已断开" });
                     switch_relay = !self.resume_used && !viewer.peer_closed.load(Ordering::Acquire);
-                } else if stats.frames == 0 && opened_at.elapsed() > if self.connect_lan { CONSENT_TIMEOUT + Duration::from_secs(10) } else { Duration::from_secs(10) } {
+                } else if stats.frames == 0 && self.connect_lan {
+                    if self.lan_approved_at.is_some_and(|at| at.elapsed() >= FIRST_FRAME_TIMEOUT) {
+                        end_reason = Some("对方已批准，屏幕共享未在限时内送达首帧");
+                    } else if self.lan_approved_at.is_none() && opened_at.elapsed() >= CONSENT_TIMEOUT + FIRST_FRAME_TIMEOUT {
+                        end_reason = Some("等待对方批准超时");
+                    }
+                    if end_reason.is_none() && render { ctx.request_repaint_after(Duration::from_millis(100)); }
+                } else if stats.frames == 0 && opened_at.elapsed() >= FIRST_FRAME_TIMEOUT {
                     // 握手过了、链路也活着，但十秒一帧画面都没有——不是画面慢，
                     // 而是这条路上根本没人推流（典型：中继配对上了但被控端没起来，
                     // 或者握手通过后被控端立刻关了会话）。
-                    if self.connect_lan {
-                        end_reason = Some("局域网连接未收到画面，请确认被控端是否批准及屏幕共享状态");
-                    } else if *via_direct {
+                    if *via_direct {
                         end_reason = Some("直连已建立但收不到画面，切换中继");
                         switch_relay = true;
                     } else {
@@ -1091,7 +1155,6 @@ impl NetTask {
                 self.clear_host_offer();
                 self.clear_dial(st);
                 if lan_first_frame_failed {
-                    self.diagnostics.stage = "局域网授权或首帧";
                     self.connection_failed(st, msg.into());
                 } else { st.toast(msg); }
             }
@@ -1114,7 +1177,7 @@ impl NetTask {
                 self.diagnostics.stage = "锁定策略";
                 self.connection_failed(st, "锁定路线需要设备 ID".into()); return;
             }
-            self.diagnostics.stage = "局域网握手";
+            self.diagnostics.stage = "局域网拨号";
             self.begin_lan_connect(st, id, name, pwd);
             return;
         }
@@ -1122,7 +1185,7 @@ impl NetTask {
             if let Some(device) = self.lan_devices.iter().find(|d| d.advert.id == id && d.last_seen.elapsed() < qzoj_proto::lan::DEVICE_TTL) {
                 let address = device.addr();
                 let label = device.advert.name.clone();
-                self.diagnostics.stage = "局域网握手";
+                self.diagnostics.stage = "局域网拨号";
                 self.begin_lan_connect(st, &address, &label, pwd);
                 st.pending_peer.0 = id.to_owned();
                 return;
@@ -1168,7 +1231,10 @@ impl NetTask {
         let preferred = self.registered_profile.as_ref().filter(|p| matches!(p.policy, profile::SelectionPolicy::Automatic)).and_then(|_| self.diagnostics.preferred(&st.pending_peer.0));
         sig.prefer_signal(preferred.map(|(signal, _)| signal));
         self.expected_reply = Some((st.pending_session, Kind::AnswerBack));
-        if let Some(ConnectPhase::Connecting { started, .. }) = &mut st.phase { *started = Instant::now(); }
+        if let Some(ConnectPhase::Connecting { started, stage, .. }) = &mut st.phase {
+            *started = Instant::now();
+            *stage = "正在查询设备或等待对方批准".into();
+        }
         sig.send(Msg::Connect(ConnectReq {
             session: st.pending_session,
             target: st.pending_peer.0.clone(),
@@ -1209,6 +1275,8 @@ impl NetTask {
             st.status.auto_retry_at = Some(Instant::now());
         }
         self.connect_rx = None;
+        self.lan_auth_started = None;
+        self.lan_approved_at = None;
         self.expected_reply = None;
         self.candidate_wait = None;
         self.peer_data_addr = None;
@@ -1322,6 +1390,13 @@ impl NetTask {
     /// 直连失败自动转中继，中继失败才报错——这条链的顺序就是用户感知到的
     /// "先试直连，不行再兜底"，不能反过来。
     fn pump_connect_attempt(&mut self, st: &mut State) {
+        if self.lan_auth_started.as_ref().is_some_and(|started| started.load(Ordering::Acquire)) {
+            self.lan_auth_started = None;
+            self.diagnostics.stage = "局域网认证";
+            if let Some(ConnectPhase::Connecting { stage, .. }) = &mut st.phase {
+                *stage = "正在验证一次性连接码".into();
+            }
+        }
         let Some(rx) = self.connect_rx.as_ref() else { return };
         if self.active.is_some() || !matches!(st.phase, Some(ConnectPhase::Connecting { .. })) {
             self.connect_rx = None;
@@ -1558,7 +1633,7 @@ impl NetTask {
         let stop = Arc::new(AtomicBool::new(false));
         self.preferred_answer = None;
         self.resume_until = None;
-        self.diagnostics.stage = "接收首帧";
+        self.diagnostics.stage = if self.connect_lan { "局域网等待批准" } else { "接收首帧" };
         let viewer = Viewer::start_for_peer(conn, screen, codec, stop.clone(), st.pending_peer.0.clone(), st.pending_session);
         crate::file_transfer::set_current_outbox(viewer.outbox());
         self.active = Some(Active::Viewing {
@@ -1592,14 +1667,16 @@ impl NetTask {
     /// 把界面上攒下的"接受/拒绝"发出去
     fn pump_answer(&mut self, st: &mut State) {
         let Some((session, accept)) = st.answer_now.take() else { return };
-        if accept && self.host_session != Some(session) { return; }
+        if accept && (self.host_session != Some(session) || st.host_wait.is_none()) { return; }
         if accept {
             let Some((device, _)) = &self.host_peer else { return; };
             st.host_grant = Some(HostGrant::new(session, device.clone(), st.incoming_permissions));
         }
-        if let Some((conn, codec)) = self.lan_consent.take() {
-            if accept { self.start_host_conn(st, conn, codec); } else { self.clear_host_offer(); }
-            return;
+        if self.host_session == Some(session) {
+            if let Some((conn, codec)) = self.lan_consent.take() {
+                if accept { self.start_host_conn(st, conn, codec); } else { self.clear_host_offer(); }
+                return;
+            }
         }
         let reason = st.answer_reason.clone();
         if !accept && self.host_session == Some(session) { self.clear_host_offer(); }
@@ -1624,10 +1701,12 @@ impl NetTask {
     fn pump_connect(&mut self, st: &mut State) {
         if let Some(ConnectPhase::Connecting { started, peer, stage }) = st.phase.clone() {
             if self.signal_attempt.as_ref().is_some_and(|a| a.route == Some(st.pending_session)) { return; }
-            if started.elapsed() > Duration::from_secs(18) {
+            let awaiting_approval = self.expected_reply == Some((st.pending_session, Kind::AnswerBack));
+            let timeout = if awaiting_approval { SIGNAL_CONSENT_TIMEOUT + Duration::from_secs(10) } else { Duration::from_secs(18) };
+            if started.elapsed() > timeout {
                 if self.retry_auto_direct(st) { return; }
                 self.clear_dial(st);
-                self.connection_failed(st, "连接超时，请确认对方在线".into());
+                self.connection_failed(st, if awaiting_approval { "等待对方批准超时" } else { "连接超时，请确认对方在线" }.into());
                 return;
             }
             // 中继阶段等久一点，其余给个提示
@@ -2087,7 +2166,8 @@ mod registration_tests {
         let ctx = egui::Context::default();
         task.host_session = Some(71);
         state.incoming = Some(IncomingReq { session: 71, from: "fixture".into(), from_name: "fixture".into(),
-            platform: "Windows".into(), can_trust: true, at: Instant::now() - CONSENT_TIMEOUT, pwd_ok: true });
+            platform: "Windows".into(), can_trust: true, at: Instant::now() - CONSENT_TIMEOUT,
+            consent_timeout: SIGNAL_CONSENT_TIMEOUT, pwd_ok: true });
         assert!(task.needs_session_tick(&state));
         task.tick(&mut state, &ctx, false);
         assert!(state.incoming.is_none() && task.host_session.is_none() && task.active.is_none());
@@ -2160,12 +2240,12 @@ mod registration_tests {
         task.expected_reply = Some((42, Kind::AnswerBack));
         let (late, abandoned) = std::sync::mpsc::channel();
         task.connect_rx = Some(abandoned);
-        task.begin_connect(&mut state, "127.0.0.1:1", "new peer", "retry-password".into(), &egui::Context::default());
+        task.begin_connect(&mut state, "127.0.0.1:1", "new peer", "abcd2345".into(), &egui::Context::default());
         assert!(late.send(Err("old worker".into())).is_err());
         task.on_answer_back(&mut state, AnswerBack { session: 42, accept: false,
             peer_name: String::new(), reason: "old rejection".into(), peer_platform: Platform::Android, candidates: vec![] });
         assert!(matches!(state.phase, Some(ConnectPhase::Connecting { .. })));
-        assert_eq!(state.pending_pwd, "retry-password");
+        assert_eq!(state.pending_pwd, "abcd2345");
         task.disconnect(&mut state);
         assert!(task.connect_rx.is_none());
         assert!(task.expected_reply.is_none());
@@ -2218,13 +2298,17 @@ pub struct IncomingReq {
     pub platform: String,
     pub can_trust: bool,
     pub at: Instant,
+    consent_timeout: Duration,
     /// 对方填的密码对不对（被控端在弹框前就核对）
     pub pwd_ok: bool,
 }
 
-/// 被控端核对发起方填的密码。
-///
-/// 一次性密码就是首页显示的那串；设置里也可以配一个长期固定密码。
+impl IncomingReq {
+    pub fn remaining(&self) -> Duration {
+        self.consent_timeout.saturating_sub(self.at.elapsed())
+    }
+}
+
 #[cfg(test)]
 mod permission_tests {
     use super::*;
@@ -2235,6 +2319,153 @@ mod permission_tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let server = listener.accept().unwrap().0;
         (Conn::adopt(client, transport::Path::Lan), Conn::adopt(server, transport::Path::Lan))
+    }
+
+    fn spin_until(mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            if done() { return; }
+            assert!(Instant::now() < deadline, "loopback condition timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn isolated_test(name: &str) -> bool {
+        const CHILD: &str = "QZ_LOOPBACK_CONSENT_TEST";
+        if std::env::var_os(CHILD).is_some() { return true; }
+        let data = tempfile::tempdir().unwrap();
+        let (_, name) = name.split_once("::").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name]).env(CHILD, "1")
+            .env("LOCALAPPDATA", data.path()).env("XDG_DATA_HOME", data.path()).env("HOME", data.path())
+            .status().unwrap();
+        assert!(status.success());
+        false
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn loopback_lan_both_codes_require_approval_before_permissions_and_first_frame() {
+        if !isolated_test("net_task::permission_tests::loopback_lan_both_codes_require_approval_before_permissions_and_first_frame") { return; }
+        let ctx = egui::Context::default();
+        crate::store::set_fixed_pwd("fixed234");
+        for short in [false, true] {
+            let mut host = NetTask::new();
+            let mut viewer = NetTask::new();
+            let mut host_state = State::default();
+            let mut viewer_state = State::default();
+            host.listener = Some(transport::Listener::bind(0).unwrap());
+            let addr = format!("127.0.0.1:{}", host.listener.as_ref().unwrap().port);
+            host_state.pwd = "abcd2345".into();
+            host_state.quick_code = "WXYZ-6789".into();
+            let (password, short_code) = (host_state.pwd.clone(), host_state.quick_code.clone());
+            for invalid in ["fixed234", "badc2345"] {
+                viewer.begin_connect(&mut viewer_state, &addr, "loopback", invalid.into(), &ctx);
+                spin_until(|| {
+                    host.pump_listener(&mut host_state);
+                    host.pump_host_handshake(&mut host_state);
+                    viewer.pump_connect_attempt(&mut viewer_state);
+                    matches!(viewer_state.phase, Some(ConnectPhase::Failed(_)))
+                });
+                assert!(host_state.incoming.is_none());
+                assert!(host.active.is_none());
+                assert_eq!(host_state.pwd, password);
+                assert_eq!(host_state.quick_code, short_code);
+            }
+
+            let input = if short { "wxyz-6789" } else { "ABCD2345" };
+            viewer.begin_connect(&mut viewer_state, &addr, "loopback", input.into(), &ctx);
+            spin_until(|| {
+                host.pump_listener(&mut host_state);
+                host.pump_host_handshake(&mut host_state);
+                viewer.pump_connect_attempt(&mut viewer_state);
+                host_state.incoming.is_some() && viewer.active.is_some()
+            });
+            assert_ne!(host_state.pwd, password);
+            assert_ne!(host_state.quick_code, short_code);
+            assert!(host.active.is_none() && host_state.host_grant.is_none());
+            let Some(Active::Viewing { viewer: pending, .. }) = &viewer.active else { panic!("viewer should await approval") };
+            assert!(pending.host_permissions().is_none());
+            assert_eq!(pending.stats().frames, 0);
+            host_state.incoming_permissions.clipboard = true;
+            let approved = host_state.incoming_permissions;
+            pending_accept(&mut host_state, true);
+            host.pump_answer(&mut host_state);
+            spin_until(|| pending.host_permissions() == Some(approved) && pending.stats().frames > 0);
+            assert!(matches!(host.active, Some(Active::Hosting { .. })));
+            viewer.disconnect(&mut viewer_state);
+            host.disconnect(&mut host_state);
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn loopback_signal_fixed_then_one_time_use_the_normal_manual_gate() {
+        if !isolated_test("net_task::permission_tests::loopback_signal_fixed_then_one_time_use_the_normal_manual_gate") { return; }
+        let ctx = egui::Context::default();
+        crate::store::set_fixed_pwd("a custom fixed password");
+        let seed = [2; 32];
+        let proof = qzoj_proto::crypto::sign_device_challenge(&seed, &[3; 32]);
+        let pinned = qzoj_proto::crypto::verified_device_key(&[3; 32], proof).unwrap();
+        for fixed in [false, true] {
+            let mut st = State::default();
+            let mut host = NetTask::new();
+            host.listener = Some(transport::Listener::bind(0).unwrap());
+            let addr = format!("127.0.0.1:{}", host.listener.as_ref().unwrap().port);
+            let session = new_session_id();
+            let from = if fixed { "123456789" } else { "987654321" };
+            if fixed { crate::store::save_verified_device(from, Default::default(), pinned).unwrap(); }
+            let password = if fixed { "a custom fixed password".into() } else { st.quick_code.clone() };
+            let original_pwd = st.pwd.clone();
+            let incoming = |pwd| Incoming { session, from: from.into(), from_name: "loopback".into(),
+                from_platform: Platform::Windows, ask_confirm: false, peer_public: None, pwd };
+            assert_eq!(host.receive_signal_offer(&mut st, incoming("wrong".into()), &ctx).unwrap().reason, "密码不正确");
+            assert!(st.incoming.is_none());
+            assert!(host.receive_signal_offer(&mut st, incoming(password.clone()), &ctx).is_none());
+            assert!(st.incoming.is_some() && st.answer_now.is_none() && st.host_grant.is_none());
+            assert_eq!(st.pwd == original_pwd, fixed);
+            st.incoming_permissions.clipboard = true;
+            let approved = st.incoming_permissions;
+            pending_accept(&mut st, true);
+            host.pump_answer(&mut st);
+            assert!(host.active.is_none());
+            let target = st.id.clone();
+            let dial = std::thread::spawn(move || {
+                let stream = TcpStream::connect(addr).unwrap();
+                let mut conn = Conn::adopt(stream, transport::Path::Lan);
+                crate::net::session::handshake_viewer(&mut conn, session, &password, "loopback", CODEC_JPEG, Duration::from_secs(3)).unwrap();
+                if fixed {
+                    let (Kind::Control, bytes) = conn.recv_timeout(Duration::from_secs(3)).unwrap() else { panic!("missing device challenge") };
+                    let Control::DeviceChallenge(challenge) = decode(&bytes).unwrap() else { panic!("expected device challenge") };
+                    let bound = qzoj_proto::crypto::bound_device_challenge(&challenge, &target, session);
+                    conn.send_raw(Kind::Control, &serialize(&qzoj_proto::crypto::sign_device_challenge(&seed, &bound))).unwrap();
+                }
+                conn
+            });
+            spin_until(|| {
+                host.pump_listener(&mut st);
+                host.pump_host_handshake(&mut st);
+                host.pump_device_proof(&mut st);
+                host.active.is_some()
+            });
+            let conn = dial.join().unwrap();
+            let (Kind::Control, bytes) = conn.recv_timeout(Duration::from_secs(3)).unwrap() else { panic!("missing permissions") };
+            let Control::HostPermissions(received) = decode(&bytes).unwrap() else { panic!("expected approved permissions") };
+            assert_eq!(received, approved);
+            host.disconnect(&mut st);
+        }
+    }
+
+    #[test]
+    fn authentication_attempts_bound_per_source_and_total_and_expire() {
+        let now = Instant::now();
+        let mut attempts = AuthAttempts(VecDeque::new());
+        for _ in 0..AUTH_PER_SOURCE { assert!(attempts.allow(1, now)); }
+        assert!(!attempts.allow(1, now));
+        for source in 2..=(AUTH_TOTAL - AUTH_PER_SOURCE + 1) { assert!(attempts.allow(source, now)); }
+        assert!(!attempts.allow(100, now));
+        assert!(attempts.allow(1, now + AUTH_WINDOW));
+        assert!(attempts.allow(100, now + AUTH_WINDOW));
     }
 
     #[test]
@@ -2248,7 +2479,8 @@ mod permission_tests {
             net.host_peer = Some(("fixture".into(), "test viewer".into()));
             net.lan_consent = Some((host, CODEC_JPEG));
             st.incoming = Some(IncomingReq { session, from: "fixture".into(), from_name: "test viewer".into(),
-                platform: "LAN".into(), can_trust: false, at: if expired { Instant::now() - CONSENT_TIMEOUT } else { Instant::now() }, pwd_ok: true });
+                platform: "LAN".into(), can_trust: false, at: if expired { Instant::now() - CONSENT_TIMEOUT } else { Instant::now() },
+                consent_timeout: CONSENT_TIMEOUT, pwd_ok: true });
             pending_accept(&mut st, expired);
             net.pump_answer(&mut st);
             assert!(net.active.is_none() && st.host_grant.is_none() && net.lan_consent.is_none());
@@ -2335,6 +2567,18 @@ pub fn rotate_temporary(st: &mut State) {
     st.temporary_issued = Instant::now();
 }
 
+pub(crate) fn lan_code(offered: &str) -> Option<String> {
+    let offered = offered.trim();
+    if offered.len() == 8 && offered.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Some(offered.to_ascii_lowercase());
+    }
+    let (left, right) = offered.split_once('-')?;
+    if left.len() == 4 && right.len() == 4 && left.bytes().chain(right.bytes()).all(|b| b.is_ascii_alphanumeric()) {
+        return Some(offered.to_ascii_uppercase());
+    }
+    None
+}
+
 fn temporary_matches(st: &State, offered: &str) -> bool {
     st.temporary_issued.elapsed() < TEMPORARY_TTL && !offered.trim().is_empty()
         && (offered.trim().eq_ignore_ascii_case(&st.pwd) || offered.trim().eq_ignore_ascii_case(&st.quick_code))
@@ -2356,10 +2600,10 @@ fn pwd_matches(st: &State, offered: &str) -> bool {
 /// 真正的报文由 `NetTask::pump_answer` 在下一帧发出。
 pub fn pending_accept(st: &mut State, accept: bool) {
     if let Some(req) = st.incoming.take() {
-        let accept = accept && req.at.elapsed() < CONSENT_TIMEOUT;
-        if accept && req.can_trust && st.incoming_trust {
-            if crate::store::set_trust(&req.from, Some(st.incoming_permissions)).is_err() { st.toast("保存信任失败，仅允许本次连接"); }
-        }
+        let expired = req.remaining().is_zero();
+        let accept = accept && req.pwd_ok && !expired;
+        st.incoming_trust &= accept && req.can_trust;
+        st.answer_reason = if expired { "连接请求已超时".into() } else { String::new() };
         st.answer_now = Some((req.session, accept));
         crate::app::log_line(if accept {
             "已接受连接请求，正在建立画面"

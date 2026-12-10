@@ -117,7 +117,7 @@ internal fun ConnectionProgress(
                     if (failure != null) {
                         val reason = failure.reason.ifBlank { "连接未建立，客户端未收到具体原因。" }
                         Text(reason, color = colors.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                        if (direct && (failure.reason.startsWith("局域网直连失败") || failure.reason == "连接超时")) {
+                        if (direct && (failure.reason.startsWith("局域网地址不可达") || failure.reason == "连接超时")) {
                             Text("请核对地址和端口，确认电脑端正在运行、两台设备可以互通，并使用电脑上当前显示的临时密码。")
                         }
                     }

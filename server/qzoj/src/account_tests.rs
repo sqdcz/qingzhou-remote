@@ -10,6 +10,7 @@ fn call(db: &Db, method: &str, path: &str, auth: &str, body: Value) -> Reply {
         auth,
         body.to_string().as_bytes(),
         "127.0.0.1".parse().unwrap(),
+        false,
     )
 }
 fn operator(db: &Db, args: &[&str]) -> Result<String, String> {
@@ -111,4 +112,382 @@ fn pending_denied_expired_and_double_redemption() {
     });
     codes.sort();
     assert_eq!(codes, [200, 400]);
+}
+
+fn scoped_login(db: &Db, name: &str, key: &str, scope: &str) -> String {
+    let (status, grant) = call(
+        db,
+        "POST",
+        "/account/device/start",
+        "",
+        json!({"scope":scope}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        call(
+            db,
+            "POST",
+            "/account/device/scope",
+            "",
+            json!({"user_code":grant["user_code"]})
+        ),
+        (200, json!({"scope":scope}))
+    );
+    assert_eq!(call(db, "POST", "/account/device/approve", "", json!({"user_code":grant["user_code"],"account":name,"login_key":key,"decision":"approve","scope":scope})).0, 200);
+    let (status, token) = poll(db, &grant);
+    assert_eq!(status, 200);
+    assert_eq!(token["scope"], scope);
+    format!("Bearer {}", token["access_token"].as_str().unwrap())
+}
+
+#[test]
+fn passwords_are_salted_registration_is_opt_in_and_devices_stay_unbound() {
+    let db = db::open(Path::new(":memory:"), false).unwrap();
+    let password = "local test password only";
+    let register = |account, password, enabled| {
+        route(
+            &db,
+            "POST",
+            "/account/register",
+            "",
+            json!({"account":account,"password":password})
+                .to_string()
+                .as_bytes(),
+            IpAddr::from([127, 0, 0, 1]),
+            enabled,
+        )
+    };
+    assert!(asset("GET", "/account/register", false).is_none());
+    assert!(asset("GET", "/account/register", true).is_some());
+    assert_eq!(
+        register("alice", password, false).1["error"],
+        "registration_disabled"
+    );
+    assert_eq!(
+        register("alice", "short", true).1["error"],
+        "invalid_password"
+    );
+    assert_eq!(register("alice", password, true).0, 201);
+    assert_eq!(register("bob", password, true).0, 201);
+    assert_eq!(register("alice", "other password", true).0, 409);
+    let hashes = db
+        .lock()
+        .unwrap()
+        .prepare("SELECT login_hash FROM qz_accounts ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_ne!(hashes[0], hashes[1]);
+    assert!(hashes
+        .iter()
+        .all(|hash| hash.starts_with("pbkdf2-sha256-600000$") && !hash.contains(password)));
+    let auth = scoped_login(&db, "alice", password, SYNC_SCOPE);
+    assert_eq!(
+        call(&db, "GET", "/account/devices", &auth, Value::Null).1["devices"],
+        json!([])
+    );
+    db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE qz_account_rate_windows SET attempts=12 WHERE kind='register'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(register("eve", password, true).0, 429);
+}
+
+#[test]
+fn explicit_scope_is_required_and_approval_attempts_are_bounded() {
+    let db = db::open(Path::new(":memory:"), false).unwrap();
+    let key = operator(&db, &["create", "alice"]).unwrap();
+    assert_eq!(
+        call(
+            &db,
+            "POST",
+            "/account/device/start",
+            "",
+            json!({"scope":"admin"})
+        )
+        .1["error"],
+        "invalid_scope"
+    );
+    let (status, sync_grant) = call(
+        &db,
+        "POST",
+        "/account/device/start",
+        "",
+        json!({"scope":SYNC_SCOPE}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        approve(&db, &sync_grant, "alice", &key, "approve").1["error"],
+        "invalid_grant"
+    );
+    assert_eq!(poll(&db, &sync_grant).1["error"], "authorization_pending");
+    let grant = start(&db);
+    db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE qz_device_grants SET attempts=7 WHERE code=?1",
+            [digest(grant["user_code"].as_str().unwrap())],
+        )
+        .unwrap();
+    assert_eq!(
+        approve(&db, &grant, "alice", "wrong key", "approve").1["error"],
+        "invalid_grant"
+    );
+    assert_eq!(
+        approve(&db, &grant, "alice", &key, "approve").1["error"],
+        "invalid_grant"
+    );
+    assert_eq!(poll(&db, &grant).1["error"], "authorization_pending");
+}
+
+fn fixture_profile() -> Value {
+    json!({"version":1,"name":"Work","signals":["primary.example:21116","backup.example:21116"],
+           "relays":["relay.example:21117"],"policy":{"mode":"forced_relay","address":"relay.example:21117"},
+           "sunshine_hosts":["192.168.0.7:47984"]})
+}
+
+#[test]
+fn profile_scope_account_isolation_strict_fields_and_concurrent_revisions() {
+    let db = db::open(Path::new(":memory:"), false).unwrap();
+    let alice = operator(&db, &["create", "alice"]).unwrap();
+    let bob = operator(&db, &["create", "bob"]).unwrap();
+    let alice_sync = scoped_login(&db, "alice", &alice, SYNC_SCOPE);
+    let alice_read = scoped_login(&db, "alice", &alice, READ_SCOPE);
+    let bob_sync = scoped_login(&db, "bob", &bob, SYNC_SCOPE);
+    let expected = fixture_profile();
+    let update = json!({"base_revision":0,"profile":expected});
+    assert_eq!(
+        call(&db, "GET", profile::PATH, "Bearer admin", Value::Null).0,
+        401
+    );
+    assert_eq!(
+        call(&db, "GET", profile::PATH, &alice_read, Value::Null).0,
+        403
+    );
+    assert_eq!(
+        call(&db, "POST", profile::PATH, &alice_read, update.clone()).0,
+        403
+    );
+    for (key, value) in [
+        ("password", json!("test")),
+        ("version", json!(2)),
+        (
+            "signals",
+            json!(["https://username:password@signal.example:21116/"]),
+        ),
+        ("policy", json!({"mode":"automatic","token":"test"})),
+        (
+            "sunshine_hosts",
+            json!(["username:password@host.example:47984"]),
+        ),
+    ] {
+        let mut invalid = update.clone();
+        invalid["profile"][key] = value;
+        assert_eq!(
+            call(&db, "POST", profile::PATH, &alice_sync, invalid).1["error"],
+            "invalid_profile"
+        );
+    }
+    let mut envelope = update.clone();
+    envelope["credentials"] = json!({});
+    assert_eq!(
+        call(&db, "POST", profile::PATH, &alice_sync, envelope).0,
+        400
+    );
+    let duplicate = br#"{"base_revision":0,"base_revision":1,"profile":{}}"#;
+    assert_eq!(
+        route(
+            &db,
+            "POST",
+            profile::PATH,
+            &alice_sync,
+            duplicate,
+            IpAddr::from([127, 0, 0, 1]),
+            false
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        call(&db, "GET", profile::PATH, &alice_sync, Value::Null).1,
+        json!({"revision":0,"profile":null})
+    );
+    let mut replies = std::thread::scope(|s| {
+        let a = s.spawn(|| call(&db, "POST", profile::PATH, &alice_sync, update.clone()));
+        let b = s.spawn(|| call(&db, "POST", profile::PATH, &alice_sync, update.clone()));
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    replies.sort_by_key(|reply| reply.0);
+    assert_eq!(replies[0], (200, json!({"revision":1,"profile":expected})));
+    assert_eq!(
+        replies[1],
+        (409, json!({"error":"revision_conflict","revision":1}))
+    );
+    assert_eq!(
+        call(&db, "GET", profile::PATH, &bob_sync, Value::Null).1,
+        json!({"revision":0,"profile":null})
+    );
+    assert_eq!(
+        call(&db, "POST", profile::PATH, &bob_sync, update).1["revision"],
+        1
+    );
+    assert_eq!(
+        call(&db, "GET", profile::PATH, &alice_sync, Value::Null).1,
+        json!({"revision":1,"profile":expected})
+    );
+    let too_big = vec![b' '; profile::MAX_REQUEST_BYTES + 1];
+    assert_eq!(
+        route(
+            &db,
+            "POST",
+            profile::PATH,
+            &alice_sync,
+            &too_big,
+            IpAddr::from([127, 0, 0, 1]),
+            false
+        )
+        .0,
+        400
+    );
+}
+
+#[test]
+fn session_list_ids_are_public_only_to_the_owner_and_revoke_is_immediate() {
+    let db = db::open(Path::new(":memory:"), false).unwrap();
+    let alice = operator(&db, &["create", "alice"]).unwrap();
+    let bob = operator(&db, &["create", "bob"]).unwrap();
+    let one = scoped_login(&db, "alice", &alice, SYNC_SCOPE);
+    let two = scoped_login(&db, "alice", &alice, SYNC_SCOPE);
+    let other = scoped_login(&db, "bob", &bob, SYNC_SCOPE);
+    let listing = call(&db, "GET", "/account/sessions", &one, Value::Null);
+    assert_eq!(listing.0, 200);
+    let sessions = listing.1["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    for session in sessions {
+        assert_eq!(session.as_object().unwrap().len(), 5);
+        assert_eq!(session["id"].as_str().unwrap().len(), 32);
+        assert_eq!(
+            session["expires_at"].as_i64().unwrap() - session["created_at"].as_i64().unwrap(),
+            SESSION_LIFETIME
+        );
+    }
+    let id = sessions.iter().find(|v| v["current"] == false).unwrap()["id"].clone();
+    let revoke = |auth| {
+        call(
+            &db,
+            "POST",
+            "/account/sessions/revoke",
+            auth,
+            json!({"session_id":id}),
+        )
+    };
+    assert_eq!(revoke(&other).0, 404);
+    assert_eq!(call(&db, "GET", profile::PATH, &two, Value::Null).0, 200);
+    assert_eq!(revoke(&one).0, 200);
+    assert_eq!(call(&db, "GET", profile::PATH, &two, Value::Null).0, 401);
+    assert_eq!(revoke(&one).0, 404);
+    let current_id = sessions.iter().find(|v| v["current"] == true).unwrap()["id"].clone();
+    assert_eq!(
+        call(
+            &db,
+            "POST",
+            "/account/sessions/revoke",
+            &one,
+            json!({"session_id":current_id})
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        call(&db, "GET", "/account/sessions", &one, Value::Null).0,
+        401
+    );
+    assert_eq!(
+        call(&db, "GET", "/account/sessions", &other, Value::Null).1["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn old_grants_and_sessions_migrate_as_read_only_and_count_towards_cap() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE qz_accounts(name TEXT PRIMARY KEY,login_hash TEXT NOT NULL);
+       CREATE TABLE qz_read_sessions(secret TEXT PRIMARY KEY,owner TEXT NOT NULL,expires INTEGER NOT NULL);
+       CREATE TABLE qz_device_grants(secret TEXT PRIMARY KEY,code TEXT UNIQUE NOT NULL,expires INTEGER NOT NULL,
+           peer TEXT NOT NULL,next_poll INTEGER NOT NULL DEFAULT 0,owner TEXT,denied INTEGER NOT NULL DEFAULT 0);").unwrap();
+    let old_token = format!("qza_{}", "1".repeat(64));
+    let expires = now() + SESSION_LIFETIME;
+    conn.execute(
+        "INSERT INTO qz_accounts VALUES('legacy',?1)",
+        [digest("legacy key")],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO qz_read_sessions VALUES(?1,'legacy',?2)",
+        params![digest(&old_token), expires],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO qz_device_grants(secret,code,expires,peer,owner) VALUES(?1,'test',?2,'127.0.0.1','legacy')", params![digest("legacy-grant"), expires]).unwrap();
+    migrate(&conn).unwrap();
+    migrate(&conn).unwrap();
+    let db = Db::new(std::sync::Mutex::new(conn));
+    let old_auth = format!("Bearer {old_token}");
+    assert_eq!(
+        call(&db, "GET", profile::PATH, &old_auth, Value::Null).0,
+        403
+    );
+    assert_eq!(
+        call(&db, "GET", "/account/sessions", &old_auth, Value::Null).0,
+        403
+    );
+    let (id, scope, created_at): (String, String, i64) = db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT id,scope,created_at FROM qz_read_sessions WHERE secret=?1",
+            [digest(&old_token)],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(id.len(), 32);
+    assert_eq!(scope, READ_SCOPE);
+    assert_eq!(created_at, expires - SESSION_LIFETIME);
+    assert_eq!(
+        call(
+            &db,
+            "POST",
+            "/account/sessions/revoke",
+            &old_auth,
+            json!({"session_id":id})
+        )
+        .0,
+        403
+    );
+    let legacy_grant = json!({"device_code":"legacy-grant"});
+    {
+        let conn = db.lock().unwrap();
+        for index in 1..MAX_ACTIVE_SESSIONS {
+            conn.execute(
+                "INSERT INTO qz_read_sessions(secret,owner,expires,id) VALUES(?1,'legacy',?2,?1)",
+                params![format!("fixture-{index}"), expires],
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(poll(&db, &legacy_grant).1["error"], "session_limit");
+    assert_eq!(
+        call(&db, "POST", "/account/logout", &old_auth, json!({})).0,
+        200
+    );
+    let (status, issued) = poll(&db, &legacy_grant);
+    assert_eq!(status, 200);
+    assert_eq!(issued["scope"], READ_SCOPE);
 }

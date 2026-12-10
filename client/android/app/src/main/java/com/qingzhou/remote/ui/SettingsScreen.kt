@@ -62,7 +62,7 @@ internal fun SettingsScreen(directory: AccountDirectory, prefs: Prefs, plan: Nod
             TextButton(onClick = onClose) { Text("返回") }
             Text("设置", style = MaterialTheme.typography.headlineSmall)
         }
-        AccountPanel(directory)
+        AccountPanel(directory, plan, onApply)
         ProfileImport(plan, invitation, clearInvitation, onApply)
         RouteDiagnostics(prefs.lastPeer)
         Text("连接方式", style = MaterialTheme.typography.titleMedium)
