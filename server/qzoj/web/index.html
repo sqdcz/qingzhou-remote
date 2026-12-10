@@ -5,850 +5,799 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>轻舟远程 · 控制台</title>
 <style>
-/* ==========================================================================
-   设计令牌：和客户端 client/native/src/theme.rs 同一套数值
-   ========================================================================== */
 :root {
+  color-scheme: light;
   --brand: #2c6ef2;
   --brand-hover: #1f5cdc;
   --brand-subtle: #ebf1fe;
   --brand-text: #1f5cdc;
-  --success: #18a058;
-  --success-subtle: #e7f7ee;
-  --warning: #d98600;
-  --warn-subtle: #fdf3e3;
-  --danger: #e5484d;
-  --danger-subtle: #fdeded;
-  --sidebar-w: 208px;
-  --titlebar-h: 44px;
-  --radius: 10px;
-  --radius-sm: 7px;
-  --dur: .14s;
-}
-[data-theme="light"] {
-  --bg: #ffffff;
-  --bg-sidebar: #fafbfc;
-  --bg-subtle: #f4f6f9;
-  --bg-hover: #f0f2f6;
-  --bg-active: #e9eef8;
-  --card: #ffffff;
-  --border: #e7eaf0;
-  --border-strong: #d5dae3;
+  --bg: #f4f6fa;
+  --card: #fff;
+  --sidebar: #fff;
   --text: #171b22;
-  --text-2: #5c6472;
-  --text-3: #8f97a5;
-  --shadow: 0 1px 2px rgba(15,23,42,.06);
+  --muted: #5c6472;
+  --border: #e3e8f1;
+  --border-strong: #c8d1df;
+  --soft: #f0f3f9;
+  --success: #147743;
+  --success-bg: #e7f7ee;
+  --warning: #865100;
+  --warning-bg: #fdf3e3;
+  --danger: #b62d37;
+  --danger-bg: #fdeded;
+  --relay: #479baf;
+  --shadow: 0 2px 10px rgba(23, 42, 75, .04);
+  --sidebar-width: 228px;
+  --topbar-height: 64px;
+  --radius: 14px;
 }
 [data-theme="dark"] {
-  --bg: #16181c;
-  --bg-sidebar: #131519;
-  --bg-subtle: #1e2127;
-  --bg-hover: #24272e;
-  --bg-active: #2a2e37;
-  --card: #1e2127;
-  --border: #2f343d;
-  --border-strong: #373c46;
+  color-scheme: dark;
+  --brand: #4c86f7;
+  --brand-hover: #6a9bff;
+  --brand-subtle: #1c2b43;
+  --brand-text: #93b6ff;
+  --bg: #13171f;
+  --card: #1c222d;
+  --sidebar: #181e27;
   --text: #e8eaf0;
-  --text-2: #9aa1af;
-  --text-3: #6a7280;
-  --shadow: 0 1px 2px rgba(0,0,0,.35);
-  --brand-subtle: #1c2740;
-  --brand-text: #7ba6ff;
-  --success-subtle: #15291f;
-  --warn-subtle: #2c2418;
-  --danger-subtle: #2e1a1c;
+  --muted: #a0a8b4;
+  --border: #2f3949;
+  --border-strong: #4b586d;
+  --soft: #242c39;
+  --success: #62dfa4;
+  --success-bg: #162f25;
+  --warning: #f0b23e;
+  --warning-bg: #342819;
+  --danger: #ff9ca0;
+  --danger-bg: #38212a;
+  --relay: #55b3c6;
+  --shadow: none;
 }
-
-* { box-sizing: border-box; margin: 0; padding: 0; }
-html, body { height: 100%; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body {
-  font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
-  font-size: 12.5px;
-  background: var(--bg);
+  margin: 0;
+  font: 14px/1.55 "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   color: var(--text);
-  -webkit-font-smoothing: antialiased;
-  display: flex;
-  overflow: hidden;
+  background: var(--bg);
 }
-button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
-input { font: inherit; color: inherit; }
-svg { display: block; }
+body, h1, h2, p, dl, dd { margin: 0; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { background: none; border: 0; cursor: pointer; }
+button:disabled { cursor: default; opacity: .55; }
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--brand); outline-offset: 3px; }
+.icon { width: 19px; height: 19px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
-/* ---------------- 侧栏 ---------------- */
+/* 工作区导航 */
+.shell { min-height: 100dvh; }
 .sidebar {
-  width: var(--sidebar-w);
-  flex-shrink: 0;
-  background: var(--bg-sidebar);
-  border-right: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  height: 100vh;
+  position: fixed; inset: 0 auto 0 0; z-index: 10;
+  display: flex; flex-direction: column; width: var(--sidebar-width);
+  background: var(--sidebar); border-right: 1px solid var(--border);
+  padding: 26px 16px 18px; overflow-y: auto;
 }
-.brand {
-  display: flex; align-items: center; gap: 8px;
-  padding: 18px 14px 14px;
+.brand { display: flex; align-items: center; gap: 11px; padding: 0 8px 29px; }
+.brand-mark { display: grid; place-items: center; flex: none; width: 40px; height: 40px; border-radius: 12px; color: #fff; background: #2c6ef2; }
+.brand-logo { width: 25px; height: 25px; }
+.brand-name { display: block; font-size: 16px; font-weight: 700; line-height: 1.3; white-space: nowrap; }
+.brand-tag { display: block; color: var(--muted); font-size: 12px; }
+.nav { display: grid; gap: 4px; }
+.nav-group { padding: 4px 12px 5px; color: var(--muted); font-size: 12px; }
+.nav-group:not(:first-child) { margin-top: 17px; }
+.nav-item, .side-link {
+  display: flex; align-items: center; gap: 11px; width: 100%; min-height: 44px;
+  padding: 9px 12px; border-radius: 9px; color: var(--muted); text-align: left; text-decoration: none;
 }
-.brand-logo { width: 24px; height: 24px; color: var(--brand); }
-.brand-name { font-size: 13.5px; font-weight: 640; letter-spacing: -.01em; white-space: nowrap; }
-.brand-name em { font-style: normal; color: var(--brand); }
-.brand-tag { margin-left: auto; font-size: 10.5px; color: var(--text-3); }
-.weblink {
-  margin-left: 8px;
-  font-size: 11.5px;
-  color: var(--brand-text);
-  text-decoration: none;
-  padding: 3px 9px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  white-space: nowrap;
-  transition: background .15s, border-color .15s;
-}
-.weblink:hover { background: var(--brand-subtle); border-color: var(--brand); }
-
-.nav { padding: 4px 10px; display: flex; flex-direction: column; gap: 1px; flex: 1; overflow-y: auto; }
-.nav-item {
-  display: flex; align-items: center; gap: 9px;
-  padding: 7px 9px; border-radius: var(--radius-sm);
-  color: var(--text-2); font-size: 12.5px; font-weight: 500;
-  text-align: left; width: 100%;
-  transition: background var(--dur), color var(--dur);
-}
-.nav-item:hover { background: var(--bg-hover); color: var(--text); }
-.nav-item.is-active { background: var(--bg-active); color: var(--text); font-weight: 580; }
-.nav-item.is-active .icon { color: var(--brand); }
-.icon { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.5; flex-shrink: 0; }
-.nav-count {
-  margin-left: auto; font-size: 11px; color: var(--text-3);
-  font-variant-numeric: tabular-nums;
-}
-
-.sidebar-foot { padding: 8px 10px 10px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 4px; }
-.status-card {
-  display: flex; align-items: center; gap: 8px;
-  padding: 8px 10px; border-radius: var(--radius-sm); background: var(--bg-subtle);
-  font-size: 11.5px; color: var(--text-2);
-}
-.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-3); flex-shrink: 0; }
-.dot.on { background: var(--success); box-shadow: 0 0 0 3px var(--success-subtle); }
-.dot.off { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-subtle); }
-
-/* ---------------- 主区 ---------------- */
-.main { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100vh; }
+.nav-item:hover, .side-link:hover, .icon-btn:hover { background: var(--soft); color: var(--text); }
+.nav-item.is-active { background: var(--brand-subtle); color: var(--brand-text); font-weight: 700; }
+.nav-count { margin-left: auto; font-size: 12px; font-variant-numeric: tabular-nums; }
+.sidebar-foot { margin-top: auto; padding-top: 24px; }
+.side-link { font-size: 13px; }
+.main { margin-left: var(--sidebar-width); min-width: 0; }
 .topbar {
-  height: var(--titlebar-h); flex-shrink: 0;
-  display: flex; align-items: center; justify-content: flex-end; gap: 2px;
-  padding: 0 12px; border-bottom: 1px solid var(--border);
+  position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 10px;
+  min-height: var(--topbar-height); padding: 8px clamp(14px, 3vw, 40px);
+  border-bottom: 1px solid var(--border); background: var(--card);
 }
-.win-btn {
-  width: 32px; height: 28px; border-radius: var(--radius-sm);
-  display: grid; place-items: center; color: var(--text-2);
+.location { display: flex; align-items: center; gap: 8px; margin-right: auto; color: var(--muted); white-space: nowrap; }
+.location strong { color: var(--text); }
+.location .icon { width: 14px; height: 14px; }
+.status-card { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; color: var(--muted); font-size: 12px; padding: 5px 10px; border-radius: 999px; background: var(--soft); }
+.dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--muted); }
+.dot.on { background: var(--success); }
+.dot.off { background: var(--danger); }
+.icon-btn { display: grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: 9px; color: var(--muted); }
+.menu-btn { display: none; }
+.menu-backdrop { display: none; }
+.weblink { padding: 6px 10px; color: var(--brand-text); text-decoration: none; white-space: nowrap; border-radius: 8px; }
+.weblink:hover { background: var(--brand-subtle); }
+
+/* 内容与概览 */
+.view { padding: 30px clamp(14px, 3vw, 40px) 44px; }
+.inner { max-width: 1220px; margin: 0 auto; min-width: 0; }
+.view-head { margin-bottom: 22px; }
+h1 { font-size: clamp(25px, 3vw, 32px); line-height: 1.25; letter-spacing: -.03em; }
+h2 { font-size: 16px; line-height: 1.4; }
+.sub { margin-top: 5px; color: var(--muted); }
+.card { min-width: 0; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
+.card-head { padding: 20px 22px 0; }
+.card-head .sub { font-size: 13px; }
+.card-body { padding: 20px 22px; }
+.overview-hero {
+  position: relative; isolation: isolate; overflow: hidden; display: flex; align-items: center;
+  justify-content: space-between; gap: 18px; min-height: 148px; padding: 28px 32px;
+  margin-bottom: 20px; border-radius: var(--radius); color: #fff; background: linear-gradient(115deg, #102345, #174b9e);
 }
-.win-btn:hover { background: var(--bg-hover); color: var(--text); }
-
-.view { flex: 1; overflow-y: auto; padding: 24px 0 40px; }
-.inner { max-width: 1080px; margin: 0 auto; padding: 0 28px; }
-.view-head { margin-bottom: 18px; }
-h1 { font-size: 19px; font-weight: 650; letter-spacing: -.02em; margin-bottom: 3px; }
-.sub { font-size: 12.5px; color: var(--text-2); }
-
-/* ---------------- 卡片 ---------------- */
-.card {
-  background: var(--card); border: 1px solid var(--border);
-  border-radius: var(--radius); box-shadow: var(--shadow);
+.overview-hero::before {
+  position: absolute; z-index: -1; inset: 0; content: "";
+  background: radial-gradient(circle at 83% 66%, #3078eb 0, transparent 45%), repeating-radial-gradient(circle at 87% 118%, transparent 0 25px, #b0cdff35 26px 27px, transparent 28px 45px);
+  mask-image: linear-gradient(90deg, transparent 22%, #000 75%);
 }
-.card-head {
-  display: flex; align-items: center; gap: 8px;
-  padding: 13px 16px; border-bottom: 1px solid var(--border);
-  font-size: 13px; font-weight: 600;
-}
-.card-head .hint { margin-left: auto; font-size: 11.5px; color: var(--text-3); font-weight: 400; }
-.card-body { padding: 14px 16px; }
+.overview-hero .sub { margin-top: 8px; color: #d7e5ff; }
+.refresh-note { margin-top: 8px; color: #d7e5ff; font-size: 12px; }
+.btn.hero-btn { color: #fff; background: #ffffff19; border-color: #b6d1ff85; }
+.btn.hero-btn:hover:not(:disabled) { background: #ffffff30; }
+.grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 20px; }
+.stat { padding: 17px 18px; }
+.stat .label { display: flex; align-items: center; gap: 9px; color: var(--muted); font-weight: 600; }
+.metric-icon { display: grid; place-items: center; flex: none; width: 32px; height: 32px; border-radius: 9px; color: var(--brand-text); background: var(--brand-subtle); }
+.metric-icon.green { color: var(--success); background: var(--success-bg); }
+.metric-icon.amber { color: var(--warning); background: var(--warning-bg); }
+.metric-icon .icon { width: 17px; height: 17px; }
+.stat .value { color: var(--text); font-size: 29px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.2; margin: 11px 0 5px; overflow-wrap: anywhere; }
+.stat .value small { color: var(--muted); font-size: 13px; font-weight: 500; margin-left: 4px; }
+.stat .delta { color: var(--muted); font-size: 12px; }
+.overview-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(245px, 1fr); gap: 16px; align-items: stretch; }
+.chart { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); align-items: end; gap: clamp(2px, .45vw, 7px); height: 180px; border-bottom: 1px solid var(--border); background: repeating-linear-gradient(to top, transparent 0 calc(25% - 1px), var(--border) calc(25% - 1px) 25%); }
+.chart .bar { background: linear-gradient(to top, var(--brand), #72a1ff); border-radius: 5px 5px 0 0; min-height: 2px; }
+.chart .bar:hover { background: var(--brand-hover); }
+.chart .bar.zero { background: var(--border-strong); }
+.chart-x { display: flex; justify-content: space-between; gap: 6px; color: var(--muted); margin-top: 8px; font-size: 11px; }
+.transport-meter { display: flex; height: 10px; gap: 2px; overflow: hidden; border-radius: 10px; background: var(--soft); margin: 9px 0 16px; }
+.transport-meter span { background: var(--brand); }
+.transport-meter .relay-share { background: var(--relay); }
+.transport-row { display: flex; align-items: center; gap: 8px; padding: 12px 0; font-size: 13px; border-bottom: 1px solid var(--border); }
+.transport-row:last-child { border-bottom: 0; }
+.transport-row strong { margin-left: auto; font-variant-numeric: tabular-nums; }
+.transport-row .dot { background: var(--brand); }
+.transport-row.relay .dot { background: var(--relay); }
 
-.grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 10px; }
-.stat { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; box-shadow: var(--shadow); }
-.stat .label { font-size: 11.5px; color: var(--text-3); margin-bottom: 8px; }
-.stat .value { font-size: 22px; font-weight: 620; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
-.stat .value small { font-size: 12px; font-weight: 400; color: var(--text-3); margin-left: 3px; }
-.stat .delta { font-size: 11px; margin-top: 4px; color: var(--text-3); }
-.stat .delta.up { color: var(--success); }
-
-/* ---------------- 图表 ---------------- */
-.chart { display: flex; align-items: flex-end; gap: 3px; height: 120px; padding-top: 8px; }
-.chart .bar {
-  flex: 1; background: var(--brand); border-radius: 2px 2px 0 0; min-height: 2px;
-  opacity: .85; transition: opacity var(--dur), height .3s;
-  position: relative;
-}
-.chart .bar:hover { opacity: 1; }
-.chart .bar.zero { background: var(--bg-subtle); }
-.chart-x { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--text-3); margin-top: 6px; }
-
-/* ---------------- 表格 ---------------- */
-table { width: 100%; border-collapse: collapse; }
-th {
-  text-align: left; font-size: 11px; font-weight: 500; color: var(--text-3);
-  padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap;
-}
-td { padding: 10px; border-bottom: 1px solid var(--border); font-size: 12.5px; vertical-align: middle; }
-tr:last-child td { border-bottom: none; }
-tbody tr:hover { background: var(--bg-hover); }
-.mono { font-variant-numeric: tabular-nums; font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 12px; }
-.muted { color: var(--text-3); }
-.strong { font-weight: 560; }
-
-.badge {
-  display: inline-flex; align-items: center; gap: 4px;
-  padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 500;
-  background: var(--bg-subtle); color: var(--text-2);
-}
-.badge.on { background: var(--success-subtle); color: var(--success); }
-.badge.p2p { background: var(--success-subtle); color: var(--success); }
-.badge.relay { background: var(--warn-subtle); color: var(--warning); }
-.badge.off { background: var(--bg-subtle); color: var(--text-3); }
-.badge.bad { background: var(--danger-subtle); color: var(--danger); }
-.badge.brand { background: var(--brand-subtle); color: var(--brand-text); }
-
-/* ---------------- 控件 ---------------- */
-.btn {
-  display: inline-flex; align-items: center; gap: 6px;
-  height: 28px; padding: 0 11px; border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong); background: var(--card);
-  font-size: 12px; transition: background var(--dur), border-color var(--dur);
-}
-.btn:hover { background: var(--bg-hover); }
-.btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
-.btn.primary:hover { background: var(--brand-hover); border-color: var(--brand-hover); }
-.btn.danger { color: var(--danger); border-color: var(--danger); background: transparent; }
-.btn.danger:hover { background: var(--danger-subtle); }
-.btn.sm { height: 24px; padding: 0 9px; font-size: 11.5px; }
-
-.search {
-  height: 32px; padding: 0 11px; border-radius: var(--radius-sm);
-  border: 1px solid var(--border); background: var(--card); width: 240px;
-  outline: none; transition: border-color var(--dur);
-}
-.search:focus { border-color: var(--brand); }
-.toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
-.toolbar .spacer { flex: 1; }
-
-.seg { display: inline-flex; background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 7px; padding: 2px; gap: 2px; }
-.seg button { padding: 4px 11px; border-radius: 5px; font-size: 11.5px; color: var(--text-2); }
-.seg button.on { background: var(--card); color: var(--text); border: 1px solid var(--border); }
-
-/* ---------------- 空态 ---------------- */
-.empty { padding: 56px 0; text-align: center; color: var(--text-3); }
-.empty .icon { width: 30px; height: 30px; margin: 0 auto 10px; stroke-width: 1.2; }
-.empty p { font-size: 12.5px; margin-top: 4px; color: var(--text-3); }
-
-/* ---------------- 邮件通知 ---------------- */
-#mailNav[hidden], #mailView[hidden] { display: none; }
-.mail-card { max-width: 640px; }
-.mail-fields { display: grid; gap: 8px; min-width: 0; border: 0; }
-.mail-fields input, .mail-fields textarea {
-  width: 100%; padding: 8px 10px; border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm); background: var(--bg); color: var(--text); font: inherit;
-}
-.mail-fields textarea { resize: vertical; }
-.mail-field { display: grid; gap: 5px; }
-.mail-fields .btn { justify-self: start; margin-top: 4px; }
-.mail-fields .btn:disabled { opacity: .6; cursor: default; }
-.mail-result { margin-top: 12px; overflow-wrap: anywhere; }
-.mail-result[data-error="true"] { color: var(--danger); }
-
-/* ---------------- 登录 ---------------- */
-.mask {
-  position: fixed; inset: 0; background: rgba(10,12,16,.42);
-  display: none; place-items: center; z-index: 50;
-  backdrop-filter: blur(2px);
-}
-.mask.show { display: grid; }
-.login {
-  width: 340px; background: var(--card); border: 1px solid var(--border);
-  border-radius: 12px; padding: 22px; box-shadow: 0 12px 32px rgba(0,0,0,.18);
-}
-.login h2 { font-size: 16px; font-weight: 620; margin-bottom: 4px; }
-.login p { font-size: 12px; color: var(--text-3); margin-bottom: 16px; }
-.login input {
-  width: 100%; height: 36px; padding: 0 11px; border-radius: 7px;
-  border: 1px solid var(--border); background: var(--bg-subtle); outline: none;
-}
-.login input:focus { border-color: var(--brand); }
-.login .btn { width: 100%; margin-top: 12px; justify-content: center; height: 34px; }
-.login .err { color: var(--danger); font-size: 11.5px; margin-top: 8px; min-height: 16px; }
-
-/* 事件时间线 */
-.tl { display: flex; flex-direction: column; gap: 0; }
-.tl-row { display: flex; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
-.tl-row:last-child { border-bottom: none; }
-.tl-time { width: 132px; flex-shrink: 0; font-size: 11.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
-.tl-dot { width: 7px; height: 7px; border-radius: 50%; margin-top: 5px; flex-shrink: 0; background: var(--text-3); }
+/* 表格、表单与反馈 */
+.table-wrap { overflow-x: auto; border-radius: var(--radius) var(--radius) 0 0; }
+table { border-collapse: collapse; width: 100%; min-width: 650px; }
+th, td { padding: 13px 14px; text-align: left; vertical-align: middle; border-bottom: 1px solid var(--border); }
+th { color: var(--muted); font-size: 12px; font-weight: 650; background: var(--soft); white-space: nowrap; }
+td { font-size: 13px; overflow-wrap: anywhere; }
+th:first-child, td:first-child { padding-left: 18px; }
+tbody tr:hover { background: var(--soft); }
+.row-actions { text-align: right; white-space: nowrap; }
+.row-actions .btn + .btn { margin-left: 5px; }
+.mono { font: 12px/1.5 ui-monospace, "Cascadia Mono", Consolas, monospace; }
+.muted { color: var(--muted); }
+.strong { font-weight: 650; }
+.badge { display: inline-flex; padding: 3px 8px; border-radius: 999px; background: var(--soft); color: var(--muted); white-space: nowrap; font-size: 11px; font-weight: 600; }
+.badge.on, .badge.p2p { background: var(--success-bg); color: var(--success); }
+.badge.relay { background: var(--warning-bg); color: var(--warning); }
+.badge.bad { background: var(--danger-bg); color: var(--danger); }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 40px; padding: 7px 13px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--card); white-space: nowrap; }
+.btn .icon { width: 16px; height: 16px; }
+.btn:hover:not(:disabled) { background: var(--soft); }
+.btn.primary { background: #1f5cdc; color: #fff; border-color: #1f5cdc; }
+.btn.primary:hover:not(:disabled) { background: #174ebc; }
+.btn.danger { color: var(--danger); }
+.btn.danger:hover:not(:disabled) { background: var(--danger-bg); }
+.btn.sm { min-height: 34px; padding: 4px 10px; font-size: 12px; }
+.toolbar, .pager { display: flex; align-items: center; gap: 10px; }
+.toolbar { margin-bottom: 13px; justify-content: space-between; }
+.pager { justify-content: flex-end; padding: 11px 16px; color: var(--muted); font-size: 12px; }
+input, textarea, select { padding: 9px 11px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--card); }
+.search { width: min(310px, 100%); min-width: 0; }
+.empty { padding: 45px 16px; text-align: center; color: var(--muted); overflow-wrap: anywhere; }
+.empty .icon { width: 28px; height: 28px; margin-bottom: 6px; }
+.form-card { max-width: 700px; }
+.form-card + .form-card { margin-top: 16px; }
+.form-fields { display: grid; gap: 14px; min-width: 0; border: 0; padding: 0; margin: 0; }
+.form-field { display: grid; gap: 6px; font-weight: 600; }
+.form-field input, .form-field textarea, .form-field select { width: 100%; font-weight: 400; }
+.form-field textarea { resize: vertical; }
+.form-field .sub { font-size: 12px; font-weight: 400; margin: 0; }
+.form-fields legend { margin-bottom: 10px; padding: 0; }
+.form-fields .btn { justify-self: start; }
+.form-result { margin-top: 12px; overflow-wrap: anywhere; }
+.form-result:empty { display: none; }
+.form-result[data-error="true"] { color: var(--danger); }
+.tl-row { display: grid; grid-template-columns: 110px 7px minmax(0, 1fr); gap: 12px; align-items: baseline; padding: 12px 0; border-bottom: 1px solid var(--border); }
+.tl-row:last-child { border-bottom: 0; }
+.tl-time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .tl-dot.info { background: var(--brand); }
 .tl-dot.warn { background: var(--warning); }
 .tl-dot.error { background: var(--danger); }
-.tl-msg { flex: 1; font-size: 12.5px; }
+.tl-msg { overflow-wrap: anywhere; min-width: 0; }
+.donation-card { width: fit-content; max-width: 100%; }
+.donation-card img { display: block; height: auto; max-width: 100%; }
 
-.pager { display: flex; align-items: center; gap: 8px; justify-content: flex-end; padding: 10px 16px; border-top: 1px solid var(--border); font-size: 11.5px; color: var(--text-3); }
+/* 登录与设备详情 */
+.mask { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 14px; background: #090f20a6; backdrop-filter: blur(3px); }
+.login, .modal { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: 0 18px 50px #0c152b40; padding: 22px; max-height: 90dvh; overflow: auto; }
+.login { width: min(100%, 380px); }
+.login input { width: 100%; }
+.login .btn { width: 100%; }
+.login .form-fields { margin-top: 16px; }
+.modal { width: min(100%, 490px); max-width: calc(100% - 28px); color: var(--text); }
+.modal::backdrop { background: #090f20a6; }
+.modal h2, .modal dd { overflow-wrap: anywhere; }
+.modal .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 10px 16px; margin: 18px 0; font-size: 13px; }
+.modal dt { color: var(--muted); }
+.modal .actions { display: flex; justify-content: flex-end; }
 
-@media (max-width: 1100px) {
-  .grid-4 { grid-template-columns: repeat(2, 1fr); }
+@media (max-width: 1110px) {
+  .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-
-/* ---- 设备详情弹层 ---- */
-.modal-mask {
-  position: fixed; inset: 0; background: rgba(8, 10, 14, .46);
-  display: flex; align-items: center; justify-content: center;
-  z-index: 90; padding: 18px;
+@media (max-width: 920px) {
+  .overview-grid { grid-template-columns: minmax(0, 1fr); }
 }
-.modal {
-  width: min(600px, 94vw); max-height: 88vh; overflow: auto;
-  background: var(--card); border: 1px solid var(--border);
-  border-radius: 14px; padding: 20px 22px;
-  box-shadow: 0 18px 50px rgba(0,0,0,.28);
+@media (max-width: 740px) {
+  :root { --topbar-height: 57px; }
+  .main { margin-left: 0; }
+  .sidebar { display: none; top: var(--topbar-height); width: min(282px, 86vw); padding-top: 16px; box-shadow: 4px 0 24px #0c152b30; }
+  .sidebar.is-open { display: flex; }
+  .menu-backdrop.is-open { display: block; position: fixed; inset: var(--topbar-height) 0 0; background: #0c152b66; z-index: 9; }
+  .brand { padding-bottom: 18px; }
+  .menu-btn { display: grid; margin-left: -7px; }
+  .view { padding-top: 20px; }
 }
-.modal h2 { margin: 0 0 4px; font-size: 17px; }
-.modal .kv { display: grid; grid-template-columns: 96px 1fr; gap: 8px 12px; margin: 14px 0; font-size: 13px; }
-.modal .kv .k { color: var(--muted); }
-.modal .field { display: flex; align-items: center; gap: 10px; margin: 10px 0; }
-.modal .field label { width: 108px; font-size: 13px; color: var(--muted); }
-.modal .field input[type=number] {
-  flex: 1; padding: 7px 10px; border: 1px solid var(--border);
-  border-radius: var(--radius-sm); background: var(--bg-subtle);
-  color: var(--text); font-size: 13px;
+@media (max-width: 480px) {
+  .topbar { gap: 4px; padding-right: 9px; padding-left: 11px; }
+  .location { gap: 4px; }
+  .location .root-label, .location .icon { display: none; }
+  .weblink { padding: 5px; font-size: 12px; }
+  .status-card { padding: 4px 6px; gap: 5px; }
+  .overview-hero { align-items: flex-start; flex-direction: column; padding: 18px 16px; gap: 11px; margin-bottom: 12px; }
+  .overview-hero .sub { font-size: 13px; }
+  .overview-hero::before { mask-image: linear-gradient(90deg, transparent 4%, #000 92%); }
+  .grid-4, .overview-grid { gap: 9px; }
+  .grid-4 { margin-bottom: 12px; }
+  .stat { padding: 11px; }
+  .stat .label { gap: 5px; font-size: 12px; }
+  .metric-icon { width: 25px; height: 25px; border-radius: 6px; }
+  .metric-icon .icon { width: 14px; height: 14px; }
+  .stat .value { font-size: 22px; margin: 8px 0 2px; }
+  .stat .value small { font-size: 11px; }
+  .stat .delta { font-size: 11px; }
+  .card-head { padding: 15px 13px 0; }
+  .card-body { padding: 14px 13px; }
+  .chart { height: 132px; }
+  .toolbar { flex-wrap: wrap; }
+  .search { width: 100%; }
+  .tl-row { grid-template-columns: 78px 7px minmax(0, 1fr); gap: 7px; }
 }
-.modal .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
-.modal .hint { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.6; }
 </style>
 </head>
 <body>
-
-<aside class="sidebar">
-  <div class="brand">
-    <svg class="brand-logo" viewBox="0 0 24 24" fill="none" aria-label="轻舟远程">
+<div class="shell" id="shell">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <span class="brand-mark"><svg class="brand-logo" viewBox="0 0 24 24" fill="none" aria-hidden="true">
       <path d="M3.5 11.6 20 8.2c-.6 4.6-4.5 7.4-9.4 7.4-3.6 0-6.4-1.4-7.1-4Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
       <path d="M2.5 19.6c3.4 0 3.4-1.7 6.8-1.7s3.4 1.7 6.8 1.7" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
-    </svg>
-    <div class="brand-name">轻舟<em>远程</em></div>
-    <div class="brand-tag">控制台</div>
-    <!--WEB_ENTRY-->
-  </div>
-
-  <nav class="nav">
-    <button class="nav-item is-active" data-view="overview">
-      <svg class="icon" viewBox="0 0 24 24"><path d="M4 19V9M10 19V4M16 19v-7M22 19H2"/></svg>
-      概览
-    </button>
-    <button class="nav-item" data-view="devices">
-      <svg class="icon" viewBox="0 0 24 24"><rect x="3" y="5" width="12" height="9" rx="1.6"/><rect x="17" y="9" width="4.5" height="10" rx="1.3"/></svg>
-      设备 <span class="nav-count" id="navDevices">0</span>
-    </button>
-    <button class="nav-item" data-view="sessions">
-      <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3.2 2"/></svg>
-      会话记录
-    </button>
-    <button class="nav-item" data-view="donation">
-      <svg class="icon" viewBox="0 0 24 24"><path d="M4 8h13l-3.5-3.5"/><path d="M20 16H7l3.5 3.5"/></svg>
-      自愿捐赠
-    </button>
-    <button class="nav-item" id="mailNav" data-view="mail" type="button" hidden>
-      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/></svg>
-      邮件通知
-    </button>
-    <button class="nav-item" data-view="events">
-      <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.8v.2"/></svg>
-      事件日志
-    </button>
-  </nav>
-
-  <div class="sidebar-foot">
-    <a class="nav-item" href="http://120.220.76.234:81/#updates" target="_blank" rel="noopener noreferrer">客户端与服务器更新 ↗</a>
-    <div class="status-card">
-      <span class="dot" id="connDot"></span>
-      <span id="connText">正在连接…</span>
+    </svg></span>
+      <span><strong class="brand-name">轻舟远程</strong><span class="brand-tag">管理控制台</span></span>
     </div>
-  </div>
-</aside>
-
-<div class="main">
-  <div class="topbar">
-    <button class="win-btn" id="themeBtn" title="切换主题">
-      <svg class="icon" viewBox="0 0 24 24" id="themeIcon"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2M12 19.5v2M4.4 4.4l1.4 1.4M18.2 18.2l1.4 1.4M2.5 12h2M19.5 12h2M4.4 19.6l1.4-1.4M18.2 5.8l1.4-1.4"/></svg>
-    </button>
-  </div>
-
-  <div class="view" id="view"></div>
-  <section class="view" id="mailView" aria-labelledby="mailTitle" hidden>
-    <div class="inner">
-      <div class="view-head">
-        <h1 id="mailTitle">邮件通知</h1>
-        <p class="sub">每次发送一封邮件，仅限已完成邮箱验证的账号。</p>
-      </div>
-      <form class="card card-body mail-card" id="mailForm" method="post">
-        <fieldset class="mail-fields" aria-label="单封邮件">
-          <label class="mail-field">
-            收件人（账号名或已验证邮箱）
-            <input type="text" id="mailAccount" maxlength="254" autocomplete="off" spellcheck="false" required />
-          </label>
-          <label class="mail-field">
-            主题
-            <input type="text" id="mailSubject" aria-describedby="mailSubjectLimit" maxlength="160" required />
-            <span class="sub" id="mailSubjectLimit">最多 160 字节</span>
-          </label>
-          <label class="mail-field">
-            纯文本正文
-            <textarea id="mailText" rows="8" aria-describedby="mailTextLimit" maxlength="4000" required></textarea>
-            <span class="sub" id="mailTextLimit">最多 4000 字节</span>
-          </label>
-          <button class="btn primary" type="submit">发送邮件</button>
-        </fieldset>
-        <p class="mail-result" id="mailResult" role="status"></p>
-      </form>
+    <nav class="nav" aria-label="管理导航">
+      <p class="nav-group">运行监控</p>
+      <button class="nav-item is-active" type="button" data-view="overview" aria-current="page">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.4"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.4"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.4"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.4"/></svg><span>概览</span>
+      </button>
+      <button class="nav-item" type="button" data-view="devices">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4.5" width="13" height="10" rx="1.5"/><path d="M5.5 18.5h7m-3.5-4v4"/><rect x="17" y="8" width="4.5" height="11.5" rx="1.1"/></svg><span>设备</span><span class="nav-count" id="navDevices" hidden></span>
+      </button>
+      <button class="nav-item" type="button" data-view="sessions">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3.2 2"/></svg><span>会话记录</span>
+      </button>
+      <button class="nav-item" type="button" data-view="events">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3.5" width="14" height="17" rx="2"/><path d="M9 8h6m-6 4h6m-6 4h3"/></svg><span>事件日志</span>
+      </button>
+      <p class="nav-group">管理</p>
+      <button class="nav-item" type="button" data-view="mail" id="mailNav" hidden>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/></svg><span>邮件通知</span>
+      </button>
+      <button class="nav-item" type="button" data-view="security">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.8 20 6v5.3c0 4.1-2.9 7.4-8 9.9-5.1-2.5-8-5.8-8-9.9V6l8-3.2Z"/><path d="m9 12 2 2 4-4"/></svg><span>安全设置</span>
+      </button>
+    </nav>
+    <div class="sidebar-foot">
+      <button class="nav-item" type="button" data-view="donation">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.6 8.8c0 4.1-8.6 9.3-8.6 9.3S3.4 12.9 3.4 8.8A4.3 4.3 0 0 1 12 7.9a4.3 4.3 0 0 1 8.6.9Z"/></svg><span>自愿捐赠</span>
+      </button>
+      <a class="side-link" href="http://120.220.76.234:81/#updates" target="_blank" rel="noopener noreferrer"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 5h6v6m0-6-8 8m7 0v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>客户端与服务器更新</a>
     </div>
-  </section>
+  </aside>
+  <div class="menu-backdrop" id="menuBackdrop" aria-hidden="true"></div>
+  <div class="main">
+    <header class="topbar">
+      <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+      <div class="location"><span class="root-label">控制台</span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><strong id="viewName">概览</strong></div>
+      <div class="status-card" role="status"><span class="dot" id="connDot"></span><span id="connText">正在连接</span></div>
+      <!--WEB_ENTRY-->
+      <button class="icon-btn" id="themeBtn" type="button" title="切换主题" aria-label="切换主题"><svg class="icon" viewBox="0 0 24 24" id="themeIcon" aria-hidden="true"></svg></button>
+    </header>
+    <main id="mainContent">
+      <section class="view" id="view"></section>
+      <section class="view" id="mailView" aria-labelledby="mailTitle" hidden>
+        <div class="inner">
+          <div class="view-head">
+            <h1 id="mailTitle" tabindex="-1">邮件通知</h1>
+            <p class="sub">每次发送一封邮件，仅限已完成邮箱验证的账号。</p>
+          </div>
+          <form class="card card-body form-card" id="mailForm" method="post">
+            <fieldset class="form-fields" aria-label="单封邮件">
+              <label class="form-field">
+                收件人（账号名或已验证邮箱）
+                <input type="text" id="mailAccount" maxlength="254" autocomplete="off" spellcheck="false" required />
+              </label>
+              <label class="form-field">
+                主题
+                <input type="text" id="mailSubject" aria-describedby="mailSubjectLimit" maxlength="160" required />
+                <span class="sub" id="mailSubjectLimit">最多 160 字节</span>
+              </label>
+              <label class="form-field">
+                纯文本正文
+                <textarea id="mailText" rows="8" aria-describedby="mailTextLimit" maxlength="4000" required></textarea>
+                <span class="sub" id="mailTextLimit">最多 4000 字节</span>
+              </label>
+              <button class="btn primary" type="submit">发送邮件</button>
+            </fieldset>
+            <p class="form-result" id="mailResult" role="status"></p>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
 </div>
 
-<div class="mask" id="mask">
-  <div class="login">
-    <h2>登录控制台</h2>
-    <p>输入服务端配置的管理令牌（QZOJ_ADMIN_TOKEN）</p>
-    <input type="password" id="tokenInput" placeholder="管理令牌" autocomplete="current-password" />
-    <button class="btn primary" id="loginBtn">进入</button>
-    <div class="err" id="loginErr"></div>
-  </div>
+<div class="mask" id="mask" hidden>
+  <form class="login" id="loginForm" role="dialog" aria-modal="true" aria-labelledby="loginTitle" method="post">
+    <h2 id="loginTitle">登录控制台</h2>
+    <p class="sub">请输入服务端配置的管理令牌。</p>
+    <fieldset class="form-fields">
+      <label class="form-field">管理令牌<input type="password" id="tokenInput" autocomplete="current-password" required /></label>
+      <button type="submit" class="btn primary">登录</button>
+    </fieldset>
+    <p class="form-result" id="loginErr" role="status" data-error="true"></p>
+  </form>
 </div>
 
 <script>
-/* ==========================================================================
-   轻舟远程 · 控制台
-   无框架，只有 fetch 和模板字符串。所有数据来自 /api/*。
-   ========================================================================== */
-const $ = (s) => document.querySelector(s);
+const $ = (selector) => document.querySelector(selector);
 const state = {
   view: "overview",
   token: localStorage.getItem("qzoj-token") || "",
-  theme: localStorage.getItem("qzoj-theme") || "light",
-  devicePage: 0, deviceKeyword: "",
+  theme: localStorage.getItem("qzoj-theme") === "dark" ? "dark" : "light",
+  devicePage: 0,
+  deviceKeyword: "",
   sessionPage: 0,
-  data: {},
 };
+const paths = {
+  devices: '<rect x="2.5" y="4.5" width="13" height="10" rx="1.5"/><path d="M5.5 18.5h7m-3.5-4v4"/><rect x="17" y="8" width="4.5" height="11.5" rx="1.1"/>',
+  sessions: '<circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3.2 2"/>',
+  transport: '<path d="M3 8h17m-5-5 5 5-5 5M21 16H4m5-5-5 5 5 5"/>',
+  bytes: '<path d="M3.5 16h4l2.5-8 3.5 12 2.5-8h4.5M4 5h16"/>',
+  refresh: '<path d="M20 7v5h-5M4 17v-5h5m-4.8-.2A8 8 0 0 1 18 6l2 5.7m-.2.5A8 8 0 0 1 6 18l-2-5.7"/>',
+  sun: '<circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2M12 19.5v2M4.4 4.4l1.4 1.4M18.2 18.2l1.4 1.4M2.5 12h2M19.5 12h2M4.4 19.6l1.4-1.4M18.2 5.8l1.4-1.4"/>',
+  moon: '<path d="M20 14.5A8.2 8.2 0 0 1 9.5 4a8.4 8.4 0 1 0 10.5 10.5Z"/>',
+};
+const number = new Intl.NumberFormat("zh-CN");
+const refreshTime = new Intl.DateTimeFormat("zh-CN", {hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false});
 
-const SUN = '<circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2M12 19.5v2M4.4 4.4l1.4 1.4M18.2 18.2l1.4 1.4M2.5 12h2M19.5 12h2M4.4 19.6l1.4-1.4M18.2 5.8l1.4-1.4"/>';
-const MOON = '<path d="M20 14.5A8.2 8.2 0 0 1 9.5 4a8.4 8.4 0 1 0 10.5 10.5Z"/>';
-
-/* ---------------- 基础 ---------------- */
-function applyTheme(t) {
-  state.theme = t;
-  document.documentElement.setAttribute("data-theme", t);
-  $("#themeIcon").innerHTML = t === "dark" ? SUN : MOON;
-  localStorage.setItem("qzoj-theme", t);
+function icon(name) {
+  return `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${paths[name]}</svg>`;
 }
 
-function fmtBytes(b) {
-  if (b < 1000) return b + " B";
-  if (b < 1e6) return (b / 1e3).toFixed(1) + " KB";
-  if (b < 1e9) return (b / 1e6).toFixed(1) + " MB";
-  return (b / 1e9).toFixed(2) + " GB";
+function applyTheme(theme) {
+  state.theme = theme;
+  document.documentElement.dataset.theme = theme;
+  const label = theme === "dark" ? "切换至浅色" : "切换至深色";
+  $("#themeIcon").innerHTML = paths[theme === "dark" ? "sun" : "moon"];
+  $("#themeBtn").title = label;
+  $("#themeBtn").setAttribute("aria-label", label);
+  localStorage.setItem("qzoj-theme", theme);
 }
 
-function fmtTime(ts) {
-  if (!ts) return "—";
-  const d = new Date(ts * 1000);
-  const p = (n) => String(n).padStart(2, "0");
-  return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+function fmtBytes(bytes) {
+  if (bytes < 1000) return bytes + " B";
+  if (bytes < 1e6) return (bytes / 1e3).toFixed(1) + " KB";
+  if (bytes < 1e9) return (bytes / 1e6).toFixed(1) + " MB";
+  if (bytes < 1e12) return (bytes / 1e9).toFixed(2) + " GB";
+  return (bytes / 1e12).toFixed(2) + " TB";
 }
 
-function fmtDur(a, b) {
-  if (!b) return "进行中";
-  const s = Math.max(0, b - a);
-  if (s < 60) return s + " 秒";
-  if (s < 3600) return Math.floor(s / 60) + " 分";
-  return Math.floor(s / 3600) + " 时 " + Math.floor((s % 3600) / 60) + " 分";
+function fmtTime(timestamp) {
+  if (!timestamp) return "—";
+  const date = new Date(timestamp * 1000);
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${date.getMonth() + 1}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function esc(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function fmtDur(start, end) {
+  if (!end) return "进行中";
+  const seconds = Math.max(0, end - start);
+  if (seconds < 60) return seconds + " 秒";
+  if (seconds < 3600) return Math.floor(seconds / 60) + " 分";
+  return Math.floor(seconds / 3600) + " 时 " + Math.floor((seconds % 3600) / 60) + " 分";
 }
 
-/* ---------------- 请求 ---------------- */
-async function adminRequest(path, opts = {}) {
-  const res = await fetch(path, {
-    ...opts,
-    headers: { Authorization: "Bearer " + state.token, "Content-Type": "application/json", ...(opts.headers || {}) },
-  });
-  if (res.status === 401) {
-    setMailAccess(false);
-    $("#mask").classList.add("show");
-    setConn(false, "未登录");
-    throw new Error("未登录");
-  }
-  if (res.ok && state.token) setMailAccess(true);
-  setConn(true, "已连接");
-  return res;
+function esc(text) {
+  return String(text).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
 }
 
-async function api(path, opts = {}) {
-  return (await adminRequest(path, opts)).json();
+function setConn(status, text) {
+  $("#connDot").className = "dot " + status;
+  if ($("#connText").textContent !== text) $("#connText").textContent = text;
 }
 
-function setConn(ok, text) {
-  $("#connDot").className = "dot " + (ok ? "on" : "off");
-  $("#connText").textContent = text;
-}
-
-/* ---------------- 概览 ---------------- */
-async function renderOverview() {
-  const d = await api("/api/overview");
-  state.data.overview = d;
-  $("#navDevices").textContent = d.stats.devices_total;
-  const s = d.stats;
-  const p2pRatio = s.p2p_sessions_today + s.relay_sessions_today > 0
-    ? Math.round((s.p2p_sessions_today / (s.p2p_sessions_today + s.relay_sessions_today)) * 100)
-    : 0;
-
-  const max = Math.max(1, ...d.hourly.map((h) => h.bytes));
-  const bars = d.hourly.map((h) => {
-    const pct = (h.bytes / max) * 100;
-    return `<div class="bar ${h.bytes === 0 ? "zero" : ""}" style="height:${Math.max(2, pct)}%" title="${fmtBytes(h.bytes)}"></div>`;
-  }).join("");
-
-  $("#view").innerHTML = `
-    <div class="inner">
-      <div class="view-head">
-        <h1>概览</h1>
-        <p class="sub">服务运行状态与今日数据，每 15 秒自动刷新</p>
-      </div>
-
-      <div class="grid-4">
-        <div class="stat">
-          <div class="label">在线设备</div>
-          <div class="value">${s.devices_online}<small>/ ${s.devices_total}</small></div>
-          <div class="delta up">今日新增 ${s.devices_new_today}</div>
-        </div>
-        <div class="stat">
-          <div class="label">今日会话</div>
-          <div class="value">${s.sessions_today}</div>
-          <div class="delta">当前进行中 ${s.sessions_active}</div>
-        </div>
-        <div class="stat">
-          <div class="label">P2P 占比</div>
-          <div class="value">${p2pRatio}<small>%</small></div>
-          <div class="delta">${s.p2p_sessions_today} 直连 / ${s.relay_sessions_today} 中继</div>
-        </div>
-        <div class="stat">
-          <div class="label">今日中继用量</div>
-          <div class="value">${(s.relay_bytes_today / 1e9).toFixed(2)}<small>GB</small></div>
-        </div>
-      </div>
-
-      <div class="card" style="margin-bottom:10px">
-        <div class="card-head">近 24 小时中继流量<span class="hint">统计纳入配额的流量（> 2 Mbps）</span></div>
-        <div class="card-body">
-          <div class="chart">${bars}</div>
-          <div class="chart-x"><span>24 小时前</span><span>12 小时前</span><span>现在</span></div>
-        </div>
-      </div>
-
-    </div>`;
-}
-
-/* ---------------- 设备 ---------------- */
-async function renderDevices() {
-  const q = `?page=${state.devicePage}&keyword=${encodeURIComponent(state.deviceKeyword)}`;
-  const d = await api("/api/devices" + q);
-  $("#navDevices").textContent = d.total;
-  const pages = Math.max(1, Math.ceil(d.total / d.size));
-
-  $("#view").innerHTML = `
-    <div class="inner">
-      <div class="view-head">
-        <h1>设备</h1>
-        <p class="sub">共 ${d.total} 台设备。停用后该设备无法再注册到信令。</p>
-      </div>
-
-      <div id="policyCard"></div>
-
-      <div class="toolbar">
-        <input class="search" id="devSearch" placeholder="搜索 ID 或设备名" value="${esc(state.deviceKeyword)}" />
-        <div class="spacer"></div>
-        <span class="muted">第 ${d.page + 1} / ${pages} 页</span>
-      </div>
-
-      <div class="card">
-        ${d.rows.length === 0 ? `
-          <div class="empty">
-            <svg class="icon" viewBox="0 0 24 24"><rect x="3" y="5" width="12" height="9" rx="1.6"/><rect x="17" y="9" width="4.5" height="10" rx="1.3"/></svg>
-            <div>还没有设备接入</div>
-            <p>客户端首次连上信令后会自动出现在这里</p>
-          </div>` : `
-        <table>
-          <thead>
-            <tr><th>设备 ID</th><th>名称</th><th>平台</th><th>状态</th><th>已用流量</th><th>余额</th><th>最后在线</th><th></th></tr>
-          </thead>
-          <tbody>
-            ${d.rows.map((r) => `
-              <tr>
-                <td class="mono">${esc(r.id)}</td>
-                <td class="strong">${esc(r.name || "未命名")}</td>
-                <td class="muted">${esc(r.platform)}${r.version ? " · " + esc(r.version) : ""}</td>
-                <td>${r.banned
-                  ? '<span class="badge bad">已停用</span>'
-                  : r.online ? '<span class="badge on">在线</span>' : '<span class="badge off">离线</span>'}</td>
-                <td class="mono">${fmtBytes(r.used_bytes)}</td>
-                <td class="mono">${fmtBytes(r.paid_bytes)}</td>
-                <td class="muted">${fmtTime(r.last_seen)}</td>
-                <td style="text-align:right;white-space:nowrap">
-                  <button class="btn sm" data-detail="${esc(r.id)}">详情</button>
-                  <button class="btn sm" data-grant="${esc(r.id)}">+10 GB</button>
-                  <button class="btn sm ${r.banned ? "" : "danger"}" data-ban="${esc(r.id)}" data-banned="${r.banned ? 1 : 0}">
-                    ${r.banned ? "恢复" : "停用"}
-                  </button>
-                </td>
-              </tr>`).join("")}
-          </tbody>
-        </table>
-        <div class="pager">
-          <button class="btn sm" data-page="prev" ${d.page === 0 ? "disabled" : ""}>上一页</button>
-          <button class="btn sm" data-page="next" ${d.page + 1 >= pages ? "disabled" : ""}>下一页</button>
-        </div>`}
-      </div>
-    </div>`;
-
-  renderPolicyCard();
-
-  const search = $("#devSearch");
-  if (search) {
-    search.addEventListener("input", debounce(() => {
-      state.deviceKeyword = search.value.trim();
-      state.devicePage = 0;
-      renderDevices();
-    }, 300));
-  }
-  document.querySelectorAll("[data-page]").forEach((b) => {
-    b.addEventListener("click", () => {
-      state.devicePage += b.dataset.page === "next" ? 1 : -1;
-      renderDevices();
-    });
-  });
-  document.querySelectorAll("[data-detail]").forEach((b) => {
-    b.addEventListener("click", () => openDeviceDetail(b.dataset.detail));
-  });
-  document.querySelectorAll("[data-grant]").forEach((b) => {
-    b.addEventListener("click", async () => {
-      await api(`/api/devices/${b.dataset.grant}/grant?gb=10`, { method: "POST" });
-      renderDevices();
-    });
-  });
-  document.querySelectorAll("[data-ban]").forEach((b) => {
-    b.addEventListener("click", async () => {
-      const next = b.dataset.banned === "1" ? "false" : "true";
-      await api(`/api/devices/${b.dataset.ban}/ban`, { method: "POST", body: next });
-      renderDevices();
-    });
-  });
-}
-
-/* ---------------- 设备详情 ---------------- */
-
-async function openDeviceDetail(id) {
-  let d;
-  try {
-    d = await api(`/api/devices/${encodeURIComponent(id)}`);
-  } catch (e) {
-    alert("加载失败：" + e.message);
-    return;
-  }
-  const q = d.quota || {};
-  const mask = document.createElement("div");
-  mask.className = "modal-mask";
-  mask.innerHTML = `
-    <div class="modal">
-      <h2>${esc(d.name || "未命名设备")}</h2>
-      <div class="hint mono">${esc(d.id)}</div>
-
-      <div class="kv">
-        <div class="k">平台</div><div>${esc(d.platform)} ${esc(d.version || "")}</div>
-        <div class="k">状态</div><div>${d.banned ? '<span class="badge bad">已停用</span>' : '<span class="badge on">正常</span>'}</div>
-        <div class="k">首次接入</div><div>${fmtTime(d.created_at)}</div>
-        <div class="k">最后在线</div><div>${fmtTime(d.last_seen)}</div>
-        <div class="k">会话数</div><div>${d.sessions}</div>
-        <div class="k">中继流量</div><div>${fmtBytes(d.relayed_bytes)}</div>
-        <div class="k">体验流量</div><div>已用 ${fmtBytes(q.trial_used)} / 共 ${fmtBytes(q.trial_total)}，剩 <b>${fmtBytes(q.trial_left)}</b></div>
-        <div class="k">额外流量配额</div><div>${fmtBytes(q.paid_left)}</div>
-      </div>
-
-      <div class="field">
-        <label>剩余体验流量</label>
-        <input type="number" id="qdTrial" min="0" step="1" value="${(q.trial_left / 1e9).toFixed(0)}" />
-        <span class="muted">GB</span>
-      </div>
-      <div class="field">
-        <label>额外流量配额</label>
-        <input type="number" id="qdPaid" min="0" step="1" value="${(q.paid_left / 1e9).toFixed(0)}" />
-        <span class="muted">GB</span>
-      </div>
-      <div class="field">
-        <label>不限流量</label>
-        <input type="checkbox" id="qdUnl" ${q.unlimited ? "checked" : ""} />
-        <span class="muted">该设备不扣流量（内网/自用）</span>
-      </div>
-
-      <div class="hint">
-        「剩余体验流量」填多少，改完就剩多少（可超过默认赠送量）。
-        「额外流量配额」是直接设定。不限流量打开后中继流量照常统计，但不再从配额里扣。
-        ${q.global_unlimited ? '<br><b>注意：服务器已开启「无限流量」，本设备本来就不计费。</b>' : ''}
-      </div>
-
-      <div class="actions">
-        <button class="btn sm" id="qdCancel">取消</button>
-        <button class="btn sm primary" id="qdSave">保存</button>
-      </div>
-    </div>`;
-  document.body.appendChild(mask);
-
-  const close = () => mask.remove();
-  mask.addEventListener("click", (e) => { if (e.target === mask) close(); });
-  mask.querySelector("#qdCancel").addEventListener("click", close);
-  mask.querySelector("#qdSave").addEventListener("click", async () => {
-    const trial = parseFloat(mask.querySelector("#qdTrial").value || "0");
-    const paid = parseFloat(mask.querySelector("#qdPaid").value || "0");
-    const unl = mask.querySelector("#qdUnl").checked ? "1" : "0";
-    try {
-      await api(
-        `/api/devices/${encodeURIComponent(id)}/quota?trial_gb=${trial}&paid_gb=${paid}&unlimited=${unl}`,
-        { method: "POST" }
-      );
-      close();
-      renderDevices();
-    } catch (e) {
-      alert("保存失败：" + e.message);
-    }
-  });
-}
-
-/* ---------------- 流量策略 ---------------- */
-
-async function renderPolicyCard() {
-  const el = document.getElementById("policyCard");
-  if (!el) return;
-  let c;
-  try {
-    c = await api("/api/config");
-  } catch (e) {
-    return;
-  }
-  el.innerHTML = `
-    <div class="card" style="padding:16px 18px;margin-bottom:14px">
-      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-        <div style="flex:1;min-width:220px">
-          <div class="strong">流量策略</div>
-          <div class="muted" style="font-size:12px;margin-top:4px">
-            ${c.unlimited
-              ? "当前：<b>无限流量</b>，所有设备都不限额。适合自建和局域网部署。"
-              : `当前：按配额管理（新设备赠送 ${c.trial_gb} GB 体验流量）。`}
-          </div>
-        </div>
-        <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
-          <input type="checkbox" id="unlToggle" ${c.unlimited ? "checked" : ""} />
-          无限流量
-        </label>
-      </div>
-      <div class="hint" style="font-size:12px;color:var(--muted);margin-top:10px">
-        日志级别：<span class="mono">${esc(c.log_level)}</span>
-        ${c.log_level === "debug" ? "" : '（排查连接问题可在启动前设 <span class="mono">QZOJ_LOG_LEVEL=debug</span>）'}
-      </div>
-    </div>`;
-  const t = el.querySelector("#unlToggle");
-  t.addEventListener("change", async () => {
-    await api(`/api/config?unlimited=${t.checked ? 1 : 0}`, { method: "POST" });
-    renderPolicyCard();
-  });
-}
-
-/* ---------------- 会话 ---------------- */
-async function renderSessions() {
-  const d = await api(`/api/sessions?page=${state.sessionPage}`);
-  $("#view").innerHTML = `
-    <div class="inner">
-      <div class="view-head">
-        <h1>会话记录</h1>
-        <p class="sub">每次连接一条，含传输方式与中继流量</p>
-      </div>
-      <div class="card">
-        ${d.rows.length === 0 ? `
-          <div class="empty">
-            <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3.2 2"/></svg>
-            <div>还没有会话</div>
-            <p>两台设备建立连接后会记录在这里</p>
-          </div>` : `
-        <table>
-          <thead><tr><th>开始时间</th><th>发起方</th><th>被控方</th><th>方式</th><th>时长</th><th>中继流量</th><th>平均码率</th><th>结果</th></tr></thead>
-          <tbody>
-            ${d.rows.map((r) => `
-              <tr>
-                <td class="mono">${fmtTime(r.started_at)}</td>
-                <td>${esc(r.from_name || r.from_id)}</td>
-                <td>${esc(r.to_name || r.to_id)}</td>
-                <td>${r.transport === "relay"
-                  ? '<span class="badge relay">中继</span>'
-                  : '<span class="badge p2p">P2P</span>'}</td>
-                <td class="muted">${fmtDur(r.started_at, r.ended_at)}</td>
-                <td class="mono">${fmtBytes(r.relayed_bytes)}</td>
-                <td class="mono muted">${r.avg_kbps > 0 ? r.avg_kbps + " kbps" : "—"}</td>
-                <td>${r.result === "ok" ? '<span class="badge on">正常</span>' : `<span class="badge bad">${esc(r.result)}</span>`}</td>
-              </tr>`).join("")}
-          </tbody>
-        </table>
-        <div class="pager">
-          <button class="btn sm" data-page="prev" ${d.page === 0 ? "disabled" : ""}>上一页</button>
-          <button class="btn sm" data-page="next">下一页</button>
-        </div>`}
-      </div>
-    </div>`;
-  document.querySelectorAll("[data-page]").forEach((b) => {
-    b.addEventListener("click", () => {
-      state.sessionPage += b.dataset.page === "next" ? 1 : -1;
-      if (state.sessionPage < 0) state.sessionPage = 0;
-      renderSessions();
-    });
-  });
-}
-
-function renderDonation() {
-  $("#view").innerHTML = `<div class="inner"><div class="view-head"><h1>自愿捐赠</h1><p class="sub">如愿支持轻舟远程的开发与维护，可使用微信扫码。</p></div><img src="/donation.png" width="240" height="240" alt="轻舟远程微信捐赠收款码"></div>`;
-}
-
-/* ---------------- 事件 ---------------- */
-async function renderEvents() {
-  const d = await api("/api/events");
-  $("#view").innerHTML = `
-    <div class="inner">
-      <div class="view-head">
-        <h1>事件日志</h1>
-        <p class="sub">设备上下线、后台操作、配额变更</p>
-      </div>
-      <div class="card">
-        <div class="card-body">
-          ${d.rows.length === 0 ? `
-            <div class="empty">
-              <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.8v.2"/></svg>
-              <div>暂无事件</div>
-            </div>` : `
-          <div class="tl">
-            ${d.rows.map((r) => `
-              <div class="tl-row">
-                <div class="tl-time">${fmtTime(r.at)}</div>
-                <div class="tl-dot ${esc(r.level)}"></div>
-                <div class="tl-msg">${esc(r.msg)}</div>
-              </div>`).join("")}
-          </div>`}
-        </div>
-      </div>
-    </div>`;
-}
-
-/* ---------------- 邮件通知 ---------------- */
 function setMailAccess(allowed) {
   $("#mailNav").hidden = !allowed;
   if (!allowed) $("#mailView").hidden = true;
+}
+
+function requireLogin() {
+  state.token = "";
+  localStorage.removeItem("qzoj-token");
+  setMailAccess(false);
+  setConn("off", "未登录");
+  $("#shell").inert = true;
+  $("#mask").hidden = false;
+  $("#tokenInput").focus();
+}
+
+async function adminRequest(path, options = {}) {
+  const token = state.token;
+  let response;
+  try {
+    response = await fetch(path, {
+      ...options,
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json", ...options.headers },
+    });
+  } catch (error) {
+    if (token === state.token) setConn("off", "连接失败");
+    throw error;
+  }
+  if (response.status === 401) {
+    if (token && token === state.token) requireLogin();
+    throw new Error("未登录");
+  }
+  if (response.ok && token && token === state.token) {
+    setMailAccess(true);
+    setConn("on", "已连接");
+  }
+  return response;
+}
+
+async function api(path, options) {
+  const response = await adminRequest(path, options);
+  if (!response.ok) {
+    if (response.status === 403) throw new Error("后台访问受限");
+    throw new Error(`服务器返回 ${response.status}`);
+  }
+  return response.json();
+}
+
+function viewHead(title, description) {
+  return `<div class="view-head"><h1 tabindex="-1">${title}</h1><p class="sub">${description}</p></div>`;
+}
+
+function empty(title, description = "", emblem = "") {
+  return `<div class="empty">${emblem ? icon(emblem) : ""}<p>${title}</p>${description ? `<p class="sub">${description}</p>` : ""}</div>`;
+}
+
+function pager(page, next, totalPages) {
+  return `<div class="pager">
+    <button type="button" class="btn sm" data-page="prev" ${page === 0 ? "disabled" : ""}>上一页</button>
+    <span>第 ${page + 1}${totalPages ? " / " + totalPages : ""} 页</span>
+    <button type="button" class="btn sm" data-page="next" ${next ? "" : "disabled"}>下一页</button>
+  </div>`;
+}
+
+function overviewFrame() {
+  return `<div class="inner">
+    <div class="overview-hero">
+      <div>
+        <h1 tabindex="-1">运行概览</h1>
+        <p class="sub">在线设备、连接方式和中继用量</p>
+        <p class="refresh-note" id="refreshedAt">每 15 秒自动刷新</p>
+      </div>
+      <button class="btn hero-btn" id="refreshBtn" type="button">${icon("refresh")}立即刷新</button>
+    </div>
+    <div id="overviewData" aria-busy="true">${empty("正在加载运行数据…")}</div>
+  </div>`;
+}
+
+function metric(label, value, unit, note, emblem, tone = "") {
+  return `<article class="card stat">
+    <div class="label"><span class="metric-icon ${tone}">${icon(emblem)}</span>${label}</div>
+    <div class="value">${value}${unit ? `<small>${unit}</small>` : ""}</div>
+    <p class="delta">${note}</p>
+  </article>`;
+}
+
+async function refreshOverview() {
+  const content = $("#overviewData");
+  const button = $("#refreshBtn");
+  if (!content || button.disabled || !state.token) return;
+  button.disabled = true;
+  content.setAttribute("aria-busy", "true");
+  try {
+    const { stats, hourly } = await api("/api/overview");
+    if (!content.isConnected || !state.token) return;
+    $("#navDevices").textContent = number.format(stats.devices_total);
+    $("#navDevices").hidden = false;
+    $("#refreshedAt").textContent = `更新于 ${refreshTime.format(new Date())} · 每 15 秒刷新`;
+
+    const direct = stats.p2p_sessions_today;
+    const relay = stats.relay_sessions_today;
+    const hasTransport = direct + relay > 0;
+    const share = hasTransport ? direct / (direct + relay) * 100 : 0;
+    const peak = Math.max(0, ...hourly.map((hour) => hour.bytes));
+    const bars = hourly.map((hour) => {
+      const height = peak ? hour.bytes / peak * 100 : 0;
+      return `<div class="bar${hour.bytes === 0 ? " zero" : ""}" style="height:${height}%" title="${fmtTime(hour.t)} · ${fmtBytes(hour.bytes)}"></div>`;
+    }).join("");
+    const [usage, unit] = fmtBytes(stats.relay_bytes_today).split(" ");
+    content.innerHTML = `
+      <div class="grid-4" aria-label="关键指标">
+        ${metric("在线设备", number.format(stats.devices_online), "", `共 ${number.format(stats.devices_total)} 台 · 近 24 小时新增 ${number.format(stats.devices_new_today)}`, "devices")}
+        ${metric("近 24 小时会话", number.format(stats.sessions_today), "", `当前进行中 ${number.format(stats.sessions_active)}`, "sessions", "green")}
+        ${metric("P2P 直连占比", hasTransport ? Math.round(share) : "—", hasTransport ? "%" : "", hasTransport ? "近 24 小时已分类会话" : "暂无已分类会话", "transport")}
+        ${metric("近 24 小时中继用量", usage, unit, `单小时峰值 ${fmtBytes(peak)}`, "bytes", "amber")}
+      </div>
+      <div class="overview-grid">
+        <section class="card" aria-labelledby="trafficTitle">
+          <div class="card-head"><h2 id="trafficTitle">中继流量</h2><p class="sub">过去 24 小时 · 按小时统计</p></div>
+          <div class="card-body">
+            ${hourly.length ? `<div class="chart" role="img" aria-label="过去 24 小时中继用量柱状图，单小时峰值 ${fmtBytes(peak)}">${bars}</div>
+            <div class="chart-x"><span>24 小时前</span><span>12 小时前</span><span>现在</span></div>` : empty("暂无小时流量数据")}
+          </div>
+        </section>
+        <section class="card" aria-labelledby="transportTitle">
+          <div class="card-head"><h2 id="transportTitle">会话传输方式</h2><p class="sub">近 24 小时 · 已分类会话</p></div>
+          <div class="card-body">
+            <div class="transport-meter" aria-hidden="true">
+              ${direct ? `<span style="flex:${direct}"></span>` : ""}
+              ${relay ? `<span class="relay-share" style="flex:${relay}"></span>` : ""}
+            </div>
+            <div class="transport-row"><span class="dot"></span>P2P 直连<strong>${number.format(direct)} 次</strong></div>
+            <div class="transport-row relay"><span class="dot"></span>中继连接<strong>${number.format(relay)} 次</strong></div>
+          </div>
+        </section>
+      </div>`;
+  } catch (error) {
+    if (content.isConnected && error.message !== "未登录") {
+      if (content.querySelector(".stat")) $("#refreshedAt").textContent = "刷新失败，保留上次的数据";
+      else content.innerHTML = `<div class="card">${empty("加载失败", esc(error.message))}</div>`;
+    }
+  } finally {
+    if (content.isConnected) {
+      button.disabled = false;
+      content.setAttribute("aria-busy", "false");
+    }
+  }
+}
+
+function deviceFrame() {
+  return `<div class="inner">
+    ${viewHead("设备", "查看接入设备和中继使用量。停用后设备将无法注册到信令服务。")}
+    <div class="toolbar">
+      <input class="search" type="search" id="devSearch" aria-label="搜索 ID 或设备名" placeholder="搜索 ID 或设备名" value="${esc(state.deviceKeyword)}" />
+      <span class="muted" id="deviceCount" role="status"></span>
+    </div>
+    <div class="card" id="deviceRows" aria-busy="true">${empty("正在加载设备…")}</div>
+  </div>`;
+}
+
+function deviceBadge(banned, online) {
+  if (banned) return '<span class="badge bad">已停用</span>';
+  return online ? '<span class="badge on">在线</span>' : '<span class="badge">离线</span>';
+}
+
+let deviceRequest = 0;
+async function renderDevices() {
+  const content = $("#deviceRows");
+  if (!content) return;
+  const request = ++deviceRequest;
+  const query = new URLSearchParams({page: state.devicePage, keyword: state.deviceKeyword});
+  content.setAttribute("aria-busy", "true");
+  try {
+    const { rows, total, page, size } = await api("/api/devices?" + query);
+    if (request !== deviceRequest || !content.isConnected || !state.token) return;
+    if (!state.deviceKeyword) {
+      $("#navDevices").textContent = number.format(total);
+      $("#navDevices").hidden = false;
+    }
+    $("#deviceCount").textContent = `${state.deviceKeyword ? "找到" : "共"} ${number.format(total)} 台设备`;
+    const pages = Math.max(1, Math.ceil(total / size));
+    content.innerHTML = rows.length ? `
+      <div class="table-wrap" tabindex="0" role="region" aria-label="设备列表，可横向滚动">
+        <table aria-label="设备列表">
+          <thead><tr><th>设备名 / ID</th><th>平台</th><th>状态</th><th>中继用量</th><th>最后在线</th><th>操作</th></tr></thead>
+          <tbody>
+            ${rows.map((row) => `<tr>
+              <td><div class="strong">${esc(row.name || "未命名")}</div><div class="mono muted">${esc(row.id)}</div></td>
+              <td>${esc(row.platform)}${row.version ? " · " + esc(row.version) : ""}</td>
+              <td>${deviceBadge(row.banned, row.online)}</td>
+              <td class="mono">${fmtBytes(row.used_bytes)}</td>
+              <td class="muted">${fmtTime(row.last_seen)}</td>
+              <td class="row-actions">
+                <button type="button" class="btn sm" data-detail="${esc(row.id)}">详情</button>
+                <button type="button" class="btn sm ${row.banned ? "" : "danger"}" data-ban="${esc(row.id)}" data-banned="${row.banned ? "1" : "0"}">${row.banned ? "恢复" : "停用"}</button>
+              </td>
+            </tr>`).join("")}
+          </tbody>
+        </table>
+      </div>${pager(page, page + 1 < pages, pages)}` : `${empty(state.deviceKeyword ? "没有符合条件的设备" : "还没有设备接入", state.deviceKeyword ? "可以换一个 ID 或设备名搜索。" : "设备首次连接信令服务后会出现在这里。", "devices")}${page > 0 ? pager(page, false, pages) : ""}`;
+  } catch (error) {
+    if (request === deviceRequest && content.isConnected && error.message !== "未登录") {
+      content.innerHTML = empty("加载失败", esc(error.message));
+    }
+  } finally {
+    if (request === deviceRequest) content.setAttribute("aria-busy", "false");
+  }
+}
+
+async function openDeviceDetail(button) {
+  button.disabled = true;
+  try {
+    const detail = await api(`/api/devices/${encodeURIComponent(button.dataset.detail)}`);
+    if (!button.isConnected || !state.token) return;
+    const dialog = document.createElement("dialog");
+    dialog.className = "modal";
+    dialog.setAttribute("aria-labelledby", "deviceTitle");
+    dialog.innerHTML = `
+      <h2 id="deviceTitle">${esc(detail.name || "未命名设备")}</h2>
+      <p class="sub mono">${esc(detail.id)}</p>
+      <dl class="kv">
+        <dt>平台</dt><dd>${esc(detail.platform)} ${esc(detail.version || "")}</dd>
+        <dt>状态</dt><dd>${detail.banned ? '<span class="badge bad">已停用</span>' : '<span class="badge on">正常</span>'}</dd>
+        <dt>首次接入</dt><dd>${fmtTime(detail.created_at)}</dd>
+        <dt>最后在线</dt><dd>${fmtTime(detail.last_seen)}</dd>
+        <dt>会话数</dt><dd>${number.format(detail.sessions)}</dd>
+        <dt>中继用量</dt><dd>${fmtBytes(detail.relayed_bytes)}</dd>
+      </dl>
+      <form method="dialog" class="actions"><button type="submit" class="btn" autofocus>关闭</button></form>`;
+    document.body.append(dialog);
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      if (button.isConnected) button.focus();
+    }, {once: true});
+    dialog.showModal();
+  } catch (error) {
+    if (error.message !== "未登录") alert("加载失败：" + error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function updateDevice(button) {
+  const banned = button.dataset.banned !== "1";
+  button.disabled = true;
+  try {
+    const response = await api(`/api/devices/${encodeURIComponent(button.dataset.ban)}/ban`, {
+      method: "POST", body: JSON.stringify(banned),
+    });
+    if (!response.ok) throw new Error("服务端未确认操作成功");
+    if (state.view === "devices") await renderDevices();
+  } catch (error) {
+    if (error.message !== "未登录") alert("操作失败：" + error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function sessionsFrame() {
+  const { rows, page } = await api(`/api/sessions?page=${state.sessionPage}`);
+  return `<div class="inner">
+    ${viewHead("会话记录", "查看每次连接的传输方式、时长和中继用量。")}
+    <div class="card">
+      ${rows.length ? `<div class="table-wrap" tabindex="0" role="region" aria-label="会话列表，可横向滚动">
+        <table aria-label="会话列表">
+          <thead><tr><th>开始时间</th><th>发起方</th><th>被控方</th><th>方式</th><th>时长</th><th>中继用量</th><th>平均码率</th><th>结果</th></tr></thead>
+          <tbody>${rows.map((row) => `<tr>
+            <td class="mono">${fmtTime(row.started_at)}</td>
+            <td>${esc(row.from_name || row.from_id)}</td>
+            <td>${esc(row.to_name || row.to_id)}</td>
+            <td>${row.transport === "relay" ? '<span class="badge relay">中继</span>' : '<span class="badge p2p">P2P</span>'}</td>
+            <td class="muted">${fmtDur(row.started_at, row.ended_at)}</td>
+            <td class="mono">${fmtBytes(row.relayed_bytes)}</td>
+            <td class="mono muted">${row.avg_kbps > 0 ? row.avg_kbps + " kbps" : "—"}</td>
+            <td>${row.result === "ok" ? '<span class="badge on">正常</span>' : `<span class="badge bad">${esc(row.result)}</span>`}</td>
+          </tr>`).join("")}</tbody>
+        </table>
+      </div>${pager(page, rows.length >= 30)}` : `${empty(page ? "本页没有会话" : "还没有会话", page ? "" : "两台设备建立连接后会记录在这里。", "sessions")}${page ? pager(page, false) : ""}`}
+    </div>
+  </div>`;
+}
+
+async function eventsFrame() {
+  const { rows } = await api("/api/events");
+  return `<div class="inner">
+    ${viewHead("事件日志", "查看设备上下线和后台操作记录。")}
+    <div class="card card-body">
+      ${rows.length ? rows.map((row) => `<div class="tl-row">
+        <time class="tl-time">${fmtTime(row.at)}</time>
+        <span class="dot tl-dot ${esc(row.level)}" aria-label="${esc(row.level)}"></span>
+        <span class="tl-msg">${esc(row.msg)}</span>
+      </div>`).join("") : empty("暂无事件")}
+    </div>
+  </div>`;
+}
+
+function donationFrame() {
+  return `<div class="inner">
+    ${viewHead("自愿捐赠", "如愿支持轻舟远程的开发与维护，可使用微信扫码。")}
+    <div class="card card-body donation-card"><img src="/donation.png" width="240" height="240" alt="轻舟远程微信捐赠收款码" /></div>
+  </div>`;
+}
+
+async function securityFrame() {
+  const config = await api("/api/config");
+  const logLevels = { error: "ERROR · 错误", warn: "WARN · 警告", info: "INFO · 信息", debug: "DEBUG · 调试" };
+  return `<div class="inner">
+    ${viewHead("安全设置", "管理后台访问白名单与服务端日志级别。")}
+    <form class="card card-body form-card" data-setting="admin_whitelist" method="post">
+      <fieldset class="form-fields">
+        <legend><h2>后台访问白名单</h2></legend>
+        <label class="form-field">允许访问的 IP 或 CIDR 网段
+          <textarea name="value" rows="4" spellcheck="false" aria-describedby="whitelistHelp">${esc(config.admin_whitelist ?? "")}</textarea>
+          <span class="sub" id="whitelistHelp">用逗号或换行分隔。留空时允许任何来源访问登录页，本机回环地址始终可访问。</span>
+        </label>
+        <button class="btn primary" type="submit">保存白名单</button>
+      </fieldset>
+      <p class="form-result" role="status"></p>
+    </form>
+    <form class="card card-body form-card" data-setting="log_level" method="post">
+      <fieldset class="form-fields">
+        <legend><h2>服务端日志</h2></legend>
+        <label class="form-field">日志级别
+          <select name="value">${Object.entries(logLevels).map(([value, label]) => `<option value="${value}" ${value === config.log_level ? "selected" : ""}>${label}</option>`).join("")}</select>
+        </label>
+        <button class="btn primary" type="submit">保存日志级别</button>
+      </fieldset>
+      <p class="form-result" role="status"></p>
+    </form>
+  </div>`;
+}
+
+async function saveSetting(form) {
+  const field = form.elements.value;
+  const fields = form.querySelector("fieldset");
+  const result = form.querySelector(".form-result");
+  const setting = form.dataset.setting;
+  if (fields.disabled) return;
+  if (setting === "admin_whitelist" && !confirm("保存后白名单立即生效。请确认已包含你需要访问后台的来源地址。")) return;
+  fields.disabled = true;
+  result.dataset.error = "false";
+  result.textContent = "正在保存…";
+  try {
+    const query = new URLSearchParams({[setting]: field.value.trim()});
+    const reply = await api("/api/config?" + query, {method: "POST"});
+    if (reply.ok !== true) throw new Error("服务端未确认保存成功");
+    field.value = reply[setting];
+    result.textContent = "已保存";
+  } catch (error) {
+    result.dataset.error = "true";
+    result.textContent = "保存失败：" + error.message;
+  } finally {
+    fields.disabled = false;
+  }
+}
+
+function setMenu(open) {
+  $("#sidebar").classList.toggle("is-open", open);
+  $("#menuBackdrop").classList.toggle("is-open", open);
+  $("#menuBtn").setAttribute("aria-expanded", String(open));
+  $("#menuBtn").setAttribute("aria-label", open ? "关闭导航" : "打开导航");
+  if (open) $(".nav-item.is-active").focus();
 }
 
 const MAIL_ERRORS = {
@@ -908,80 +857,148 @@ $("#mailForm").addEventListener("submit", async (event) => {
   }
 });
 
-/* ---------------- 路由 ---------------- */
-const VIEWS = {
-  overview: renderOverview,
-  devices: renderDevices,
-  sessions: renderSessions,
-  donation: renderDonation,
-  events: renderEvents,
+const views = {
+  overview: overviewFrame,
+  devices: deviceFrame,
+  sessions: sessionsFrame,
+  events: eventsFrame,
+  security: securityFrame,
+  donation: donationFrame,
 };
+let renderRequest = 0;
 
-async function render() {
-  document.querySelectorAll(".nav-item").forEach((n) => {
-    n.classList.toggle("is-active", n.dataset.view === state.view);
-  });
-  const isMailView = state.view === "mail";
-  $("#view").hidden = isMailView;
-  $("#mailView").hidden = !isMailView || $("#mailNav").hidden;
-  if (isMailView) return;
+async function render({ focus = false } = {}) {
+  const request = ++renderRequest;
+  const name = state.view;
+  const mail = name === "mail";
+  const view = $("#view");
+  for (const item of document.querySelectorAll(".nav-item")) {
+    const selected = item.dataset.view === name;
+    item.classList.toggle("is-active", selected);
+    if (selected) {
+      item.setAttribute("aria-current", "page");
+      $("#viewName").textContent = item.querySelector("span").textContent;
+    } else item.removeAttribute("aria-current");
+  }
+  view.hidden = mail;
+  $("#mailView").hidden = !mail || $("#mailNav").hidden;
+  if (mail) {
+    if (focus) $("#mailTitle").focus({preventScroll: true});
+    return;
+  }
+  view.innerHTML = `<div class="inner">${empty("正在加载…")}</div>`;
   try {
-    await VIEWS[state.view]();
-  } catch (e) {
-    if (e.message !== "未登录") {
-      $("#view").innerHTML = `<div class="inner"><div class="empty">加载失败：${esc(e.message)}</div></div>`;
+    const html = await views[name]();
+    if (request !== renderRequest || !state.token) return;
+    view.innerHTML = html;
+    if (focus) view.querySelector("h1").focus({preventScroll: true});
+    if (name === "overview") refreshOverview();
+    if (name === "devices") renderDevices();
+  } catch (error) {
+    if (request === renderRequest && error.message !== "未登录") {
+      view.innerHTML = `<div class="inner"><div class="card">${empty("加载失败", esc(error.message))}</div></div>`;
     }
   }
 }
 
-function debounce(fn, ms) {
-  let t;
-  return (...a) => {
-    clearTimeout(t);
-    t = setTimeout(() => fn(...a), ms);
-  };
-}
-
-document.querySelectorAll(".nav-item").forEach((n) => {
-  n.addEventListener("click", () => {
-    if (!n.dataset.view || n.hidden) return;
-    state.view = n.dataset.view;
-    render();
-  });
+let searchTimer;
+$("#view").addEventListener("input", (event) => {
+  if (event.target.id !== "devSearch") return;
+  clearTimeout(searchTimer);
+  const search = event.target;
+  searchTimer = setTimeout(() => {
+    if (!search.isConnected || !state.token) return;
+    state.deviceKeyword = search.value.trim();
+    state.devicePage = 0;
+    renderDevices();
+  }, 250);
 });
 
-$("#themeBtn").addEventListener("click", () => {
-  applyTheme(state.theme === "dark" ? "light" : "dark");
-});
-
-$("#loginBtn").addEventListener("click", async () => {
-  const t = $("#tokenInput").value.trim();
-  if (!t) return;
-  const res = await fetch("/api/login", { method: "POST", body: JSON.stringify({ token: t }) });
-  const j = await res.json();
-  if (j.ok) {
-    state.token = t;
-    localStorage.setItem("qzoj-token", t);
-    setMailAccess(true);
-    $("#mask").classList.remove("show");
-    $("#loginErr").textContent = "";
-    render();
-  } else {
-    $("#loginErr").textContent = "令牌不正确";
+$("#view").addEventListener("click", (event) => {
+  const button = event.target.closest("button");
+  if (!button || button.disabled) return;
+  if (button.id === "refreshBtn") refreshOverview();
+  if (button.hasAttribute("data-detail")) openDeviceDetail(button);
+  if (button.hasAttribute("data-ban")) updateDevice(button);
+  if (button.hasAttribute("data-page")) {
+    const delta = button.dataset.page === "next" ? 1 : -1;
+    if (state.view === "devices") {
+      state.devicePage = Math.max(0, state.devicePage + delta);
+      renderDevices();
+    } else if (state.view === "sessions") {
+      state.sessionPage = Math.max(0, state.sessionPage + delta);
+      render();
+    }
   }
 });
 
-$("#tokenInput").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") $("#loginBtn").click();
+$("#view").addEventListener("submit", (event) => {
+  if (!event.target.hasAttribute("data-setting")) return;
+  event.preventDefault();
+  saveSetting(event.target);
 });
 
-/* ---------------- 启动 ---------------- */
+document.querySelectorAll(".nav-item").forEach((item) => {
+  item.addEventListener("click", () => {
+    if (item.hidden) return;
+    state.view = item.dataset.view;
+    setMenu(false);
+    window.scrollTo(0, 0);
+    render({focus: true});
+  });
+});
+$("#menuBtn").addEventListener("click", () => setMenu($("#menuBtn").getAttribute("aria-expanded") === "false"));
+$("#menuBackdrop").addEventListener("click", () => {
+  setMenu(false);
+  $("#menuBtn").focus();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && $("#menuBtn").getAttribute("aria-expanded") === "true") {
+    setMenu(false);
+    $("#menuBtn").focus();
+  }
+});
+matchMedia("(max-width: 740px)").addEventListener("change", () => setMenu(false));
+$("#themeBtn").addEventListener("click", () => applyTheme(state.theme === "dark" ? "light" : "dark"));
+
+$("#loginForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const token = $("#tokenInput").value.trim();
+  if (!token) return;
+  const fields = event.target.querySelector("fieldset");
+  const result = $("#loginErr");
+  fields.disabled = true;
+  result.textContent = "";
+  try {
+    const response = await fetch("/api/login", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({token}),
+    });
+    if (response.status === 401) throw new Error("令牌不正确");
+    if (response.status === 403) throw new Error("后台访问受限");
+    if (!response.ok || !(await response.json()).ok) throw new Error("登录失败");
+    state.token = token;
+    localStorage.setItem("qzoj-token", token);
+    setMailAccess(true);
+    $("#tokenInput").value = "";
+    $("#mask").hidden = true;
+    $("#shell").inert = false;
+    setConn("on", "已连接");
+    render({focus: true});
+  } catch (error) {
+    result.textContent = error instanceof TypeError ? "无法连接服务器" : error.message;
+  } finally {
+    fields.disabled = false;
+    if (!$("#mask").hidden) $("#tokenInput").focus();
+  }
+});
+
 applyTheme(state.theme);
-if (!state.token) $("#mask").classList.add("show");
-render();
+if (state.token) render();
+else requireLogin();
 setInterval(() => {
-  // 概览页自动刷新
-  if (state.view === "overview" && state.token) renderOverview().catch(() => {});
+  if (state.view === "overview" && state.token) refreshOverview();
 }, 15000);
 </script>
 </body>

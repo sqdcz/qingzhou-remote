@@ -107,8 +107,6 @@ pub fn run(role_arg: &str) -> Result<(), String> {
               QZOJ_DB           SQLite 路径，默认 data/qzoj.db\n\
               QZOJ_ADMIN_TOKEN  后台登录令牌，默认 admin\n\
               QZOJ_LOG          日志文件路径（可选）\n\
-              QZOJ_UNLIMITED    首次启动是否不限流量，默认 0（按配额计费）\n\
-              QZOJ_SPEED_KBPS   首次启动的会话限速（kbps），默认 0（不限）\n\
               QZOJ_ADMIN_WHITELIST 首次启动的后台白名单（IP/CIDR，逗号分隔），默认空（不限）\n\
               QZOJ_COMMUNITY_RELAYS 信令的可信社区中继 JSON 文件（可选）\n\
               QZOJ_RELAY_ID / QZOJ_RELAY_KEY 独立社区中继的 ID / 专用密钥\n\
@@ -147,23 +145,6 @@ pub fn run(role_arg: &str) -> Result<(), String> {
             log::info("信令 SQLite WAL 使用 NORMAL 同步模式");
         }
         db::migrate_settings(&db);
-        // QZOJ_UNLIMITED 只作为**首次启动的默认值**；之后以数据库为准，
-        // 因为后台可以随时改，环境变量每次启动都覆盖会让人以为开关失效。
-        if db::get_setting(&db, "unlimited").is_none() {
-            let on = std::env::var("QZOJ_UNLIMITED")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
-            db::set_setting(&db, "unlimited", if on { "1" } else { "0" });
-        }
-        // 限速与白名单同样只作为首次启动的默认值。之后以数据库为准：
-        // 后台随时能改（/api/config），每次启动都用环境变量覆盖会让人以为开关失效。
-        if db::get_setting(&db, access::KEY_SPEED).is_none() {
-            let kbps: u32 = std::env::var("QZOJ_SPEED_KBPS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            access::set_speed_limit(&db, kbps);
-        }
         if db::get_setting(&db, access::KEY_WHITELIST).is_none() {
             let raw = std::env::var("QZOJ_ADMIN_WHITELIST").unwrap_or_default();
             access::set_whitelist(&db, &raw);
@@ -172,19 +153,11 @@ pub fn run(role_arg: &str) -> Result<(), String> {
         // 打一条 debug 出来：既是"级别确实生效"的自我证明，
         // 也让运维一眼确认当前是详细模式（排查连接问题时要看的就是这些行）
         log::debug("详细日志已开启：信令连接、撮合、中继分配都会逐条输出");
+        let whitelist = access::whitelist_raw(&db);
         log::info(&format!(
-            "流量策略：{}（后台可改）",
-            if db::unlimited(&db) { "无限，不计费" } else { "按配额计费" }
+            "内置中继不限速、不限流量；后台白名单：{}",
+            if whitelist.is_empty() { "不限" } else { &whitelist },
         ));
-        {
-            let kbps = access::speed_limit(&db);
-            let wl = access::whitelist_raw(&db);
-            log::info(&format!(
-                "会话限速：{}；后台白名单：{}（均可在后台改）",
-                if kbps == 0 { "不限".to_string() } else { format!("{kbps} kbps") },
-                if wl.is_empty() { "不限".to_string() } else { wl },
-            ));
-        }
 
         match role.as_str() {
             "signal" => {

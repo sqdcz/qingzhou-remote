@@ -1,10 +1,7 @@
 //! 中继服务。
 //!
-//! 只做两件事：**配对**和**转发**。它不理解画面也不理解输入，
-//! 唯一关心的业务信息是"这段流量该不该计费"。
-//!
-//! 配对规则：同一个 session 上先到的连接挂起等待，第二个到达后开始双向转发。
-//! 转发过程中每 5 秒结算一次，按实际字节数与平均码率写库。
+//! 同一个会话的双方通过令牌验证后配对，再双向转发。
+//! 转发期间定期记录字节数和码率，连接关闭后补记剩余用量。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,13 +20,10 @@ use crate::Config;
 
 /// 挂起等待对方的最长时间
 const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
-/// 结算周期。太长会让用户看不到配额变化，太短写库太勤，
-/// 2 秒是折中：一次 1080p 会话约 25 次写，SQLite 完全扛得住
-const BILL_INTERVAL: Duration = Duration::from_secs(2);
-/// 关闭前补一次结算的宽限时间
+/// 用量记录周期。
+const USAGE_INTERVAL: Duration = Duration::from_secs(2);
+/// 关闭前补记用量的宽限时间。
 const FLUSH_GRACE: Duration = Duration::from_millis(600);
-/// 单会话累计超过这个值就主动断开，防止有人拿中继当隧道跑别的业务
-const MAX_SESSION_BYTES: u64 = 200 * 1024 * 1024 * 1024;
 
 type SlotKey = (SessionId, bool);
 
@@ -152,9 +146,8 @@ impl Relay {
             // Both desktop and Android wait for waiting=false, including the first peer.
             waiting.write(Kind::RelayAuth, &ready).await?;
             conn.write(Kind::RelayAuth, &ready).await?;
-            let kbps = crate::access::speed_limit(&self.db);
             log::info(&format!("中继会话 {} 接通：{} <-> {}", req.session, from, waiting_from));
-            self.pipe(req.session, conn.into_stream(), waiting.into_stream(), kbps).await
+            self.pipe(req.session, conn.into_stream(), waiting.into_stream()).await
         } else {
             let ack = RelayAuthAck { ok: true, reason: String::new(), waiting: true };
             conn.write(Kind::RelayAuth, &bincode::serialize(&ack).unwrap()).await?;
@@ -167,7 +160,6 @@ impl Relay {
         session: SessionId,
         a: TcpStream,
         b: TcpStream,
-        kbps: u32,
     ) -> Result<(), String> {
         let (ar, aw) = a.into_split();
         let (br, bw) = b.into_split();
@@ -175,36 +167,27 @@ impl Relay {
         let up = Arc::new(AtomicU64::new(0)); // a -> b
         let down = Arc::new(AtomicU64::new(0)); // b -> a
 
-        // 限速器按会话共享：两个方向合起来不超过设定码率。
-        // 拆成两个独立桶的话，实际会跑出两倍速，用户设 2Mbps 拿到 4Mbps。
-        let speed = Arc::new(crate::access::SpeedTable::new());
-        let s1 = speed.clone();
-        let s2 = speed.clone();
         let u2 = up.clone();
         let t1 = tokio::spawn(async move {
             let (mut ar, mut bw) = (ar, bw);
-            let n = copy_count(&mut ar, &mut bw, u2, s1, session, kbps).await;
+            copy_count(&mut ar, &mut bw, &u2).await;
             let _ = bw.shutdown().await;
-            n
         });
         let d2 = down.clone();
         let t2 = tokio::spawn(async move {
             let (mut br, mut aw) = (br, aw);
-            let n = copy_count(&mut br, &mut aw, d2, s2, session, kbps).await;
+            copy_count(&mut br, &mut aw, &d2).await;
             let _ = aw.shutdown().await;
-            n
         });
 
-        // 定期结算
         let mut last_up = 0u64;
         let mut last_down = 0u64;
         let mut last_at = Instant::now();
-        let mut total = 0u64;
 
-        // 结算循环。
+        // 用量记录循环。
         // 注意：`select!` 每次迭代都会重建 future，`sleep` 也是，
         // 所以用一个独立的 `interval` 才能保证准点触发。
-        let mut ticker = tokio::time::interval(BILL_INTERVAL);
+        let mut ticker = tokio::time::interval(USAGE_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await; // 第一次立即返回，跳过
 
@@ -219,29 +202,16 @@ impl Relay {
                     last_up = upn;
                     last_down = dnn;
                     last_at = Instant::now();
-                    total += delta;
 
                     if delta > 0 {
-                        let usage = RelayUsage {
-                            session,
-                            from: String::new(),
-                            to: String::new(),
-                            bytes: delta,
-                            kbps,
-                        };
-                        // from/to 在 record() 里从 sessions 表补全
-                        if let Err(e) = self.record(session, usage).await {
-                            log::warn(&format!("结算失败：{e}"));
+                        if let Err(e) = self.record(session, delta, kbps).await {
+                            log::warn(&format!("记录中继用量失败：{e}"));
                         }
-                    }
-                    if total > MAX_SESSION_BYTES {
-                        log::warn(&format!("会话 {session} 超出单次上限，断开"));
-                        break;
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_millis(150)) => {
                     if t1.is_finished() && t2.is_finished() {
-                        // 连接断了：把最后一段还没结算的流量记上
+                        // 连接关闭后补记最后一段流量
                         tokio::time::sleep(FLUSH_GRACE).await;
                         let upn = up.load(Ordering::Relaxed);
                         let dnn = down.load(Ordering::Relaxed);
@@ -249,15 +219,8 @@ impl Relay {
                         if delta > 0 {
                             let secs = last_at.elapsed().as_secs_f64().max(0.1);
                             let kbps = ((delta as f64 * 8.0) / secs / 1000.0) as u32;
-                            let usage = RelayUsage {
-                                session,
-                                from: String::new(),
-                                to: String::new(),
-                                bytes: delta,
-                                kbps,
-                            };
-                            if let Err(e) = self.record(session, usage).await {
-                                log::warn(&format!("收尾结算失败：{e}"));
+                            if let Err(e) = self.record(session, delta, kbps).await {
+                                log::warn(&format!("补记中继用量失败：{e}"));
                             }
                         }
                         break;
@@ -273,48 +236,134 @@ impl Relay {
         Ok(())
     }
 
-    async fn record(&self, session: SessionId, mut usage: RelayUsage) -> Result<(), String> {
+    async fn record(&self, session: SessionId, bytes: u64, kbps: u32) -> Result<(), String> {
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
-            // Older signaling nodes can register the session just after pairing. Keep
-            // the bounded retry and all SQLite writes off the socket runtime.
+            // Older signaling nodes can register the session just after pairing.
             for attempt in 0..3 {
-                if let Some((from, to)) = lookup_session(&db, session)? {
-                    usage.from = from;
-                    usage.to = to;
-                    db::charge_relay(&db, &usage)?;
+                if db::record_relay_usage(&db, session, bytes, kbps)? {
                     return Ok(());
                 }
-                if attempt < 2 { std::thread::sleep(Duration::from_millis(200)); }
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
             }
-            log::warn(&format!("会话 {session} 尚未登记，跳过本次结算"));
+            log::warn(&format!("会话 {session} 尚未登记，跳过本次用量记录"));
             Ok(())
         }).await.map_err(|e| e.to_string())?
     }
-}
-
-/// 从 sessions 表里查会话的双方
-fn lookup_session(db: &Db, session: SessionId) -> Result<Option<(String, String)>, String> {
-    let conn = db.lock().unwrap();
-    use rusqlite::OptionalExtension;
-    conn.query_row(
-            "SELECT from_id,to_id FROM sessions WHERE sid=?1 ORDER BY id DESC LIMIT 1",
-            rusqlite::params![session as i64],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )
-        .optional().map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn built_in_relay_ignores_legacy_speed_and_quota_and_records_usage() {
+        let db = db::open(std::path::Path::new(":memory:"), false).unwrap();
+        db::migrate_settings(&db);
+        db::set_setting(&db, "speed_kbps", "1");
+        db::set_setting(&db, "unlimited", "0");
+        db::upsert_device(&db, &crate::model::DeviceHello {
+            id: "caller".into(),
+            name: "quota fixture".into(),
+            platform: "test".into(),
+            version: "1".into(),
+        }).unwrap();
+        let expired_usage = TRIAL_QUOTA_BYTES + 42;
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE quotas SET used_bytes=?1, paid_bytes=0, unlimited=0 WHERE device_id='caller'",
+                [expired_usage as i64],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO relay_log(sid,bytes,kbps,billable,at) VALUES(16,9,20000,1,?1)",
+                [db::now()],
+            ).unwrap();
+        }
+        let session = 17;
+        db::open_session(&db, session, "caller", "host", "relay");
+
+        let config = Config::from_env();
+        let token = crate::make_relay_token(&config.secret, session);
+        let relay = Relay::new(config, db.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(relay.serve(listener));
+        let chunk = vec![0x3a; 16 * 1024];
+        let transferred = (chunk.len() * 2) as u64;
+
+        // A 1 kbps legacy bucket would need over two minutes for the first chunk.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut host = Framed::new(TcpStream::connect(addr).await.unwrap());
+            host.write(Kind::RelayAuth, &serialize(&RelayAuthReq {
+                session,
+                token: token.clone(),
+                initiator: false,
+            })).await.unwrap();
+            let waiting = read_auth_ack(&mut host).await;
+            assert!(waiting.ok && waiting.waiting);
+
+            let mut caller = Framed::new(TcpStream::connect(addr).await.unwrap());
+            caller.write(Kind::RelayAuth, &serialize(&RelayAuthReq {
+                session,
+                token,
+                initiator: true,
+            })).await.unwrap();
+            for peer in [&mut caller, &mut host] {
+                let ready = read_auth_ack(peer).await;
+                assert!(ready.ok && !ready.waiting);
+            }
+
+            let mut caller = caller.into_stream();
+            let mut host = host.into_stream();
+            let mut received = vec![0; chunk.len()];
+            caller.write_all(&chunk).await.unwrap();
+            host.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, chunk);
+            host.write_all(&chunk).await.unwrap();
+            caller.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, chunk);
+        }).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while db::stats(&db).relay_bytes_today < transferred + 9 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.unwrap();
+        server.abort();
+
+        let usage = db::client_quota(&db, "caller").unwrap();
+        assert!(usage.unlimited && !usage.over);
+        assert_eq!(usage.total_left, 0);
+        assert_eq!(usage.trial_used, expired_usage);
+        let unknown = db::client_quota(&db, "new-device").unwrap();
+        assert!(unknown.unlimited && !unknown.over);
+        assert_eq!(db::stats(&db).relay_bytes_today, transferred + 9);
+        assert_eq!(db::hourly_relay(&db).iter().map(|(_, bytes)| bytes).sum::<u64>(), transferred + 9);
+        let conn = db.lock().unwrap();
+        let session_bytes: u64 = conn.query_row(
+            "SELECT relayed_bytes FROM sessions WHERE sid=17", [], |row| row.get(0),
+        ).unwrap();
+        let billable: u64 = conn.query_row(
+            "SELECT SUM(bytes) FROM relay_log WHERE billable=1", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(session_bytes, transferred);
+        assert_eq!(billable, 9);
+    }
+
+    async fn read_auth_ack(peer: &mut Framed) -> RelayAuthAck {
+        let (kind, payload) = peer.read().await.unwrap().unwrap();
+        assert_eq!(kind, Kind::RelayAuth);
+        decode(&payload).unwrap()
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn delayed_session_registration_allows_other_connections_to_run() {
         let db = db::open(std::path::Path::new(":memory:"), false).unwrap();
         db::migrate_settings(&db);
         let relay = Relay::new(Config::from_env(), db.clone());
-        let usage = RelayUsage { session: 17, from: String::new(), to: String::new(), bytes: 128, kbps: 1 };
         let register = async {
             tokio::task::yield_now().await;
             db::upsert_device(&db, &crate::model::DeviceHello {
@@ -322,7 +371,7 @@ mod tests {
             }).unwrap();
             db::open_session(&db, 17, "a", "b", "relay");
         };
-        let (result, ()) = tokio::join!(biased; relay.record(17, usage), register);
+        let (result, ()) = tokio::join!(biased; relay.record(17, 128, 1), register);
         result.unwrap();
         let bytes: i64 = db.lock().unwrap().query_row(
             "SELECT relayed_bytes FROM sessions WHERE sid=17", [], |row| row.get(0),
@@ -331,41 +380,26 @@ mod tests {
     }
 }
 
-/// 双向拷贝，边拷边计数。返回拷贝字节数。
-async fn copy_count<R, W>(
-    r: &mut R,
-    w: &mut W,
-    counter: Arc<AtomicU64>,
-    speed: Arc<crate::access::SpeedTable>,
-    session: SessionId,
-    kbps: u32,
-) -> u64
+/// 转发一个方向的数据，对实际写出的字节计数。
+async fn copy_count<R, W>(r: &mut R, w: &mut W, counter: &AtomicU64)
 where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
 {
     let mut buf = vec![0u8; 32 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = match r.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-
-        // 限速在多读之后、写之前做：读不能停（停了对方发送端会阻塞在 TCP 窗口上），
-        // 只能控制写出去的速度。这就是"中继限速"的语义——不改变协议，只改变节奏。
-        if kbps > 0 {
-            let wait = speed.charge(session, kbps, n);
-            if !wait.is_zero() {
-                tokio::time::sleep(wait).await;
-            }
-        }
-
-        if w.write_all(&buf[..n]).await.is_err() {
+    while let Ok(n) = r.read(&mut buf).await {
+        if n == 0 {
             break;
         }
-        counter.fetch_add(n as u64, Ordering::Relaxed);
-        total += n as u64;
+        let mut pending = &buf[..n];
+        while !pending.is_empty() {
+            match w.write(pending).await {
+                Ok(0) | Err(_) => return,
+                Ok(written) => {
+                    counter.fetch_add(written as u64, Ordering::Relaxed);
+                    pending = &pending[written..];
+                }
+            }
+        }
     }
-    total
 }
