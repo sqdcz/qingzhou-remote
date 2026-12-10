@@ -9,3 +9,13 @@
 .service-state{display:flex;align-items:center;gap:9px;font-weight:700}.status-dot{width:10px;height:10px;background:#a86a22;border-radius:50%}.version-history{margin:48px 0 24px}.version-history .sectionhead{align-items:baseline}.version-history .sectionhead span{color:#526869;font-size:13px}.timeline{list-style:none;margin:0;padding:0 0 0 16px;border-left:2px solid var(--rule)}.timeline li{position:relative;padding:0 0 25px 14px}.timeline li:before{content:"";position:absolute;left:-23px;top:8px;width:12px;height:12px;border:3px solid #f4f7ef;background:var(--teal);border-radius:50%}.timeline time{color:#52716a;font-size:13px}.timeline h3{font-size:22px;margin:4px 0}.timeline small{font-size:12px;color:var(--teal);letter-spacing:0}.timeline p{margin:4px 0;color:#385459}.timeline a{color:var(--teal);text-decoration:underline}
 
 .version-history>summary{display:flex;align-items:center;gap:14px;justify-content:space-between;padding:14px 0;border-block:1px solid var(--rule);font-size:20px}.version-history>summary span{font-size:13px;color:#526869;font-weight:400}.version-history>summary:after{content:"+";margin-left:auto}.version-history[open]>summary:after{content:"−"}.version-history[open] .timeline{margin-top:20px}
+
+.site-login { padding: .4rem .75rem; border: 1px solid var(--teal); border-radius: 7px; color: var(--teal); white-space: nowrap; }
+.site-account { max-width: 34rem; margin-block: 2rem; padding: clamp(1rem, 4vw, 2rem); border: 1px solid var(--rule); border-radius: 12px; background: white; overflow-wrap: anywhere; }
+.site-account [hidden] { display: none; }
+.site-account form > label, .site-account input { display: block; width: 100%; }
+.site-account input, .site-account button { font: inherit; padding: .55rem .8rem; border: 1px solid var(--rule); border-radius: 7px; }
+.site-account button { margin-block: .6rem; background: var(--teal); color: white; cursor: pointer; }
+.site-account button:disabled { opacity: .6; cursor: default; }
+.account-actions { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; }
+@media(max-width: 530px) { header nav { flex-wrap: wrap; } }
