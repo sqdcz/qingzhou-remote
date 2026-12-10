@@ -70,6 +70,10 @@ try {
   assert.equal((await request('/account/logout',{},token.access_token)).status,200);assert.equal((await request('/account/devices',null,token.access_token)).status,401);
   console.log('PASS: real browser approval at 320px, native device registration, ownership isolation, one-time redemption, admin separation, unbind and logout');
   if (checkSync) {
+    const oldScope=(await approve('first',key)).token.access_token;
+    assert.equal((await request('/account/profile',null,oldScope)).status,403);
+    assert.equal((await request('/account/sessions',null,oldScope)).status,403);
+    assert.equal((await request('/account/logout',{},oldScope)).status,200);
     const password='isolated-fixture-password-43';
     const scope='devices:read profiles:sync';
     await page.goto(url+'/account/register');
