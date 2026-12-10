@@ -99,6 +99,13 @@ def main(executable):
             assert request(port, '/account/name', {'display_name': '  Example  '}, token) == (200, {'display_name': 'Example'})
             assert request(port, '/account/name', token=token) == (200, {'display_name': 'Example'})
             assert request(port, '/account/profile', token=token)[0] == 403
+            assert request(port, '/api/accounts', token=token)[0] == 401
+            assert request(port, '/api/accounts')[0] == 401
+            assert request(port, '/api/accounts?page=-1', token=admin)[0] == 400
+            status, listing = request(port, '/api/accounts?q=Example', token=admin)
+            assert status == 200 and listing['next'] is False
+            assert listing['accounts'] == [{'account': session['account'], 'display_name': 'Example', 'email': address, 'devices': 0}]
+            assert request(port, '/api/accounts?q=nonexistent', token=admin)[1]['accounts'] == []
             notice = {'account': address, 'subject': 'Test notice', 'text': 'Line one.\nLine two.'}
             send = '/api/mail/send'
             assert request(port, send, notice, token)[0] == 401

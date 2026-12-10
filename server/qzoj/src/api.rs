@@ -441,6 +441,42 @@ async fn route(ctx: &Ctx, req: Req) -> Result<(u16, String, Vec<u8>), String> {
     }
     let out = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/mail/status") => serde_json::json!({"configured":crate::mail::configured()}),
+        ("GET", "/api/accounts") => {
+            let query = req.query.get("q").map_or("", String::as_str).trim();
+            let page = req.query.get("page").map_or(Ok(0u32), |p| p.parse::<u32>());
+            let Ok(page) = page else {
+                return Ok((400, json, br#"{"error":"invalid_request"}"#.to_vec()));
+            };
+            if query.len() > 254 {
+                return Ok((400, json, br#"{"error":"invalid_request"}"#.to_vec()));
+            }
+            const PAGE_SIZE: usize = 25;
+            let db = ctx.db.lock().map_err(|_| "数据库不可用".to_string())?;
+            let mut stmt = db.prepare(
+                "SELECT a.name, n.display_name, e.email,
+                 (SELECT count(*) FROM qz_owned_devices d WHERE d.owner=a.name)
+                 FROM qz_accounts a
+                 LEFT JOIN qz_display_names n ON n.owner=a.name
+                 LEFT JOIN qz_verified_emails e ON e.owner=a.name
+                 WHERE ?1='' OR instr(lower(a.name),lower(?1))>0
+                    OR instr(lower(n.display_name),lower(?1))>0
+                    OR instr(lower(e.email),lower(?1))>0
+                 ORDER BY a.name LIMIT ?2 OFFSET ?3",
+            ).map_err(|error| error.to_string())?;
+            let mut rows = stmt.query_map(
+                rusqlite::params![query, PAGE_SIZE + 1, i64::from(page) * PAGE_SIZE as i64],
+                |row| Ok(serde_json::json!({
+                    "account": row.get::<_,String>(0)?,
+                    "display_name": row.get::<_,Option<String>>(1)?,
+                    "email": row.get::<_,Option<String>>(2)?,
+                    "devices": row.get::<_,u64>(3)?,
+                })),
+            ).map_err(|error| error.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>().map_err(|error| error.to_string())?;
+            let next = rows.len() > PAGE_SIZE;
+            rows.truncate(PAGE_SIZE);
+            serde_json::json!({"accounts":rows,"next":next})
+        }
         ("GET", "/api/overview") => {
             let stats = db::stats(&ctx.db);
             let hourly = db::hourly_relay(&ctx.db);

@@ -300,6 +300,9 @@ input, textarea, select { padding: 9px 11px; border: 1px solid var(--border-stro
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3.5" width="14" height="17" rx="2"/><path d="M9 8h6m-6 4h6m-6 4h3"/></svg><span>事件日志</span>
       </button>
       <p class="nav-group">管理</p>
+      <button class="nav-item" type="button" data-view="accounts" id="accountsNav" hidden>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.5"/><path d="M4 20v-2a8 8 0 0 1 16 0v2"/></svg><span>账号管理</span>
+      </button>
       <button class="nav-item" type="button" data-view="mail" id="mailNav" hidden>
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/></svg><span>邮件通知</span>
       </button>
@@ -331,7 +334,9 @@ input, textarea, select { padding: 9px 11px; border: 1px solid var(--border-stro
             <h1 id="mailTitle" tabindex="-1">邮件通知</h1>
             <p class="sub">每次发送一封邮件，仅限已完成邮箱验证的账号。</p>
           </div>
-          <form class="card card-body form-card" id="mailForm" method="post">
+          <p class="sub">可从账号列表选择已验证邮箱，也可手动填写。</p>
+      <button class="btn sm" id="chooseMailAccount" type="button">从账号管理选择</button>
+      <form class="card card-body form-card" id="mailForm" method="post">
             <fieldset class="form-fields" aria-label="单封邮件">
               <label class="form-field">
                 收件人（账号名或已验证邮箱）
@@ -438,6 +443,7 @@ function setConn(status, text) {
 }
 
 function setMailAccess(allowed) {
+  $("#accountsNav").hidden = !allowed;
   $("#mailNav").hidden = !allowed;
   if (!allowed) $("#mailView").hidden = true;
 }
@@ -857,7 +863,39 @@ $("#mailForm").addEventListener("submit", async (event) => {
   }
 });
 
+let accountPage = 0;
+let accountSearch = '';
+let selectingRecipient = false;
+
+async function accountsFrame() {
+  const params = new URLSearchParams({ q: accountSearch, page: accountPage });
+  const {accounts, next} = await api('/api/accounts?' + params);
+  const rows = accounts.map(row => {
+    const name = row.display_name || row.account;
+    const mail = row.email ? esc(row.email) : '未验证邮箱';
+    const action = row.email ? `<button type="button" class="btn sm" data-mail-account="${esc(row.account)}" data-mail-address="${esc(row.email)}">${selectingRecipient ? '选作收件人' : '发邮件'}</button>` : '—';
+    return `<tr><td><strong>${esc(name)}</strong>${row.display_name ? `<br><small>${esc(row.account)}</small>` : ''}</td><td>${mail}</td><td>${esc(row.devices)}</td><td>${action}</td></tr>`;
+  }).join('');
+  return `<div class="inner">${viewHead(selectingRecipient ? '选择收件人' : '账号管理', '查看轻舟账号、已验证邮箱和绑定设备数量。')}
+    <div class="card card-body">
+      <form id="accountSearch" class="form-card">
+        <label class="form-field" for="accountKeyword">搜索账号、昵称或邮箱</label>
+        <input id="accountKeyword" value="${esc(accountSearch)}" maxlength="254" />
+        <button type="submit" class="btn sm">搜索</button>
+      </form>
+      ${rows ? `<div style="overflow-x:auto"><table><thead><tr><th>账号</th><th>已验证邮箱</th><th>设备</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>` : empty('没有匹配的账号')}
+      ${accountPage || next ? pager(accountPage, next) : ''}
+    </div></div>`;
+}
+
+$("#chooseMailAccount").addEventListener("click", () => {
+  selectingRecipient = true;
+  state.view = "accounts";
+  render({focus:true});
+});
+
 const views = {
+  accounts: accountsFrame,
   overview: overviewFrame,
   devices: deviceFrame,
   sessions: sessionsFrame,
@@ -920,11 +958,23 @@ $("#view").addEventListener("click", (event) => {
   if (button.id === "refreshBtn") refreshOverview();
   if (button.hasAttribute("data-detail")) openDeviceDetail(button);
   if (button.hasAttribute("data-ban")) updateDevice(button);
+  if (button.hasAttribute("data-mail-account")) {
+    $("#mailAccount").value = button.dataset.mailAccount;
+    $("#mailResult").dataset.error = "false";
+    $("#mailResult").textContent = "已选收件人：" + button.dataset.mailAddress;
+    selectingRecipient = false;
+    state.view = "mail";
+    render({focus:true});
+    return;
+  }
   if (button.hasAttribute("data-page")) {
     const delta = button.dataset.page === "next" ? 1 : -1;
     if (state.view === "devices") {
       state.devicePage = Math.max(0, state.devicePage + delta);
       renderDevices();
+    } else if (state.view === "accounts") {
+      accountPage = Math.max(0, accountPage + delta);
+      render({focus:true});
     } else if (state.view === "sessions") {
       state.sessionPage = Math.max(0, state.sessionPage + delta);
       render();
@@ -933,6 +983,13 @@ $("#view").addEventListener("click", (event) => {
 });
 
 $("#view").addEventListener("submit", (event) => {
+  if (event.target.id === "accountSearch") {
+    event.preventDefault();
+    accountSearch = $("#accountKeyword").value.trim();
+    accountPage = 0;
+    render({focus:true});
+    return;
+  }
   if (!event.target.hasAttribute("data-setting")) return;
   event.preventDefault();
   saveSetting(event.target);
@@ -941,6 +998,7 @@ $("#view").addEventListener("submit", (event) => {
 document.querySelectorAll(".nav-item").forEach((item) => {
   item.addEventListener("click", () => {
     if (item.hidden) return;
+    selectingRecipient = false;
     state.view = item.dataset.view;
     setMenu(false);
     window.scrollTo(0, 0);
