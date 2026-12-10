@@ -1111,7 +1111,21 @@ mod responsive_shell_tests {
                     }]);
                 }
                 #[cfg(windows)]
-                find(&out, section);
+                {
+                    if size.x < 800.0 && section == "登录轻舟账号" {
+                        find(&out, "账号服务地址");
+                        out = frame(vec![
+                            egui::Event::PointerMoved(pos2(240.0, 335.0)),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: vec2(0.0, -128.0),
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ]);
+                        for _ in 0..8 { out = frame(vec![]); }
+                    }
+                    find(&out, section);
+                }
             }
         }
     }

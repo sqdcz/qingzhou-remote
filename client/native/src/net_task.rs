@@ -2023,7 +2023,7 @@ mod video_settings_ui_tests {
         click(true, "收起工具");
         let output = frame(true, vec![]);
         label(&output, "目标 4K · 20 Mbps");
-        label(&output, "实际：等待首帧");
+        label(&output, "等待首帧");
         let mut encoder = crate::net::codec::Encoder::with_codec(CODEC_JPEG, 1);
         let image = crate::platform::RawFrame { width: 320, height: 240, pixels: vec![128; 320 * 240 * 4] };
         for part in encoder.encode(image, true) {
