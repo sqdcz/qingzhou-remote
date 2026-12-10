@@ -2334,7 +2334,6 @@ mod permission_tests {
         const CHILD: &str = "QZ_LOOPBACK_CONSENT_TEST";
         if std::env::var_os(CHILD).is_some() { return true; }
         let data = tempfile::tempdir().unwrap();
-        let (_, name) = name.split_once("::").unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name]).env(CHILD, "1")
             .env("LOCALAPPDATA", data.path()).env("XDG_DATA_HOME", data.path()).env("HOME", data.path())
@@ -2391,8 +2390,16 @@ mod permission_tests {
             let approved = host_state.incoming_permissions;
             pending_accept(&mut host_state, true);
             host.pump_answer(&mut host_state);
-            spin_until(|| pending.host_permissions() == Some(approved) && pending.stats().frames > 0);
-            assert!(matches!(host.active, Some(Active::Hosting { .. })));
+            let Some(Active::Hosting { host: approved_host, .. }) = &host.active else { panic!("approved host should start") };
+            spin_until(|| pending.host_permissions() == Some(approved));
+            // Exercise the real encrypted channel and decoder with a deterministic frame even on headless Windows.
+            let mut encoder = crate::net::codec::Encoder::with_codec(CODEC_H264, 1);
+            let image = crate::platform::RawFrame { width: 96, height: 64, pixels: vec![128; 96 * 64 * 4] };
+            let packets = encoder.encode(image, true);
+            assert!(!packets.is_empty());
+            let out = approved_host.outbox();
+            for packet in packets { out.send_raw(Kind::Video, &serialize(&packet)).unwrap(); }
+            spin_until(|| pending.stats().frames > 0);
             viewer.disconnect(&mut viewer_state);
             host.disconnect(&mut host_state);
         }
