@@ -153,7 +153,7 @@ impl Drop for RouteAttempt {
     fn drop(&mut self) { self.cancel.store(true, Ordering::Release); }
 }
 
-const OFFICIAL_SERVER: &str = "120.220.76.234:29964";
+const OFFICIAL_SERVER: &str = "xn--eprp19h.xn--0iv.gay:21116";
 
 pub struct Core {
     server: String,

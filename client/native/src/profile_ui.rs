@@ -349,15 +349,19 @@ mod tests {
             assert!(status.success());
             return;
         }
-        assert!(store::load_active_profile().is_err());
-        assert!(store::load_node_config().nodes.is_empty());
+        assert_eq!(store::load_active_profile().unwrap(), store::official_profile());
+        assert_eq!(store::load_node_config().nodes, [crate::net::DEFAULT_SIGNAL]);
         store::save_server_addr("127.0.0.1:21116").unwrap();
         let old = store::load_active_profile().unwrap();
         let new = parse_input("192.0.2.19").unwrap();
         store::activate_profile(&new).unwrap();
         assert_eq!(Profiles::default().saved, [new.clone(), old.clone()]);
         store::activate_profile(&old).unwrap();
-        assert_eq!(Profiles::default().saved, [old, new]);
+        assert_eq!(Profiles::default().saved, [old.clone(), new.clone()]);
+        store::activate_profile(&store::official_profile()).unwrap();
+        assert_eq!(Profiles::default().saved, [store::official_profile(), old, new]);
+        for _ in 0..3 { store::remove_active_profile().unwrap(); }
+        assert!(store::load_active_profile().is_err());
     }
 
     #[test]
@@ -410,6 +414,9 @@ pub fn show(ui: &mut Ui, st: &mut State, home: bool) {
         ui.small("输入一个服务器地址即可开始。局域网可直接使用对方 IP 连接。");
     }
     if !home || current.is_none() {
+        if ui.button("恢复官方服务器").clicked() {
+            activate = Some(store::official_profile());
+        }
         if let Some(profile) = panel.editor(ui) {
             activate = Some(profile);
         }

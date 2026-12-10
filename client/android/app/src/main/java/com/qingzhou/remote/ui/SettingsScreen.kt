@@ -220,6 +220,7 @@ private fun NodeEditor(plan: NodePlan, activeServer: String, onApply: (NodePlan)
     val endpoint = serverEndpoint(address)
     val drag = remember { OrderDrag() }
     Text(if (activeServer.isBlank()) "尚未连上节点" else "已连接 · $activeServer", style = MaterialTheme.typography.bodySmall)
+    TextButton(onClick = { onApply(Prefs.officialPlan()) }) { Text("恢复官方服务器") }
     val canSelectMore = plan.selected.size < 16
     if (!canSelectMore) Text("已勾选最多 16 个节点", style = MaterialTheme.typography.bodySmall)
     plan.nodes.forEach { node -> key(node.address) {

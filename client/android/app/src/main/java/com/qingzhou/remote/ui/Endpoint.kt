@@ -1,6 +1,5 @@
 package com.qingzhou.remote.ui
 
-import com.qingzhou.remote.Prefs
 import java.net.URI
 
 internal fun serverEndpoint(input: String, requirePort: Boolean = false): String? {
@@ -12,7 +11,7 @@ internal fun serverEndpoint(input: String, requirePort: Boolean = false): String
         uri.rawPath.orEmpty().isNotEmpty() || authority.endsWith(':') || host.all { it.isDigit() }) return null
     val port = when {
         uri.port in 1..65535 -> uri.port
-        uri.port == -1 && !requirePort -> if (host == Prefs.OFFICIAL_SERVER.substringBefore(':')) 29964 else 21116
+        uri.port == -1 && !requirePort -> 21116
         else -> return null
     }
     return "$host:$port"

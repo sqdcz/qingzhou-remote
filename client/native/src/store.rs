@@ -158,6 +158,17 @@ pub fn write_atomic(path: &std::path::Path, contents: &[u8]) -> std::io::Result<
 
 use qzoj_proto::profile::{NodeProfile, SelectionPolicy};
 
+pub fn official_profile() -> NodeProfile {
+    NodeProfile {
+        version: qzoj_proto::profile::PROFILE_VERSION,
+        name: "官方服务器".into(),
+        signals: vec![crate::net::DEFAULT_SIGNAL.into()],
+        relays: Vec::new(),
+        policy: SelectionPolicy::Automatic,
+        sunshine_hosts: Vec::new(),
+    }
+}
+
 pub fn profiles() -> Result<Vec<NodeProfile>, String> {
     let path = data_dir().join("profiles.json");
     match std::fs::read(path) {
@@ -167,7 +178,13 @@ pub fn profiles() -> Result<Vec<NodeProfile>, String> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let legacy = legacy_node_config();
-            if legacy.nodes.is_empty() { Ok(Vec::new()) }
+            if legacy.nodes.is_empty() {
+                if data_dir().join("signal_nodes.txt").exists() || data_dir().join("server_addr.txt").exists() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![official_profile()])
+                }
+            }
             else { Ok(vec![NodeProfile::from_legacy("已有配置", &legacy)?]) }
         }
         Err(e) => Err(e.to_string()),

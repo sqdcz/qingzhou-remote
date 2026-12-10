@@ -93,7 +93,8 @@ class Prefs(ctx: Context, private val videoPeer: String = "") {
         set(v) = sp.edit().putString("device_id", v).apply()
 
     companion object {
-        const val OFFICIAL_SERVER = "120.220.76.234:29964"
+        const val OFFICIAL_SERVER = "xn--eprp19h.xn--0iv.gay:21116"
+        fun officialPlan() = NodePlan(listOf(ServerNode(OFFICIAL_SERVER, true)), true, "官方服务器")
     }
 
     val server: String
@@ -122,6 +123,7 @@ class Prefs(ctx: Context, private val videoPeer: String = "") {
                 val json = JSONObject(stored)
                 return NodePlan.fromStorage(json)
             }
+            if (stored == null && !sp.contains("server") && !sp.contains("custom_server")) return officialPlan()
             return NodePlan(listOf(server, customServer).filter(String::isNotBlank)
                 .distinct().map { ServerNode(it, it == server) }, false)
         }
