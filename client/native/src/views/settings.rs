@@ -107,7 +107,7 @@ fn about(ui: &mut Ui, pal: &Palette) -> bool {
 
 fn link_button(ui: &mut Ui, pal: &Palette, label: &str, url: impl Into<String>, kind: BtnKind, width: f32) {
     if button(ui, pal, label, kind, vec2(width, 32.0)).clicked() {
-        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url.into()));
     }
 }
 
