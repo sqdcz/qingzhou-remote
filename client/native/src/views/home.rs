@@ -133,24 +133,31 @@ fn identity_card(ui: &mut Ui, st: &mut State) {
     card_ret(ui, &pal, Margin::same(16), |ui| {
         ui.set_min_height(190.0);
         ui.label(egui::RichText::new("允许对方连接").size(17.0).strong().color(pal.text));
-        let mut sel = usize::from(st.mode == IdentityMode::Quick);
-        if segmented(ui, &pal, &["设备 ID", "临时协助"], &mut sel) {
-            st.mode = if sel == 0 { IdentityMode::Id } else { IdentityMode::Quick };
-        }
-        match st.mode {
-            IdentityMode::Id => {
-                local_id(ui, st);
-                temporary_password(ui, st);
+        if st.allows_temporary_password() {
+            let mut sel = usize::from(st.mode == IdentityMode::Quick);
+            if segmented(ui, &pal, &["设备 ID", "临时协助"], &mut sel) {
+                st.mode = if sel == 0 { IdentityMode::Id } else { IdentityMode::Quick };
             }
-            IdentityMode::Quick => quick_block(ui, st),
-        }
-        #[cfg(windows)]
-        {
-            ui.add_space(6.0);
-            let label = if st.fixed_pwd_set { "管理固定密码" } else { "设置固定密码" };
-            if button(ui, &pal, label, BtnKind::Ghost, vec2(108.0, 32.0)).clicked() {
-                super::settings::open_fixed_password(ui, st);
+            match st.mode {
+                IdentityMode::Id => {
+                    local_id(ui, st);
+                    temporary_password(ui, st);
+                }
+                IdentityMode::Quick => quick_block(ui, st),
             }
+        } else {
+            local_id(ui, st);
+            if st.allows_fixed_password() {
+                ui.label("仅自定义密码。请通过双方信任的私有信令节点使用设备 ID 连接。");
+                ui.label("当前模式下，局域网地址直连不可用。");
+            } else {
+                ui.label("请在设置中选择可用的接入密码模式。");
+            }
+        }
+        ui.add_space(6.0);
+        let label = if st.fixed_pwd_set { "管理固定密码" } else { "设置固定密码" };
+        if button(ui, &pal, label, BtnKind::Ghost, vec2(108.0, 32.0)).clicked() {
+            super::settings::open_fixed_password(ui, st);
         }
     });
 }
@@ -451,6 +458,9 @@ fn connection_failure_help(reason: &str) -> Option<&'static str> {
         ),
         "在可用信令节点未找到对方" | "对方不在线" | "对方未在此节点上线" => Some(
             "请让对方打开轻舟，核对对方当前显示的设备 ID，再重新连接。",
+        ),
+        "对方已关闭临时密码，无法通过局域网地址直连" => Some(
+            "请让对方启用一次性密码或协助码，或在双方信任的私有信令节点上通过设备 ID 连接。",
         ),
         "等待对方批准超时" => Some(
             "重试后，请让对方在轻舟的连接请求中选择「接受」。",

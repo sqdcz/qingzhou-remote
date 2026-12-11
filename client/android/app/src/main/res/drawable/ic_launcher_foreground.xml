@@ -1,19 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 与桌面端同一套图形：品牌蓝圆角方块 + 白色圆点 + 一道桨弧 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp"
-    android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-    <path
-        android:fillColor="#2C6EF2"
-        android:pathData="M20,26 h68 a8,8 0 0 1 8,8 v40 a8,8 0 0 1 -8,8 h-68 a8,8 0 0 1 -8,-8 v-40 a8,8 0 0 1 8,-8 z" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M38,54 m-8,0 a8,8 0 1,0 16,0 a8,8 0 1,0 -16,0" />
-    <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="5"
-        android:fillColor="#00000000"
-        android:pathData="M56,38 A18,18 0 1 1 56,70" />
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="2.8" android:scaleY="2.8" android:translateX="20.4" android:translateY="13.4">
+        <path android:pathData="M3.5 11.6 20 8.2c-.6 4.6-4.5 7.4-9.4 7.4-3.6 0-6.4-1.4-7.1-4Z" android:fillColor="#DCEEFF" android:strokeColor="#4389C9"
+            android:strokeWidth="1.8" android:strokeLineJoin="round" android:strokeLineCap="round" />
+        <path android:pathData="M2.5 19.6c3.4 0 3.4-1.7 6.8-1.7s3.4 1.7 6.8 1.7" android:fillColor="#00000000" android:strokeColor="#4389C9"
+            android:strokeWidth="1.6" android:strokeLineCap="round" />
+    </group>
 </vector>

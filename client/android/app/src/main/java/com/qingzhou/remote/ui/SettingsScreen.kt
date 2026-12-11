@@ -93,7 +93,7 @@ private fun SettingsHome(directory: AccountDirectory, prefs: Prefs, plan: NodePl
                 "crossdesk" -> "CrossDesk"
                 else -> "RustDesk"
             }
-            Card(modifier = drag.row(method)) { Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
+            OutlinedCard(modifier = drag.row(method)) { Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(modifier = Modifier.weight(1f), onClick = {
                         expanded = if (method in expanded) expanded - method else expanded + method
@@ -107,13 +107,13 @@ private fun SettingsHome(directory: AccountDirectory, prefs: Prefs, plan: NodePl
                     "tailscale" -> TailnetPanel(prefs, plan)
                     "osmium", "crossdesk" -> {
                         val provider = if (method == "osmium") WebProvider.OSMIUM else WebProvider.CROSSDESK
-                        Button(onClick = { ProviderActivity.open(context, provider) }) { Text("选择节点并连接") }
+                        Button(shape = ControlShape, onClick = { ProviderActivity.open(context, provider) }) { Text("选择节点并连接") }
                     }
                     else -> RustDeskPanel()
                 }
             } }
         } }
-        Card { Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedCard { Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("开机自启", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
             Switch(checked = autostart, onCheckedChange = { enabled ->
                 BootHelper.setEnabled(context, enabled)
@@ -121,7 +121,7 @@ private fun SettingsHome(directory: AccountDirectory, prefs: Prefs, plan: NodePl
                 autostart = enabled
             })
         } }
-        OutlinedButton(onClick = onAbout, modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(shape = ControlShape, onClick = onAbout, modifier = Modifier.fillMaxWidth()) {
             Text("关于轻舟远程")
         }
     }
@@ -137,25 +137,28 @@ private fun AboutScreen(onBack: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         TextButton(onClick = onBack) { Text("返回设置") }
         Text("关于轻舟远程", style = MaterialTheme.typography.headlineSmall)
-        Card {
+        OutlinedCard {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("当前版本 $version" + if (debug) " · 调试版" else "", style = MaterialTheme.typography.bodyMedium)
                 Button(
+                    shape = ControlShape,
                     onClick = { openPage(context, WEBSITE + "?installed=" + Uri.encode(version) + "#updates") },
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("检查软件更新") }
-                OutlinedButton(onClick = { openPage(context, WEBSITE) }, modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(shape = ControlShape, onClick = { openPage(context, WEBSITE) }, modifier = Modifier.fillMaxWidth()) {
                     Text("访问官网")
                 }
                 OutlinedButton(
+                    shape = ControlShape,
                     onClick = { openPage(context, "https://github.com/sqdcz/qingzhou-remote") },
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("GitHub 仓库") }
                 OutlinedButton(
+                    shape = ControlShape,
                     onClick = { openPage(context, "https://space.bilibili.com/1219488529") },
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("哔哩哔哩") }
-                OutlinedButton(onClick = { showDonation = !showDonation }, modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(shape = ControlShape, onClick = { showDonation = !showDonation }, modifier = Modifier.fillMaxWidth()) {
                     Text(if (showDonation) "收起捐赠二维码" else "自愿捐赠")
                 }
                 if (showDonation) {
@@ -263,7 +266,7 @@ private fun NodeEditor(plan: NodePlan, activeServer: String, onApply: (NodePlan)
     val endpoint = serverEndpoint(address)
     val drag = remember { OrderDrag() }
     Text(if (activeServer.isBlank()) "尚未连上节点" else "已连接 · $activeServer", style = MaterialTheme.typography.bodySmall)
-    OutlinedButton(onClick = { onApply(Prefs.officialPlan()) }) { Text("恢复官方服务器") }
+    OutlinedButton(shape = ControlShape, onClick = { onApply(Prefs.officialPlan()) }) { Text("恢复官方服务器") }
     val canSelectMore = plan.selected.size < 16
     if (!canSelectMore) Text("已勾选最多 16 个节点", style = MaterialTheme.typography.bodySmall)
     plan.nodes.forEach { node -> key(node.address) {
@@ -305,7 +308,7 @@ private fun NodeEditor(plan: NodePlan, activeServer: String, onApply: (NodePlan)
             plan.relays.map { "强制中继 · $it" to plan.copy(parallel = true, lockedSignal = "", forcedRelay = it) }
         var open by remember { mutableStateOf(false) }
         Box {
-            OutlinedButton(onClick = { open = true }) { Text(options.firstOrNull { it.second == plan }?.first ?: "选择线路策略") }
+            OutlinedButton(shape = ControlShape, onClick = { open = true }) { Text(options.firstOrNull { it.second == plan }?.first ?: "选择线路策略") }
             DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
                 options.forEach { (title, next) -> DropdownMenuItem(text = { Text(title) }, onClick = {
                     open = false
@@ -330,8 +333,8 @@ private fun TailnetPanel(prefs: Prefs, plan: NodePlan) {
     Button(enabled = endpoint != null, onClick = {
         if (launchOfficial(context, "com.tailscale.ipn", "Tailscale")) prefs.pendingTailnet = endpoint
     }) { Text("打开 Tailscale 并在返回后连接") }
-    OutlinedButton(onClick = { launchOfficial(context, "com.tailscale.ipn", "Tailscale") }) { Text("管理 Tailscale 登录和 VPN") }
-    OutlinedButton(onClick = { openPage(context, "https://tailscale.com/download/android") }) { Text("下载官方 Tailscale ↗") }
+    OutlinedButton(shape = ControlShape, onClick = { launchOfficial(context, "com.tailscale.ipn", "Tailscale") }) { Text("管理 Tailscale 登录和 VPN") }
+    OutlinedButton(shape = ControlShape, onClick = { openPage(context, "https://tailscale.com/download/android") }) { Text("下载官方 Tailscale ↗") }
 }
 
 @Composable
@@ -347,5 +350,5 @@ private fun RustDeskPanel() {
         else runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("rustdesk://" + id)).setPackage("com.carriez.flutter_hbb")) }
             .onFailure { Toast.makeText(context, "无法打开 RustDesk，请检查官方客户端", Toast.LENGTH_SHORT).show() }
     }) { Text(if (peer.isBlank()) "打开本机 RustDesk" else "通过 RustDesk 连接") }
-    OutlinedButton(onClick = { openPage(context, "https://rustdesk.com/") }) { Text("RustDesk 官网 ↗") }
+    OutlinedButton(shape = ControlShape, onClick = { openPage(context, "https://rustdesk.com/") }) { Text("RustDesk 官网 ↗") }
 }

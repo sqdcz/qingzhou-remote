@@ -1,6 +1,8 @@
 # 网页公网部署与验收
 
-适用于同机已有轻舟 signal、relay、api 拆分服务，且使用 nginx 的部署。公网域名须指向此入口，公网端口映射到 nginx TLS 监听，证书链须被目标浏览器信任。以下命令以仓库根目录为工作目录。
+当前轻舟官网和下载入口使用 HTTPS。[轻舟官网](https://xn--eprp19h.xn--0iv.gay/) · [下载与更新](https://xn--eprp19h.xn--0iv.gay/#updates)
+
+下文的自托管步骤适用于同机已有轻舟 signal、relay、api 拆分服务，且使用 nginx 的部署。将自托管的网页域名指向 nginx TLS 监听，使用目标浏览器信任的证书链。以下命令以仓库根目录为工作目录。
 
 ## 现有 API 与资产
 
@@ -38,13 +40,13 @@
 
 脚本从公网加载 /web 和 /viewer，注册一个临时设备，以合成蓝色画面替代手工选择屏幕，使用两个独立浏览器上下文连接。它检查用户同意之前的画面状态、两条 WSS 路径、解密后的实际像素和停止共享，且要求后台路径返回 404。设备密码仅保留在进程内。通过后，再用实际设备手工选择屏幕，核对浏览器系统授权与画面。生产服务会按其既有策略记录本次设备和会话。
 
-## 当前临时公网入口
+## 历史记录：beta.7 临时公网入口
 
-公网 81 映射到官网 HTTP 服务。生产主机经现有信令和中继端口维持原生设备连接。新增的 qingzhou-web-api.service 继承现有数据库及密钥，监听回环 18080。独立的 qingzhou-web-proxy.service 在回环 18081 只接受网页和 WSS 业务路由。外部请求经 Cloudflare HTTPS 边缘、工作站连接器与固定主机公钥的 SSH 转发到这一路由。
+以下配置记录了 beta.7 时期的临时桥接方案，供查阅旧部署使用。当时公网 81 端口映射到官网 HTTP 服务。生产主机经现有信令和中继端口维持原生设备连接。新增的 qingzhou-web-api.service 继承现有数据库及密钥，监听回环 18080。独立的 qingzhou-web-proxy.service 在回环 18081 只接受网页和 WSS 业务路由。外部请求经 Cloudflare HTTPS 边缘、工作站连接器与固定主机公钥的 SSH 转发到这一路由。
 
 受限账户 qingzhou-web-bridge 仅采用专用公钥，可转发至 127.0.0.1:18081。其 SSH 强制命令为 publish-web-lease.py 的已安装副本。它检查域名并原子替换 /var/lib/qingzhou-web-lease/entry.json，官网根目录的 web-entry.json 为指向该文件的符号链接。私钥存放在工作站当前用户的 .ssh 目录中。
 
-维护工作站从仓库根目录运行以下 PowerShell。将前两个路径设为已安装的相应软件。开始前确认当前没有运行 keep-web-entry.mjs 的监督进程。
+当时维护工作站使用以下 PowerShell 启动监督进程。命令中的主机、端口和路径为当时的配置。
 
     $env:QINGZHOU_CLOUDFLARED = 'D:/deepseek/qingzhou-validation/cloudflared-windows-amd64.exe'
     $env:QINGZHOU_FIXTURE_TOOLS = "$env:LOCALAPPDATA/Temp/qingzhou-viewer-fixture-tools"
@@ -56,4 +58,4 @@
     $env:QINGZHOU_BRIDGE_IDENTITY = "$env:USERPROFILE/.ssh/qingzhou-web-bridge-beta7"
     Start-Process node.exe -ArgumentList 'deploy/linux/keep-web-entry.mjs' -WindowStyle Hidden
 
-监督进程独立于构建会话运行。当前监控工作站通过系统 DNS 取得公网 IPv4 地址，以原域名校验证书、发送 SNI 和浏览器 Origin。每个新域名先做公网双浏览器完整验收，然后周期性比对主控和被控页面字节，并逐一验证两条 WSS 握手。全部通过后，受限账户按服务器 UTC 时间续租五分钟。连接器退出后会重新申请域名并再次验收。工作站关机或无法连接时，五分钟后官网隐藏入口；恢复工作站后重新启动监督进程。正式固定域名需要能到达服务端的公网 TLS 映射或可从服务端持续连接的托管入口。
+监督进程独立于构建会话运行。当时的监控工作站通过系统 DNS 取得公网 IPv4 地址，以原域名校验证书、发送 SNI 和浏览器 Origin。每个新域名先做公网双浏览器完整验收，然后周期性比对主控和被控页面字节，并逐一验证两条 WSS 握手。全部通过后，受限账户按服务器 UTC 时间续租五分钟。连接器退出后会重新申请域名并再次验收。工作站关机或无法连接时，五分钟后官网隐藏入口；恢复工作站后重新启动监督进程。正式固定域名需要能到达服务端的公网 TLS 映射或可从服务端持续连接的托管入口。

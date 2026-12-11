@@ -4,11 +4,13 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -28,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.qingzhou.remote.Prefs
 import com.qingzhou.remote.core.Downloads
@@ -38,31 +41,50 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val Brand = Color(0xFF2C6EF2)
+internal val ControlShape = RoundedCornerShape(8.dp)
+internal val PanelShape = RoundedCornerShape(10.dp)
+
+private val AppShapes = Shapes(
+    extraSmall = ControlShape,
+    small = ControlShape,
+    medium = PanelShape,
+    large = PanelShape,
+    extraLarge = PanelShape,
+)
 
 private fun scheme(dark: Boolean) = if (dark) {
     darkColorScheme(
-        primary = Brand,
-        primaryContainer = Color(0xFF183456),
+        primary = Color(0xFF7BA6FF),
+        onPrimary = Color(0xFF0D1930),
+        primaryContainer = Color(0xFF1C2740),
         onPrimaryContainer = Color(0xFFD8E9FF),
-        background = Color(0xFF0E1014),
-        surface = Color(0xFF171A21),
+        background = Color(0xFF16181C),
+        surface = Color(0xFF1E2127),
         onSurface = Color(0xFFE8EAF0),
+        surfaceVariant = Color(0xFF24272E),
+        onSurfaceVariant = Color(0xFFA0A8B4),
+        outline = Color(0xFF828B9B),
+        outlineVariant = Color(0xFF373C46),
     )
 } else {
     lightColorScheme(
-        primary = Brand,
-        primaryContainer = Color(0xFFE0EBFF),
+        primary = Color(0xFF1F5CDC),
+        onPrimary = Color.White,
+        primaryContainer = Color(0xFFEBF1FE),
         onPrimaryContainer = Color(0xFF122D55),
         background = Color(0xFFF5F7FB),
         surface = Color.White,
-        onSurface = Color(0xFF1A1D24),
+        onSurface = Color(0xFF171B22),
+        surfaceVariant = Color(0xFFF4F6F9),
+        onSurfaceVariant = Color(0xFF5C6472),
+        outline = Color(0xFF747D8B),
+        outlineVariant = Color(0xFFD5DAE3),
     )
 }
 
 @Composable
 fun QingzhouApp(invitation: String?, clearInvitation: () -> Unit) {
-    MaterialTheme(colorScheme = scheme(isSystemInDarkTheme())) {
+    MaterialTheme(colorScheme = scheme(isSystemInDarkTheme()), shapes = AppShapes) {
         Surface(Modifier.fillMaxSize()) {
             Root(invitation, clearInvitation)
         }

@@ -1,6 +1,7 @@
 package com.qingzhou.remote.ui
 
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,7 +15,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,10 +52,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -244,7 +243,8 @@ private fun LocalDevice(
     onOpenSettings: () -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
-    val muted = Color(0xFFCDDBF3)
+    val colors = MaterialTheme.colorScheme
+    val muted = colors.onSurfaceVariant
     val signal = when {
         online -> "信令在线"
         server.isBlank() -> "仅局域网"
@@ -262,42 +262,45 @@ private fun LocalDevice(
         "locked_signal" -> "锁定信令"
         else -> "指定中继"
     }
-    Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
-            .background(Brush.horizontalGradient(listOf(Color(0xFF102445), Color(0xFF21447D))))
-            .padding(start = 18.dp, top = 16.dp, end = 12.dp, bottom = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+    OutlinedCard(
+        Modifier.fillMaxWidth(),
+        shape = PanelShape,
+        colors = CardDefaults.outlinedCardColors(containerColor = colors.surface),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Box(Modifier.size(8.dp).background(if (online) Color(0xFF67E3B3) else muted, CircleShape))
-            Text(signal, color = muted, style = MaterialTheme.typography.labelMedium)
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("本机 ID", color = muted, style = MaterialTheme.typography.labelLarge)
-                Text(
-                    deviceId.chunked(3).joinToString(" "),
-                    color = Color.White,
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                )
+        Column(
+            Modifier.padding(start = 18.dp, top = 16.dp, end = 12.dp, bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.size(8.dp).background(if (online) Color(0xFF18A058) else muted, CircleShape))
+                Text(signal, color = muted, style = MaterialTheme.typography.labelMedium)
             }
-            IconButton(onClick = { clipboard.setText(AnnotatedString(deviceId)) }) {
-                Icon(Icons.Default.ContentCopy, contentDescription = "复制本机 ID", tint = Color.White)
-            }
-        }
-        HorizontalDivider(color = Color.White.copy(alpha = 0.24f))
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Column(Modifier.weight(1f)) {
-                Text(currentNode, color = Color.White, style = MaterialTheme.typography.bodyMedium)
-                if (server.isNotBlank()) {
-                    Text("${plan.name} · $policy", color = muted, style = MaterialTheme.typography.bodySmall)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("本机 ID", color = muted, style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        deviceId.chunked(3).joinToString(" "),
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                IconButton(onClick = { clipboard.setText(AnnotatedString(deviceId)) }) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = "复制本机 ID", tint = muted)
                 }
             }
-            TextButton(onClick = onOpenSettings) {
-                Icon(Icons.Default.Tune, contentDescription = null, tint = muted, modifier = Modifier.size(18.dp))
-                Text("配置节点", Modifier.padding(start = 6.dp), color = Color.White)
+            HorizontalDivider(color = colors.outlineVariant)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text(currentNode, style = MaterialTheme.typography.bodyMedium)
+                    if (server.isNotBlank()) {
+                        Text("${plan.name} · $policy", color = muted, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                TextButton(onClick = onOpenSettings, shape = ControlShape) {
+                    Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Text("配置节点", Modifier.padding(start = 6.dp))
+                }
             }
         }
     }
@@ -334,10 +337,13 @@ private fun ConnectForm(
     fun submit() {
         if (connecting == null && onConnect()) keyboard?.hide()
     }
-    OutlinedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+    OutlinedCard(Modifier.fillMaxWidth(), shape = PanelShape) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("连接电脑", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-            TabRow(selectedTabIndex = method.ordinal) {
+            TabRow(
+                selectedTabIndex = method.ordinal,
+                containerColor = MaterialTheme.colorScheme.surface,
+            ) {
                 ConnectionMethod.entries.forEach { option ->
                     Tab(selected = method == option, onClick = { onMethodChange(option) }, text = { Text(option.label) })
                 }
@@ -347,6 +353,7 @@ private fun ConnectForm(
                     else "通过设备 ID 连接需要配置节点。", style = MaterialTheme.typography.bodyMedium)
             }
             OutlinedTextField(
+                shape = ControlShape,
                 value = peer,
                 onValueChange = { onPeerChange(it.take(261)) },
                 label = { Text(if (direct) "主机名或 IP 和端口" else "对方设备 ID") },
@@ -361,6 +368,7 @@ private fun ConnectForm(
                 modifier = Modifier.fillMaxWidth().focusRequester(targetFocus),
             )
             OutlinedTextField(
+                shape = ControlShape,
                 value = pwd,
                 onValueChange = onPwdChange,
                 label = { Text("临时密码") },
@@ -381,7 +389,7 @@ private fun ConnectForm(
                 onClick = ::submit,
                 enabled = connecting == null,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                shape = RoundedCornerShape(12.dp),
+                shape = ControlShape,
             ) {
                 Text(if (connecting != null) "正在初始化…" else if (direct) "局域网直连" else "连接设备")
             }
@@ -391,7 +399,12 @@ private fun ConnectForm(
 
 @Composable
 private fun TargetRow(icon: ImageVector, title: String, details: String, onClick: () -> Unit) {
-    Surface(onClick = onClick, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+    Surface(
+        onClick = onClick,
+        shape = ControlShape,
+        modifier = Modifier.fillMaxWidth(),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
         Row(
             Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,

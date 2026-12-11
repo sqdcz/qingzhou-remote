@@ -29,7 +29,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
         };
         ui.label(RichText::new(target).color(pal.text_secondary));
         if direct {
-            ui.label("请输入对方当前的一次性密码或协助短码，请对方在本机批准连接。");
+            ui.label("对方需启用一次性密码或协助短码，并在本机批准连接。");
         } else {
             ui.label("旧信令以明文传输连接密码。固定密码仅适合由双方信任的私有节点及网络，其他情况请用一次性密码或协助短码。");
         }
@@ -37,7 +37,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
         let password = ui.add(egui::TextEdit::singleline(&mut dialog.pwd)
             .id(password_id)
             .password(true)
-            .hint_text(if direct { "一次性密码或协助短码" } else { "一次性密码、协助短码或固定密码" })
+            .hint_text(if direct { "一次性密码或协助短码" } else { "连接密码" })
             .desired_width(f32::INFINITY));
         if focus_password {
             password.request_focus();

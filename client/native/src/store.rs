@@ -383,6 +383,60 @@ use std::io;
 use std::num::NonZeroU32;
 use subtle::ConstantTimeEq;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordMode {
+    Custom,
+    OneTime,
+    Mixed,
+}
+
+impl PasswordMode {
+    pub(crate) fn legacy_default(has_fixed_password: bool) -> Self {
+        if has_fixed_password { Self::Mixed } else { Self::OneTime }
+    }
+
+    pub(crate) fn allows_temporary(self) -> bool {
+        matches!(self, Self::OneTime | Self::Mixed)
+    }
+
+    pub(crate) fn allows_fixed(self) -> bool {
+        matches!(self, Self::Custom | Self::Mixed)
+    }
+
+    fn storage_value(self) -> &'static str {
+        match self {
+            Self::Custom => "custom",
+            Self::OneTime => "one-time",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
+fn password_mode_path() -> PathBuf { data_dir().join("password_mode.txt") }
+
+pub(crate) fn load_password_mode() -> io::Result<Option<PasswordMode>> {
+    load_password_mode_at(&password_mode_path())
+}
+
+fn load_password_mode_at(path: &std::path::Path) -> io::Result<Option<PasswordMode>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mode = match text.trim() {
+        "custom" => PasswordMode::Custom,
+        "one-time" => PasswordMode::OneTime,
+        "mixed" => PasswordMode::Mixed,
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid password mode")),
+    };
+    Ok(Some(mode))
+}
+
+pub(crate) fn save_password_mode(mode: PasswordMode) -> io::Result<()> {
+    write_atomic(&password_mode_path(), mode.storage_value().as_bytes())
+}
+
 pub const MIN_FIXED_PASSWORD_CHARS: usize = 8;
 
 const FIXED_PASSWORD_FORMAT: &str = "pbkdf2-sha256-v1";

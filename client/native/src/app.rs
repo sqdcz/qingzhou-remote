@@ -177,6 +177,7 @@ pub struct State {
     pub fixed_pwd: String,
     /// 是否已经设置过固定密码（从 store 读取）
     pub fixed_pwd_set: bool,
+    pub(crate) password_mode: std::io::Result<Option<crate::store::PasswordMode>>,
     /// 设置页是否正在编辑固定密码
     pub editing_fixed_pwd: bool,
     /// 设置页「固定密码」修改时暂存输入串（save_clicked 时一次写入磁盘）
@@ -345,6 +346,33 @@ pub struct FwdRow {
 }
 
 impl State {
+    pub(crate) fn password_mode(&self) -> Option<crate::store::PasswordMode> {
+        self.password_mode.as_ref().ok().map(|mode| {
+            mode.unwrap_or_else(|| crate::store::PasswordMode::legacy_default(self.fixed_pwd_set))
+        })
+    }
+
+    pub(crate) fn allows_temporary_password(&self) -> bool {
+        self.password_mode().is_some_and(crate::store::PasswordMode::allows_temporary)
+    }
+
+    pub(crate) fn allows_fixed_password(&self) -> bool {
+        self.fixed_pwd_set && self.password_mode().is_some_and(crate::store::PasswordMode::allows_fixed)
+    }
+
+    pub(crate) fn set_password_mode(&mut self, mode: crate::store::PasswordMode) -> std::io::Result<()> {
+        if mode.allows_fixed() && crate::store::FixedPassword::load()?.is_none() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing fixed password"));
+        }
+        let had_temporary = self.allows_temporary_password();
+        crate::store::save_password_mode(mode)?;
+        self.password_mode = Ok(Some(mode));
+        if had_temporary != mode.allows_temporary() {
+            crate::net_task::rotate_temporary(self);
+        }
+        Ok(())
+    }
+
     /// 锁定页是否要盖住界面。
     ///
     /// 返回 false 的两种情况：
@@ -428,6 +456,7 @@ impl Default for State {
             pwd_visible: true,
             fixed_pwd: String::new(),
             fixed_pwd_set: crate::store::has_fixed_pwd(),
+            password_mode: crate::store::load_password_mode(),
             editing_fixed_pwd: false,
             pwd_new: String::new(),
             quick_code,

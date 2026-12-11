@@ -454,13 +454,31 @@ pub fn switch(ui: &mut Ui, pal: &Palette, on: &mut bool) -> Response {
    分段控件
    ========================================================================== */
 
-/// 2~3 段的分段选择器，返回是否有变化。默认段宽 52px。
+/// 2~3 段的分段选择器，返回是否有变化。首页连接身份卡使用这个 52px 段宽样式。
 pub fn segmented(ui: &mut Ui, pal: &Palette, labels: &[&str], sel: &mut usize) -> bool {
-    segmented_w(ui, pal, labels, sel, 52.0)
+    paint_segmented(ui, pal, labels, sel, 52.0, false)
 }
 
 /// 可指定段宽的分段选择器。段宽小一些时能塞进设置行右侧 124px 的区域。
 pub fn segmented_w(ui: &mut Ui, pal: &Palette, labels: &[&str], sel: &mut usize, seg_w: f32) -> bool {
+    paint_segmented(ui, pal, labels, sel, seg_w, true)
+}
+
+fn paint_segmented(
+    ui: &mut Ui,
+    pal: &Palette,
+    labels: &[&str],
+    sel: &mut usize,
+    seg_w: f32,
+    accented: bool,
+) -> bool {
+    let (radius, selected_fill, selected_border, selected_text) = if accented {
+        (theme::CONTROL_RADIUS, pal.brand_subtle, pal.border_strong, pal.brand_text)
+    } else {
+        (theme::SMALL_RADIUS as u8, pal.card, pal.border, pal.text)
+    };
+    let track_radius = CornerRadius::same(radius);
+    let segment_radius = CornerRadius::same(radius - 2);
     let h = 26.0;
     let width = seg_w * labels.len() as f32 + 4.0;
     // 关键：用 allocate 返回的 Response.id 作基础，它是本控件独占的 auto-id。
@@ -468,11 +486,11 @@ pub fn segmented_w(ui: &mut Ui, pal: &Palette, labels: &[&str], sel: &mut usize,
     // egui 报 "First use / Second use of Widget ID" 红字并让点击落到错误控件。
     let (rect, base) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(7), pal.bg_subtle);
+    p.rect_filled(rect, track_radius, pal.bg_subtle);
     p.rect_stroke(
         rect,
-        CornerRadius::same(7),
-        Stroke::new(1.0, pal.border),
+        track_radius,
+        Stroke::new(theme::OUTLINE_WIDTH, pal.border),
         StrokeKind::Inside,
     );
 
@@ -487,19 +505,18 @@ pub fn segmented_w(ui: &mut Ui, pal: &Palette, labels: &[&str], sel: &mut usize,
             *sel = i;
             changed = true;
         }
-        if resp.hovered() && *sel != i {
-            p.rect_filled(r, CornerRadius::same(5), pal.bg_hover);
-        }
         if *sel == i {
-            p.rect_filled(r, CornerRadius::same(5), pal.card);
+            p.rect_filled(r, segment_radius, selected_fill);
             p.rect_stroke(
                 r,
-                CornerRadius::same(5),
-                Stroke::new(1.0, pal.border),
+                segment_radius,
+                Stroke::new(theme::OUTLINE_WIDTH, selected_border),
                 StrokeKind::Inside,
             );
+        } else if resp.hovered() {
+            p.rect_filled(r, segment_radius, pal.bg_hover);
         }
-        let fg = if *sel == i { pal.text } else { pal.text_secondary };
+        let fg = if *sel == i { selected_text } else { pal.text_secondary };
         text(p, r.center(), Align2::CENTER_CENTER, *label, theme::FONT_SMALL, fg);
     }
     changed
@@ -527,7 +544,13 @@ pub fn slider(
 
     // 轨道
     let track = Rect::from_min_size(pos2(rect.left() + 7.0, cy - 3.0), vec2(rect.width() - 14.0, 6.0));
-    p.rect_filled(track, CornerRadius::same(3), pal.bg_subtle);
+    p.rect(
+        track,
+        CornerRadius::same(3),
+        pal.bg_subtle,
+        Stroke::new(theme::OUTLINE_WIDTH, pal.border_strong),
+        StrokeKind::Inside,
+    );
     let filled_w = track.width() * ratio;
     if filled_w > 0.0 {
         p.rect_filled(

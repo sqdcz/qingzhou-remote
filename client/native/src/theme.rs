@@ -128,6 +128,8 @@ pub const TITLEBAR_H: f32 = 44.0;
 pub const CONTENT_MAX_W: f32 = 760.0;
 pub const CARD_RADIUS: f32 = 10.0;
 pub const SMALL_RADIUS: f32 = 7.0;
+pub const CONTROL_RADIUS: u8 = 8;
+pub const OUTLINE_WIDTH: f32 = 1.0;
 
 /* ---------------- 字号 ---------------- */
 pub const FONT_BODY: f32 = 12.5;

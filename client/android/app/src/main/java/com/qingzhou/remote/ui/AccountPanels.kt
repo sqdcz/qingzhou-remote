@@ -3,7 +3,6 @@ package com.qingzhou.remote.ui
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -18,8 +17,7 @@ import kotlinx.coroutines.launch
 
 @Composable
 internal fun DeviceCard(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+    OutlinedCard(Modifier.fillMaxWidth(), shape = PanelShape) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(title, style = MaterialTheme.typography.titleMedium)
             content()
@@ -67,7 +65,7 @@ internal fun AccountPanel(directory: AccountDirectory, plan: NodePlan, onApply: 
             val official = Prefs.officialPlan()
             if (isOfficialAccountOrigin(directory.origin)) {
                 if (plan != official) {
-                    OutlinedButton(enabled = !directory.busy, onClick = { onApply(official) }) { Text("切回官服节点") }
+                    OutlinedButton(shape = ControlShape, enabled = !directory.busy, onClick = { onApply(official) }) { Text("切回官服节点") }
                 }
                 Text("可以在设置的「节点配置」中切换已保存的自建配置。", style = MaterialTheme.typography.bodySmall)
             }

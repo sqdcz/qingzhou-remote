@@ -21,7 +21,6 @@ fn open_fixed_password_id() -> egui::Id {
     egui::Id::new("settings-open-fixed-password")
 }
 
-#[cfg(windows)]
 pub(super) fn open_fixed_password(ui: &Ui, st: &mut State) {
     ui.data_mut(|data| data.insert_temp(open_fixed_password_id(), true));
     st.view = crate::app::View::Settings;
@@ -233,12 +232,36 @@ fn fixed_password_card(ui: &mut Ui, st: &mut State, open_editor: bool) {
             ui.label(egui::RichText::new(if st.fixed_pwd_set { "已设置" } else { "未设置" })
                 .color(if st.fixed_pwd_set { pal.success } else { pal.text_secondary }));
         });
-        #[cfg(windows)]
-        ui.add(egui::Label::new("在被控 Windows 上设置。对方使用本机设备 ID 连接时可输入固定密码，连接仍需本机批准。").wrap());
-        #[cfg(not(windows))]
-        ui.add(egui::Label::new("对方使用本机设备 ID 连接时可输入固定密码，连接仍需本机批准。").wrap());
-        ui.add(egui::Label::new("一次性密码和协助码仍可使用。通过局域网地址直连时，仅支持这两种临时代码。").wrap());
-        ui.add(egui::Label::new(egui::RichText::new("固定密码也用于客户端解锁。旧信令以明文传输连接密码，请仅在双方信任的私有节点和网络中使用固定密码。").small().color(pal.text_secondary)).wrap());
+        use crate::store::PasswordMode;
+        ui.label("接入密码模式");
+        ui.horizontal_wrapped(|ui| {
+            for (mode, label) in [
+                (PasswordMode::Custom, "仅自定义密码"),
+                (PasswordMode::OneTime, "仅一次性密码"),
+                (PasswordMode::Mixed, "混合"),
+            ] {
+                let selected = st.password_mode() == Some(mode);
+                let enabled = !mode.allows_fixed() || st.fixed_pwd_set;
+                let response = ui.add_enabled_ui(enabled, |ui| ui.selectable_label(selected, label));
+                if response.inner.clicked() {
+                    let feedback = match st.set_password_mode(mode) {
+                        Ok(()) => ("接入密码模式已保存。".into(), true),
+                        Err(error) => (format!("接入密码模式保存失败（{error}）。"), false),
+                    };
+                    ui.data_mut(|data| data.insert_temp(feedback_id, feedback));
+                }
+            }
+        });
+        let description = match st.password_mode() {
+            Some(PasswordMode::Custom) if !st.fixed_pwd_set => "请设置固定密码或选择其他模式以恢复接入。",
+            Some(PasswordMode::Custom) => "对方可通过设备 ID 使用固定密码。当前模式下，局域网地址直连和协助码不可用。",
+            Some(PasswordMode::OneTime) => "接入使用一次性密码或协助码，两者均可用于局域网地址直连。",
+            Some(PasswordMode::Mixed) if !st.fixed_pwd_set => "一次性密码和协助码可用。设置固定密码后即可在此模式中使用。",
+            Some(PasswordMode::Mixed) => "设备 ID 连接可使用固定密码、一次性密码或协助码。局域网地址直连仅支持临时代码。",
+            None => "无法读取接入密码模式，请重新选择。",
+        };
+        ui.add(egui::Label::new(description).wrap());
+        ui.add(egui::Label::new(egui::RichText::new("每次接入都需要本机批准。固定密码也用于客户端解锁。旧信令以明文传输密码，固定密码仅在双方信任的私有节点和网络中使用。公开节点请用一次性密码或协助码。").small().color(pal.text_secondary)).wrap());
         ui.add_space(6.0);
 
         if st.editing_fixed_pwd {

@@ -691,7 +691,7 @@ pub struct Viewer {
     sunshine: sunshine_stream::Endpoint,
     host_permissions: Arc<Mutex<Option<HostPermissions>>>,
     stop: Arc<AtomicBool>,
-    input_tx: Sender<InputKind>,
+    input_tx: Sender<(Instant, InputKind)>,
     /// 控制指令（画质/关键帧/断开）走这里，与输入事件分开
     control_tx: Sender<Control>,
     canvas: Arc<Mutex<Canvas>>,
@@ -738,7 +738,7 @@ impl Viewer {
             frames: 0,
             keys: 0,
         }));
-        let (in_tx, in_rx) = mpsc::channel::<InputKind>();
+        let (in_tx, in_rx) = mpsc::channel::<(Instant, InputKind)>();
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<Control>();
         let host_permissions = Arc::new(Mutex::new(None::<HostPermissions>));
         let peer_closed = Arc::new(AtomicBool::new(false));
@@ -753,6 +753,7 @@ impl Viewer {
         let _ = out.send_raw(Kind::Control, &serialize(&Control::CursorSubscribe));
         let rtt = Arc::new(AtomicU32::new(u32::MAX));
         let ping_sent = Arc::new(AtomicU64::new(0));
+        let (input_delay_tx, input_delay_rx) = mpsc::sync_channel::<(Duration, Duration)>(1);
         crate::app::log_line("远程画面接收启动");
 
         // ---- 控制指令发送线程：定期 Ping 测延迟 ----
@@ -767,6 +768,12 @@ impl Viewer {
                     while !ping_stop.load(Ordering::Relaxed) {
                         if last.elapsed() >= Duration::from_secs(1) {
                             last = Instant::now();
+                            if let Ok((input_wait, outbox_wait)) = input_delay_rx.try_recv() {
+                                crate::app::log_line(&format!(
+                                    "输入发送积压：本地队列 {} ms，发件箱提交 {} ms",
+                                    input_wait.as_millis(), outbox_wait.as_millis(),
+                                ));
+                            }
                             let t = now_millis();
                             ping_at.store(t, Ordering::Relaxed);
                             let p = qzoj_proto::serialize(&Control::Ping(t));
@@ -979,11 +986,23 @@ impl Viewer {
             thread::Builder::new()
                 .name("qz-view-send".into())
                 .spawn(move || {
+                    let mut last_queue_log = None::<Instant>;
                     while !stop.load(Ordering::Relaxed) {
                         match in_rx.recv_timeout(Duration::from_millis(120)) {
-                            Ok(ev) => {
+                            Ok((queued_at, ev)) => {
+                                let send_started = Instant::now();
                                 if out.send(&Msg::Input(InputEvent { kind: ev })).is_err() {
                                     break;
+                                }
+                                let enqueued_at = Instant::now();
+                                let input_wait = send_started - queued_at;
+                                let outbox_wait = enqueued_at - send_started;
+                                if enqueued_at - queued_at >= Duration::from_millis(100)
+                                    && last_queue_log.map_or(true, |last| enqueued_at - last >= Duration::from_secs(5))
+                                {
+                                    last_queue_log = Some(enqueued_at);
+                                    // Report off the input thread so log I/O cannot stall it.
+                                    let _ = input_delay_tx.try_send((input_wait, outbox_wait));
                                 }
                             }
                             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1035,7 +1054,7 @@ impl Viewer {
     }
 
     pub fn input(&self, ev: InputKind) {
-        let _ = self.input_tx.send(ev);
+        let _ = self.input_tx.send((Instant::now(), ev));
     }
 
     /// 发控制指令（画质、关键帧等）

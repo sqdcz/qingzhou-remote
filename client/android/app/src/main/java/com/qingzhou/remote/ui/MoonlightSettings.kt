@@ -54,7 +54,7 @@ internal fun MoonlightSettings(selectedHost: String? = null, hosts: List<String>
         OutlinedTextField(value = host, onValueChange = { host = it }, singleLine = true,
             label = { Text("Sunshine 主机地址") }, modifier = Modifier.fillMaxWidth())
         Text("已绑定主机标识：" + identity.ifEmpty { "尚未确认" })
-        OutlinedButton(enabled = directAllowed(policy) && !busy && host.isNotBlank(), onClick = {
+        OutlinedButton(shape = ControlShape, enabled = directAllowed(policy) && !busy && host.isNotBlank(), onClick = {
             val target = host.trim(); busy = true; pending = ""; message = "正在读取主机标识…"
             scope.launch {
                 try {
@@ -65,7 +65,7 @@ internal fun MoonlightSettings(selectedHost: String? = null, hosts: List<String>
         }) { Text("读取主机标识") }
         if (pending.isNotEmpty() && directAllowed(policy)) {
             Text(pending)
-            Button(onClick = { identity = pending; prefs.edit().putString("identity", identity).putString("host", host.trim()).apply(); pending = ""; message = "主机已绑定" }) { Text("确认并绑定此主机") }
+            Button(shape = ControlShape, onClick = { identity = pending; prefs.edit().putString("identity", identity).putString("host", host.trim()).apply(); pending = ""; message = "主机已绑定" }) { Text("确认并绑定此主机") }
         }
         Text("已核对 Moonlight Android 12.1 和 12.2 的启动入口。首次连接请在 Moonlight 点 + 粘贴主机地址，点选主机，将显示的 PIN 输入被控机 Sunshine，再选择应用开始串流。分辨率、码率和帧率请在 Moonlight 设置中调整。")
         MoonlightLaunch(0L, hosts.ifEmpty { listOf(host.trim()) }, policy, identity)
@@ -108,7 +108,7 @@ private fun MoonlightLaunchContent(handle: Long, hosts: List<String>, policy: St
         if (message.isNotEmpty()) Text(message)
         return
     }
-    OutlinedButton(enabled = !busy, onClick = {
+    OutlinedButton(shape = ControlShape, enabled = !busy, onClick = {
         busy = true; message = "正在选择串流线路…"; target = ""
         scope.launch {
             try {
@@ -125,6 +125,6 @@ private fun MoonlightLaunchContent(handle: Long, hosts: List<String>, policy: St
             } catch (e: CancellationException) { throw e } catch (e: Exception) { message = e.message ?: "无法连接 Sunshine" } finally { busy = false }
         }
     }) { Text("选择 Moonlight 串流线路") }
-    if (target.isNotEmpty()) Button(onClick = { message = copyAndOpen(context, target) }) { Text("复制地址并打开 Moonlight") }
+    if (target.isNotEmpty()) Button(shape = ControlShape, onClick = { message = copyAndOpen(context, target) }) { Text("复制地址并打开 Moonlight") }
     if (message.isNotEmpty()) Text(message)
 }

@@ -138,18 +138,6 @@ pub fn set_privacy(_on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// 把本程序自己的窗口从屏幕采集里排除（被控端共享时必须开）。
-///
-/// 被控端一开始共享，界面就切成黑底的「正在共享」面板；如果这块面板
-/// 被采集进去，主控端看到的就是黑屏——真机实测过，就是这个现象。
-pub fn exclude_self_from_capture(on: bool) {
-    #[cfg(target_os = "windows")]
-    win::exclude_self_from_capture(on);
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = on;
-    }
-}
 
 #[cfg(test)]
 mod crop_tests {

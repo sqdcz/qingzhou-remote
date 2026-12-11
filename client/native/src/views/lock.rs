@@ -90,7 +90,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                         // 说明
                         ui.label(
                             RichText::new(if setup_mode {
-                                "首次使用需要先设置密码，之后用它解锁，请牢记"
+                                "请设置用于客户端解锁的固定密码。接入密码模式可在设置中调整。"
                             } else {
                                 "防止客户端设置被修改，保障数据与使用安全"
                             })

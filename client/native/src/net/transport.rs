@@ -249,11 +249,14 @@ impl Conn {
                             Ok(n) => {
                                 recv.add(n as u64);
                                 buf.extend_from_slice(&chunk[..n]);
+                                // A read can contain many small frames. Shift the unread
+                                // suffix once, after handing off every complete frame in order.
+                                let mut consumed = 0;
                                 loop {
-                                    match take_frame(&buf) {
+                                    match take_frame(&buf[consumed..]) {
                                         Ok(Some((kind, payload, used))) => {
                                             let mut payload = payload.to_vec();
-                                            buf.drain(..used);
+                                            consumed += used;
                                             // 加密的消息先解密再交给上层
                                             if needs_e2ee(kind) {
                                                 let mut guard = cipher.lock().unwrap();
@@ -281,6 +284,7 @@ impl Conn {
                                         }
                                     }
                                 }
+                                buf.drain(..consumed);
                             }
                             Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
                                 continue;
@@ -642,6 +646,32 @@ impl Drop for Listener {
 #[cfg(test)]
 mod listener_tests {
     use super::*;
+
+    #[test]
+    fn reader_preserves_order_and_reassembles_the_unread_suffix() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let mut conn = Conn::adopt(stream, Path::Lan);
+        let key = [7; 32];
+        conn.enable_e2ee(&key, false);
+        let mut cipher = Cipher::new(&key, true);
+        let mut packet = |payload: &[u8]| encode(Kind::Input, &cipher.encrypt(payload));
+        let mut first_read = packet(b"first");
+        first_read.extend(packet(b"second"));
+        let tail = packet(b"split payload");
+        first_read.extend_from_slice(&tail[..7]);
+        peer.write_all(&first_read).unwrap();
+
+        let timeout = Duration::from_secs(2);
+        for expected in [b"first".as_slice(), b"second".as_slice()] {
+            assert_eq!(conn.recv_timeout(timeout).unwrap(), (Kind::Input, expected.to_vec()));
+        }
+        assert!(conn.try_recv().is_none());
+        peer.write_all(&tail[7..]).unwrap();
+        assert_eq!(conn.recv_timeout(timeout).unwrap(), (Kind::Input, b"split payload".to_vec()));
+        conn.close();
+    }
 
     #[test]
     fn idle_parallel_candidate_does_not_take_the_auth_slot() {

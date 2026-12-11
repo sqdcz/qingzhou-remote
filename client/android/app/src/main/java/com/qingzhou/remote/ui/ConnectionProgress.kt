@@ -1,5 +1,6 @@
 package com.qingzhou.remote.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -101,7 +102,11 @@ internal fun ConnectionProgress(
             Text(peer, style = MaterialTheme.typography.labelLarge, fontFamily = FontFamily.Monospace)
             Text(if (failure == null) "建立远程会话" else "连接失败", style = MaterialTheme.typography.headlineMedium)
             Spacer(Modifier.height(16.dp))
-            Surface(Modifier.fillMaxWidth().weight(1f, fill = false), shape = MaterialTheme.shapes.large) {
+            Surface(
+                Modifier.fillMaxWidth().weight(1f, fill = false),
+                shape = PanelShape,
+                border = BorderStroke(1.dp, colors.outlineVariant),
+            ) {
                 Column(Modifier.verticalScroll(history).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     stages.forEachIndexed { index, stage ->
                         val active = index == stages.lastIndex && failure == null
@@ -131,7 +136,7 @@ internal fun ConnectionProgress(
             }
             Spacer(Modifier.height(12.dp))
             if (failure != null) {
-                OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                OutlinedButton(shape = ControlShape, modifier = Modifier.fillMaxWidth(), onClick = {
                     val method = if (direct) "局域网直连" else "设备 ID"
                     val stage = failure.routeStage ?: "暂无记录"
                     val report = "轻舟远程连接诊断（Android）\n连接方式：$method\n失败阶段：$stage"
@@ -145,10 +150,10 @@ internal fun ConnectionProgress(
                 }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = onLeave, enabled = !cancelling) {
+                TextButton(shape = ControlShape, onClick = onLeave, enabled = !cancelling) {
                     Text(if (failure != null) "返回修改" else if (cancelling) "正在取消…" else "取消连接")
                 }
-                if (failure != null) Button(onClick = onRetry) { Text("重新连接") }
+                if (failure != null) Button(shape = ControlShape, onClick = onRetry) { Text("重新连接") }
             }
         }
     }
