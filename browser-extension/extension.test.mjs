@@ -8,8 +8,13 @@ test('Manifest V3 declares a popup with zero permissions and no background', asy
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.action.default_popup, 'popup.html');
   assert.deepEqual(Object.keys(manifest).sort(), [
-    'action', 'content_security_policy', 'description', 'manifest_version', 'name', 'version',
+    'action', 'content_security_policy', 'description', 'icons', 'manifest_version', 'name', 'version',
   ]);
+  assert.equal(manifest.icons['128'], 'icon.png');
+  assert.equal(manifest.action.default_icon, manifest.icons['128']);
+  const icon = await readFile(new URL('./icon.png', import.meta.url));
+  assert.equal(icon.readUInt32BE(16), 128);
+  assert.equal(icon.readUInt32BE(20), 128);
   assert.match(manifest.content_security_policy.extension_pages, /default-src 'none'/);
   const popup = await readFile(new URL('./popup.html', import.meta.url), 'utf8');
   assert.match(popup, /src="popup\.mjs"/);
