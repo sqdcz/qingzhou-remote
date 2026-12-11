@@ -69,11 +69,16 @@ function enableDownloads() {
     loadPreview(manifest).catch(() => {});
   }
 
+  const optIn = document.getElementById('parallel-download-opt-in');
+  if (!optIn) return;
+  optIn.checked = false;
+  document.getElementById('parallel-download-choice').hidden = false;
   cancel.addEventListener('click', () => controller?.abort());
   document.addEventListener('click', async event => {
     const link = event.target.closest('a[href]');
     if (!link || link === fallback || event.defaultPrevented || event.button !== 0 ||
         event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    if (!optIn.checked) return;
     const entry = verified.get(link.href);
     if (!entry) return;
     event.preventDefault();
