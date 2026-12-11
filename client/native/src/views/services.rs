@@ -301,15 +301,22 @@ mod tests {
             let origin = handles[index];
             let initial_y = labels(&initial, &moving)[0].y;
             let neighbor_y = labels(&initial, &neighbor)[0].y;
-            let dest = egui::pos2(origin.x, handles[index + 1].y + 5.0);
+            let slot_delta = handles[index + 1].y - origin.y;
+            let dest = egui::pos2(origin.x, origin.y + slot_delta + 5.0);
             frame(vec![egui::Event::PointerMoved(origin), button(origin, true)]);
             frame(vec![egui::Event::PointerMoved(dest)]);
             let held = frame(vec![]);
             assert!((labels(&held, &moving)[0].y - initial_y - (dest.y - origin.y)).abs() < 1.0);
-            assert!((labels(&held, &neighbor)[0].y - initial_y).abs() < 1.0);
+            // Different labels have different glyph bounds. Measure each label's
+            // own movement against the distance between the identical handles.
+            let neighbor_offset = labels(&held, &neighbor)[0].y - neighbor_y;
+            assert!((neighbor_offset + slot_delta).abs() < 1.0,
+                "{neighbor} moved {neighbor_offset} points, expected {}", -slot_delta);
             frame(vec![button(dest, false)]);
             let dropped = frame(vec![]);
-            assert!((labels(&dropped, &moving)[0].y - neighbor_y).abs() < 1.0);
+            let moving_offset = labels(&dropped, &moving)[0].y - initial_y;
+            assert!((moving_offset - slot_delta).abs() < 1.0,
+                "{moving} moved {moving_offset} points, expected {slot_delta}");
         }
         let save = labels(&frame(vec![]), "保存选择与顺序")[0];
         frame(vec![egui::Event::PointerMoved(save), button(save, true)]);

@@ -1157,16 +1157,19 @@ mod responsive_shell_tests {
             let mut frame = |events| ctx.run(egui::RawInput {
                 screen_rect: Some(screen), events, ..Default::default()
             }, |ctx| { let pal = st.pal(); main_shell(ctx, &mut st, &pal); });
-            let find = |out: &egui::FullOutput, label: &str| {
+            let locate = |out: &egui::FullOutput, label: &str| {
                 out.shapes.iter().find_map(|item| match &item.shape {
                     egui::Shape::Text(t) if t.galley.job.text == label => {
                         let rect = item.shape.visual_bounding_rect();
                         (item.clip_rect.contains(rect.center()) && screen.contains_rect(rect)).then_some(rect.center())
                     }
                     _ => None,
-                }).unwrap_or_else(|| panic!("{label} missing at {size:?}"))
+                })
             };
-            for (nav, section) in [("设备", "本机与局域网"), ("账号设备", "登录轻舟账号"), ("设置", "轻舟账号")] {
+            let find = |out: &egui::FullOutput, label: &str| {
+                locate(out, label).unwrap_or_else(|| panic!("{label} missing at {size:?}"))
+            };
+            for (nav, section) in [("设备", "本机与局域网"), ("账号设备", "发送邮件验证码"), ("设置", "轻舟账号")] {
                 let mut out = frame(vec![]);
                 let pos = find(&out, nav);
                 for pressed in [true, false] {
@@ -1176,17 +1179,19 @@ mod responsive_shell_tests {
                 }
                 #[cfg(windows)]
                 {
-                    if size.x < 800.0 && section == "登录轻舟账号" {
-                        find(&out, "账号服务地址");
-                        out = frame(vec![
-                            egui::Event::PointerMoved(pos2(240.0, 335.0)),
-                            egui::Event::MouseWheel {
-                                unit: egui::MouseWheelUnit::Point,
-                                delta: vec2(0.0, -128.0),
-                                modifiers: egui::Modifiers::NONE,
-                            },
-                        ]);
-                        for _ in 0..8 { out = frame(vec![]); }
+                    if nav == "账号设备" {
+                        find(&out, "账号网关");
+                        if locate(&out, section).is_none() {
+                            out = frame(vec![
+                                egui::Event::PointerMoved(pos2(size.x / 2.0, size.y - 65.0)),
+                                egui::Event::MouseWheel {
+                                    unit: egui::MouseWheelUnit::Point,
+                                    delta: vec2(0.0, -160.0),
+                                    modifiers: egui::Modifiers::NONE,
+                                },
+                            ]);
+                            for _ in 0..8 { out = frame(vec![]); }
+                        }
                     }
                     find(&out, section);
                 }
