@@ -6,6 +6,13 @@
 docker compose -f deploy/docker/compose.yaml up -d --build --wait
 ```
 
+Linux x86_64 也可加载预构建的 `qingzhou-docker-beta18-linux-amd64.tar.gz` 镜像。在仓库根目录或解压的 Compose 源码包根目录执行：
+
+```sh
+docker load -i qingzhou-docker-beta18-linux-amd64.tar.gz
+docker compose -f deploy/docker/compose.yaml up -d --no-build --wait
+```
+
 默认通告的中继地址是 `127.0.0.1:21117`，适用于本机试用。**从其他设备连接前，设置 `QZOJ_PUBLIC` 为客户端可达的宿主机 IP 或域名**，例如 `192.168.1.10` 或 `remote.example.com`。可在 `deploy/docker/.env` 中配置 `QZOJ_PUBLIC=remote.example.com`，或设置同名环境变量，再执行上面的命令。客户端在「设置 → 连接 → 服务器地址」中填入 `remote.example.com:21116`，然后保存并重连。原生设备注册和远控无需创建账号。此部署未启用账号注册或 SMTP 邮件功能。
 
 | 宿主端口 | 用途 |

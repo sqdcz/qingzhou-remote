@@ -2,6 +2,7 @@ name: qzoj
 
 services:
   qzoj:
+    image: qingzhou-qzoj:beta18
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
