@@ -871,6 +871,14 @@ impl Desktop {
         }
 
         if std::mem::take(&mut self.st.route_report_requested) { self.st.route_report = self.net.route_diagnostics(); }
+        #[cfg(windows)]
+        {
+            let idle = self.net.active.is_none() && self.st.session.is_none() && self.st.phase.is_none()
+                && self.st.host_wait.is_none() && self.st.incoming.is_none() && self.st.pending_request.is_none();
+            if self.st.account.apply_official_selection(ctx, idle) {
+                self.st.services.reconnect = true;
+            }
+        }
         if std::mem::take(&mut self.st.services.reconnect) {
             self.st.profiles = Default::default();
             self.st.services = Default::default();

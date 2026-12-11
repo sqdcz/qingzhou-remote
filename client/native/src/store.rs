@@ -203,6 +203,33 @@ pub fn activate_profile(profile: &NodeProfile) -> Result<(), String> {
     write_atomic(&data_dir().join("profiles.json"), &serde_json::to_vec(&profiles).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 
+pub(crate) fn select_official_profile() -> Result<bool, String> {
+    let mut saved = profiles()?;
+    let mut official = official_profile();
+    let matches_official = |p: &NodeProfile| {
+        p.signals == [crate::net::DEFAULT_SIGNAL] && p.relays.is_empty()
+            && p.sunshine_hosts.is_empty() && p.policy == SelectionPolicy::Automatic
+    };
+    if saved.first().is_some_and(matches_official) {
+        return Ok(false);
+    }
+    if let Some(index) = saved.iter().position(matches_official) {
+        official = saved.remove(index);
+    } else {
+        // Import and sync allow user-chosen names. Keep an unrelated profile with the same name.
+        let original = official.name.clone();
+        let mut index = 2;
+        while saved.iter().any(|p| p.name == official.name) {
+            official.name = format!("{original} {index}");
+            index += 1;
+        }
+    }
+    saved.insert(0, official);
+    let bytes = serde_json::to_vec(&saved).map_err(|error| error.to_string())?;
+    write_atomic(&data_dir().join("profiles.json"), &bytes).map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
 pub fn remove_active_profile() -> Result<(), String> {
     let mut remaining = profiles()?;
     if !remaining.is_empty() { remaining.remove(0); }

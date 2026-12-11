@@ -144,6 +144,14 @@ fn identity_card(ui: &mut Ui, st: &mut State) {
             }
             IdentityMode::Quick => quick_block(ui, st),
         }
+        #[cfg(windows)]
+        {
+            ui.add_space(6.0);
+            let label = if st.fixed_pwd_set { "管理固定密码" } else { "设置固定密码" };
+            if button(ui, &pal, label, BtnKind::Ghost, vec2(108.0, 32.0)).clicked() {
+                super::settings::open_fixed_password(ui, st);
+            }
+        }
     });
 }
 
@@ -597,6 +605,97 @@ mod workspace_ui_tests {
             }]);
         }
         action
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fixed_password_home_entry_opens_narrow_editor_with_inline_validation() {
+        // Run with a process-local data directory so a failed save can never touch real credentials.
+        const FIXTURE: &str = "QZ_FIXED_PASSWORD_UI_FIXTURE";
+        if std::env::var_os(FIXTURE).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("qingzhou-remote"), "blocks directory creation").unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test_name = format!("{module}::fixed_password_home_entry_opens_narrow_editor_with_inline_validation");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(FIXTURE, root.path())
+                .env("LOCALAPPDATA", root.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+        let root = std::path::PathBuf::from(std::env::var_os(FIXTURE).unwrap());
+        assert_eq!(crate::store::data_dir(), root.join("qingzhou-remote"));
+        assert!(crate::store::data_dir().is_file());
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let mut state = State { view: View::Home, mode: IdentityMode::Id, fixed_pwd_set: true, ..State::default() };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 640.0));
+        let frame = |state: &mut State, events| {
+            ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if state.view == View::Home {
+                        identity_card(ui, state);
+                    } else {
+                        super::super::settings::show(ui, state);
+                    }
+                });
+            })
+        };
+        let find_text = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    let bounds = item.shape.visual_bounding_rect();
+                    assert!(screen.contains_rect(bounds), "{label} is clipped: {bounds:?}");
+                    Some(bounds.center())
+                }
+                _ => None,
+            })
+        };
+        let click = |state: &mut State, pos| {
+            for pressed in [true, false] {
+                let _ = frame(state, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            frame(state, vec![])
+        };
+
+        let home = frame(&mut state, vec![]);
+        assert!(find_text(&home, "一次性密码 · 10 分钟有效").is_some());
+        let entry = find_text(&home, "管理固定密码").expect("首页应显示固定密码入口");
+        let editor = click(&mut state, entry);
+        assert!(state.view == View::Settings);
+        for label in ["输入新密码", "确认新密码", "清除固定密码"] {
+            assert!(find_text(&editor, label).is_some(), "缺少 {label}");
+        }
+        let save = find_text(&editor, "保存密码").expect("窄窗内应显示保存按钮");
+        let failed = click(&mut state, save);
+        assert!(find_text(&failed, "固定密码至少需要 8 个字符。").is_some());
+        assert!(state.editing_fixed_pwd && state.fixed_pwd_set);
+
+        state.fixed_pwd = "密码字符长度已足够".into();
+        state.pwd_new = "different".into();
+        let failed = click(&mut state, save);
+        assert!(find_text(&failed, "两次输入的密码不一致。").is_some());
+        assert_eq!(state.fixed_pwd, "密码字符长度已足够");
+
+        state.pwd_new = state.fixed_pwd.clone();
+        let failed = click(&mut state, save);
+        let has_write_error = |output: &egui::FullOutput| output.shapes.iter().any(|item| {
+            matches!(&item.shape, egui::Shape::Text(text) if text.galley.job.text.starts_with("固定密码保存失败"))
+        });
+        assert!(has_write_error(&failed));
+        assert!(state.editing_fixed_pwd && state.fixed_pwd_set);
+        assert_eq!(state.fixed_pwd, "密码字符长度已足够");
+        let cancel = find_text(&failed, "取消").unwrap();
+        let cancelled = click(&mut state, cancel);
+        assert!(!has_write_error(&cancelled));
+        assert!(state.fixed_pwd.is_empty() && state.pwd_new.is_empty());
+        assert!(!state.editing_fixed_pwd && state.fixed_pwd_set);
     }
 
     #[test]

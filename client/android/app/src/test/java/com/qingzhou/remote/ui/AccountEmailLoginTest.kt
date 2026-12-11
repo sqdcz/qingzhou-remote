@@ -13,6 +13,18 @@ class AccountEmailLoginTest {
         assertEquals("https://xn--eprp19h.xn--0iv.gay/", accountOrigin(OFFICIAL_ACCOUNT_URL).toASCIIString())
     }
 
+    @Test fun officialLoginRequiresTheOfficialHttpsOrigin() {
+        assertTrue(isOfficialAccountOrigin(OFFICIAL_ACCOUNT_URL))
+        assertTrue(isOfficialAccountOrigin("https://XN--EPRP19H.XN--0IV.GAY:443/"))
+        assertFalse(isOfficialAccountOrigin("$OFFICIAL_ACCOUNT_URL:8443"))
+        assertFalse(isOfficialAccountOrigin("$OFFICIAL_ACCOUNT_URL.evil.example"))
+        assertFalse(isOfficialAccountOrigin("$OFFICIAL_ACCOUNT_URL@other.example"))
+        assertFalse(isOfficialAccountOrigin("http://xn--eprp19h.xn--0iv.gay"))
+        assertFalse(isOfficialAccountOrigin("https://self-hosted.example"))
+        assertFalse(isOfficialAccountOrigin("http://127.0.0.1:8080"))
+        assertFalse(isOfficialAccountOrigin(""))
+    }
+
     @Test fun directLoginRequiresBothGrants() {
         assertTrue(hasEmailLoginScope("devices:read profiles:sync"))
         assertTrue(hasEmailLoginScope("profiles:sync devices:read"))

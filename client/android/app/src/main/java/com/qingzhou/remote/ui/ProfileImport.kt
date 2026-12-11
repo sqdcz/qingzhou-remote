@@ -26,7 +26,7 @@ import org.json.JSONObject
 internal fun ProfileImport(plan: NodePlan, invitation: String?, clearInvitation: () -> Unit, onApply: (NodePlan) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val saved = remember(plan) { com.qingzhou.remote.Prefs(context).savedPlans.filter { it.name != plan.name } }
+    val saved = remember(plan) { com.qingzhou.remote.Prefs(context).savedPlans.filter { it != plan } }
     var selecting by remember { mutableStateOf(false) }
     var text by rememberSaveable { mutableStateOf("") }
     var error by rememberSaveable { mutableStateOf("") }

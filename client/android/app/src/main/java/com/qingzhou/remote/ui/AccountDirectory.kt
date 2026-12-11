@@ -30,6 +30,12 @@ internal fun accountOrigin(input: String): URI {
     return URI(uri.scheme, null, uri.host, uri.port, "/", null, null)
 }
 
+internal fun isOfficialAccountOrigin(origin: String): Boolean {
+    val base = runCatching { accountOrigin(origin) }.getOrNull() ?: return false
+    return base.scheme == "https" && base.host.equals(URI(OFFICIAL_ACCOUNT_URL).host, ignoreCase = true) &&
+        (base.port == -1 || base.port == 443)
+}
+
 internal data class DirectoryDevice(val id: String, val name: String, val platform: String, val online: Boolean, val lastSeen: Long)
 internal data class TailDevice(val name: String, val addresses: List<String>, val os: String)
 internal const val DIRECTORY_SCOPE = "devices:read"
@@ -50,7 +56,7 @@ private fun JSONObject.accountProfile(): AccountProfile {
     return AccountProfile(revision, profile?.let { NodePlan.imported(it.toString()) })
 }
 
-internal class AccountDirectory(context: Context) {
+internal class AccountDirectory(context: Context, private val onOfficialLogin: () -> Unit) {
     private val file = AtomicFile(File(context.noBackupFilesDir, "account-directory.enc"))
     private fun key(): SecretKey {
         val alias = "qingzhou-account-v1"
@@ -133,6 +139,7 @@ internal class AccountDirectory(context: Context) {
         val partial = JSONObject().put("challenge", challenge.value).put("code", code.trim())
         val response = request(challenge.origin, "account/login/email/verify", partial)
         saveEmailSession(challenge.origin, response)
+        if (isOfficialAccountOrigin(challenge.origin.toString())) onOfficialLogin()
     }
 
     private fun saveEmailSession(base: URI, response: JSONObject) {

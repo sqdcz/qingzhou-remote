@@ -17,9 +17,26 @@ pub(crate) const UPDATES_URL: &str = concat!(
     "#updates"
 );
 
+fn open_fixed_password_id() -> egui::Id {
+    egui::Id::new("settings-open-fixed-password")
+}
+
+#[cfg(windows)]
+pub(super) fn open_fixed_password(ui: &Ui, st: &mut State) {
+    ui.data_mut(|data| data.insert_temp(open_fixed_password_id(), true));
+    st.view = crate::app::View::Settings;
+    ui.ctx().request_repaint();
+}
+
 pub fn show(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     let about_id = ui.make_persistent_id("settings-about");
+    let open_password = ui
+        .data_mut(|data| data.remove_temp::<bool>(open_fixed_password_id()))
+        .unwrap_or_default();
+    if open_password {
+        ui.data_mut(|data| data.insert_temp(about_id, false));
+    }
     if ui.data(|data| data.get_temp::<bool>(about_id).unwrap_or_default()) {
         if about(ui, &pal) {
             ui.data_mut(|data| data.insert_temp(about_id, false));
@@ -34,6 +51,13 @@ pub fn show(ui: &mut Ui, st: &mut State) {
         ui.ctx().request_repaint();
     }
     ui.add_space(12.0);
+
+    section_title(ui, &pal, "安全");
+    if open_password {
+        ui.scroll_to_cursor(Some(Align::TOP));
+    }
+    fixed_password_card(ui, st, open_password);
+    ui.add_space(14.0);
 
     #[cfg(windows)]
     {
@@ -83,7 +107,7 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     picture(ui, st);
     ui.add_space(14.0);
 
-    section_title(ui, &pal, "安全");
+    section_title(ui, &pal, "客户端安全");
     security(ui, st);
 }
 
@@ -173,24 +197,6 @@ fn hr(ui: &mut Ui, pal: &Palette) {
     ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, pal.border));
 }
 
-/// 小徽标（如「✓ 已设置」）。画在右侧控件区里，右对齐排布。
-fn badge(ui: &mut Ui, pal: &Palette, label: &str) {
-    let galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        egui::FontId::proportional(theme::FONT_SMALL),
-        pal.success,
-    );
-    let size = vec2(galley.size().x + 16.0, 22.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, egui::CornerRadius::same(4), pal.success_subtle);
-    p.galley(
-        pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        pal.success,
-    );
-}
-
 /// 自动锁定子项：总开关关闭时整行置灰且无法点击。
 fn sub_switch(
     ui: &mut Ui,
@@ -213,94 +219,110 @@ fn sub_switch(
     }
 }
 
-/// 固定密码内联编辑器：校验确认输入，持久化成功后更新设置状态。
-fn pwd_editor(ui: &mut Ui, st: &mut State) {
+fn fixed_password_card(ui: &mut Ui, st: &mut State, open_editor: bool) {
     let pal = st.pal();
-    ui.add_space(2.0);
-    // 换个底色把它和普通行区分开，一眼看出「正在编辑」
-    let w = ui.available_width();
-    let h = 96.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(8), pal.bg_subtle);
+    let feedback_id = ui.make_persistent_id("fixed-password-feedback");
+    if open_editor {
+        st.editing_fixed_pwd = true;
+        ui.data_mut(|data| data.remove::<(String, bool)>(feedback_id));
+    }
 
-    let inner = rect.shrink2(vec2(12.0, 10.0));
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(Layout::top_down(Align::Min)),
-    );
-    let c = &mut child;
-    let row_w = c.available_width();
-    c.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut st.fixed_pwd)
-                .id(egui::Id::new("lock-pwd-new"))
-                .password(true)
-                .hint_text(format!("至少 {} 个字符", crate::store::MIN_FIXED_PASSWORD_CHARS))
-                .desired_width(row_w * 0.42)
-                .margin(Margin::symmetric(10, 8)),
-        );
-        ui.add(
-            egui::TextEdit::singleline(&mut st.pwd_new)
-                .id(egui::Id::new("lock-pwd-confirm"))
-                .password(true)
-                .hint_text("确认密码")
-                .desired_width(row_w * 0.42)
-                .margin(Margin::symmetric(10, 8)),
-        );
-    });
-    c.add_space(6.0);
-    c.horizontal(|ui| {
-        let save = button(ui, &pal, "保存", BtnKind::Primary, vec2(66.0, 28.0)).clicked();
-        let cancel = button(ui, &pal, "取消", BtnKind::Ghost, vec2(66.0, 28.0)).clicked();
+    card_ret(ui, &pal, Margin::same(16), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("固定密码");
+            ui.label(egui::RichText::new(if st.fixed_pwd_set { "已设置" } else { "未设置" })
+                .color(if st.fixed_pwd_set { pal.success } else { pal.text_secondary }));
+        });
+        #[cfg(windows)]
+        ui.add(egui::Label::new("在被控 Windows 上设置。对方使用本机设备 ID 连接时可输入固定密码，连接仍需本机批准。").wrap());
+        #[cfg(not(windows))]
+        ui.add(egui::Label::new("对方使用本机设备 ID 连接时可输入固定密码，连接仍需本机批准。").wrap());
+        ui.add(egui::Label::new("一次性密码和协助码仍可使用。通过局域网地址直连时，仅支持这两种临时代码。").wrap());
+        ui.add(egui::Label::new(egui::RichText::new("固定密码也用于客户端解锁。旧信令以明文传输连接密码，请仅在双方信任的私有节点和网络中使用固定密码。").small().color(pal.text_secondary)).wrap());
+        ui.add_space(6.0);
 
-        if save {
-            let p = st.fixed_pwd.trim();
-            let q = st.pwd_new.trim();
-            if p.chars().count() < crate::store::MIN_FIXED_PASSWORD_CHARS {
-                st.toast(format!("密码至少 {} 个字符", crate::store::MIN_FIXED_PASSWORD_CHARS));
-            } else if p != q {
-                crate::app::log_line("设置页：两次密码不一致被拒");
-                st.toast("两次输入的密码不一致");
-            } else if crate::store::set_fixed_pwd(p).is_err() {
-                st.toast("固定密码保存失败，请检查本地数据目录的写入权限");
-            } else {
-                st.fixed_pwd_set = true;
-                st.fixed_pwd.clear();
-                st.pwd_new.clear();
-                st.editing_fixed_pwd = false;
-                st.toast("固定密码已保存");
-                crate::store::audit("设置固定密码", "设置页");
+        if st.editing_fixed_pwd {
+            let feedback = pwd_editor(ui, st, &pal);
+            if let Some(feedback) = feedback {
+                ui.data_mut(|data| data.insert_temp(feedback_id, feedback));
+            }
+        } else {
+            let label = if st.fixed_pwd_set { "管理固定密码" } else { "设置固定密码" };
+            if button(ui, &pal, label, BtnKind::Primary, vec2(108.0, 32.0)).clicked() {
+                st.editing_fixed_pwd = true;
+                ui.data_mut(|data| data.remove::<(String, bool)>(feedback_id));
             }
         }
+        let feedback = ui.data(|data| data.get_temp::<(String, bool)>(feedback_id));
+        if let Some((message, ok)) = feedback.filter(|(message, _)| !message.is_empty()) {
+            ui.add(
+                egui::Label::new(egui::RichText::new(message)
+                    .color(if ok { pal.success } else { pal.danger }))
+                .wrap(),
+            );
+        }
+    });
+}
+
+fn pwd_editor(ui: &mut Ui, st: &mut State, pal: &Palette) -> Option<(String, bool)> {
+    let min_chars = crate::store::MIN_FIXED_PASSWORD_CHARS;
+    ui.small(format!("至少 {min_chars} 个字符，首尾空白会被忽略。"));
+    let width = (ui.available_width().min(380.0) - 20.0).max(1.0);
+    for (password, label) in [(&mut st.fixed_pwd, "输入新密码"), (&mut st.pwd_new, "确认新密码")] {
+        let label_response = ui.label(label);
+        ui.add(
+            egui::TextEdit::singleline(password)
+                .password(true)
+                .desired_width(width)
+                .margin(Margin::symmetric(10, 6)),
+        ).labelled_by(label_response.id);
+    }
+    ui.add_space(6.0);
+    let (mut save, mut cancel, mut clear) = (false, false, false);
+    ui.horizontal_wrapped(|ui| {
+        save = button(ui, pal, "保存密码", BtnKind::Primary, vec2(82.0, 32.0)).clicked();
+        cancel = button(ui, pal, "取消", BtnKind::Ghost, vec2(62.0, 32.0)).clicked();
         if st.fixed_pwd_set {
-            if button(ui, &pal, "清除", BtnKind::Ghost, vec2(66.0, 28.0)).clicked() {
-                if crate::store::set_fixed_pwd("").is_err() {
-                    st.toast("固定密码清除失败，请检查本地数据目录的写入权限");
-                    return;
-                }
-                st.fixed_pwd_set = false;
-                st.locked = false;
-                st.fixed_pwd.clear();
-                st.pwd_new.clear();
-                st.editing_fixed_pwd = false;
-                st.toast("已清除固定密码，客户端锁定已关闭");
-                crate::store::audit("清除固定密码", "设置页");
-                // 没密码就不能再维持锁定态，否则一开总开关就锁死
-                if st.lock_on {
-                    st.lock_on = false;
-                    crate::store::save_lock_flag("lock_on", false);
-                }
-            }
-        }
-        if cancel {
-            st.fixed_pwd.clear();
-            st.pwd_new.clear();
-            st.editing_fixed_pwd = false;
+            clear = button(ui, pal, "清除固定密码", BtnKind::Ghost, vec2(108.0, 32.0)).clicked();
         }
     });
-    ui.add_space(2.0);
+
+    let success = if save {
+        let password = st.fixed_pwd.trim();
+        if password.chars().count() < min_chars {
+            return Some((format!("固定密码至少需要 {min_chars} 个字符。"), false));
+        }
+        if password != st.pwd_new.trim() {
+            return Some(("两次输入的密码不一致。".into(), false));
+        }
+        if let Err(error) = crate::store::set_fixed_pwd(password) {
+            return Some((format!("固定密码保存失败，请检查本地数据目录是否可写（{error}）。"), false));
+        }
+        st.fixed_pwd_set = true;
+        crate::store::audit("设置固定密码", "设置页");
+        "固定密码已保存。"
+    } else if clear {
+        if let Err(error) = crate::store::set_fixed_pwd("") {
+            return Some((format!("固定密码清除失败，请检查本地数据目录是否可写（{error}）。"), false));
+        }
+        st.fixed_pwd_set = false;
+        st.locked = false;
+        if st.lock_on {
+            st.lock_on = false;
+            crate::store::save_lock_flag("lock_on", false);
+        }
+        crate::store::audit("清除固定密码", "设置页");
+        "固定密码已清除，客户端锁定已关闭。"
+    } else if cancel {
+        // An empty message replaces any previous validation error.
+        ""
+    } else {
+        return None;
+    };
+    st.fixed_pwd.clear();
+    st.pwd_new.clear();
+    st.editing_fixed_pwd = false;
+    Some((success.into(), true))
 }
 
 // Only an explicitly entered numeric RustDesk ID is passed to the installed client.
@@ -630,23 +652,6 @@ fn security(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
 
     card_ret(ui, &pal, Margin { left: 16, right: 12, top: 8, bottom: 8 }, |ui| {
-        row(ui, &pal, "固定密码", "用于本机解锁和设备 ID 连接", |ui| {
-            if st.fixed_pwd_set {
-                badge(ui, &pal, "已设置");
-            }
-            let label = if st.fixed_pwd_set { "修改" } else { "设置" };
-            if button(ui, &pal, label, BtnKind::Ghost, vec2(66.0, 30.0)).clicked() {
-                st.editing_fixed_pwd = !st.editing_fixed_pwd;
-                st.fixed_pwd.clear();
-                st.pwd_new.clear();
-            }
-        });
-        ui.small("旧信令以明文传输连接密码。固定密码仅适合双方信任的私有节点及网络。一次性密码和协助短码仍可用于连接，局域网直连使用这两种临时凭据。");
-        if st.editing_fixed_pwd {
-            pwd_editor(ui, st);
-        }
-        hr(ui, &pal);
-
         row(ui, &pal, "客户端锁定", "防止客户端设置被修改，保障数据与使用安全", |ui| {
             let mut v = st.lock_on;
             if switch(ui, &pal, &mut v).changed() {

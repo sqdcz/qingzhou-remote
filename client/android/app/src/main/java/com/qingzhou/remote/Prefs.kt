@@ -112,9 +112,14 @@ class Prefs(ctx: Context, private val videoPeer: String = "") {
         .getOrDefault(JSONObject())
 
     val savedPlans: List<NodePlan>
-        get() = profileArchive().let { archive -> archive.keys().asSequence().sorted().mapNotNull {
-            runCatching { NodePlan.fromStorage(archive.getJSONObject(it)) }.getOrNull()
-        }.toList() }
+        get() {
+            val archive = profileArchive()
+            val plans = archive.keys().asSequence().mapNotNull {
+                runCatching { NodePlan.fromStorage(archive.getJSONObject(it)) }.getOrNull()
+            }.toList()
+            val official = if (sp.getBoolean("saved_official_node_plan", false)) listOf(officialPlan()) else emptyList()
+            return (plans + official).distinct().sortedBy { it.name }
+        }
 
     var nodePlan: NodePlan
         get() {
@@ -130,11 +135,19 @@ class Prefs(ctx: Context, private val videoPeer: String = "") {
         set(value) {
             val archive = profileArchive()
             val previous = nodePlan
-            if (previous.name != value.name && previous.selected.isNotEmpty()) archive.put(previous.name, previous.stored())
+            val official = officialPlan()
+            if (previous != official && (value == official ||
+                    (previous.name != value.name && previous.selected.isNotEmpty()))) {
+                archive.put(previous.name, previous.stored())
+            }
             val json = value.stored()
-            archive.put(value.name, json)
-            sp.edit().putString("node_plan", json.toString()).putString("saved_node_plans", archive.toString())
-                .putString("server", value.selected.firstOrNull().orEmpty()).apply()
+            // 内置官服单独记录，避免覆盖同名的自建配置。
+            if (value != official) archive.put(value.name, json)
+            val editor = sp.edit().putString("node_plan", json.toString())
+                .putString("saved_node_plans", archive.toString())
+                .putString("server", value.selected.firstOrNull().orEmpty())
+            if (previous == official || value == official) editor.putBoolean("saved_official_node_plan", true)
+            editor.apply()
         }
 
     var methodOrder: List<String>

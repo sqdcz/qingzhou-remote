@@ -11,6 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.qingzhou.remote.NodePlan
+import com.qingzhou.remote.Prefs
 import kotlinx.coroutines.CancellationException
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
@@ -58,9 +59,18 @@ internal fun DirectoryEffects(directory: AccountDirectory) {
 internal fun AccountPanel(directory: AccountDirectory, plan: NodePlan, onApply: (NodePlan) -> Unit) {
     val scope = rememberCoroutineScope()
     DeviceCard("账号") {
+        Text("账号网关用于登录和查看设备。远程连接使用节点配置中的信令地址。",
+            style = MaterialTheme.typography.bodySmall)
         if (directory.token.isNotEmpty()) {
             Text(directory.account)
             Text(directory.origin, style = MaterialTheme.typography.bodySmall)
+            val official = Prefs.officialPlan()
+            if (isOfficialAccountOrigin(directory.origin)) {
+                if (plan != official) {
+                    OutlinedButton(enabled = !directory.busy, onClick = { onApply(official) }) { Text("切回官服节点") }
+                }
+                Text("可以在设置的「节点配置」中切换已保存的自建配置。", style = MaterialTheme.typography.bodySmall)
+            }
             TextButton(enabled = !directory.busy, onClick = { scope.launch { directory.perform { directory.logout() } } }) { Text("退出账号") }
         } else {
             AccountEmailLogin(directory)

@@ -73,8 +73,6 @@ fun QingzhouApp(invitation: String?, clearInvitation: () -> Unit) {
 private fun Root(invitation: String?, clearInvitation: () -> Unit) {
     val ctx = LocalContext.current
     val prefs = remember { Prefs(ctx) }
-    val directory = remember { AccountDirectory(ctx.applicationContext) }
-    DirectoryEffects(directory)
     val engine = Engine.instance
     val snack = remember { SnackbarHostState() }
     // Snackbar 是 suspend 的，按钮回调里要经 scope 调用
@@ -87,6 +85,8 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
         prefs.nodePlan = plan
         nodePlan = plan
     }
+    val directory = remember { AccountDirectory(ctx.applicationContext) { applyPlan(Prefs.officialPlan()) } }
+    DirectoryEffects(directory)
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->

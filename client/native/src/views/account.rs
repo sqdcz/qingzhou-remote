@@ -37,6 +37,7 @@ enum ProfileConfirmation {
 enum Event {
     EmailChallenge(EmailChallenge),
     HasToken(bool),
+    OfficialSignIn,
     Devices(DeviceList),
     Tailscale(TailscaleList),
     Profile(Option<SyncedProfile>),
@@ -50,6 +51,7 @@ pub struct AccountPanel {
     origin: String,
     restore: bool,
     signed_in: bool,
+    select_official: bool,
     list: Option<DeviceList>,
     tailscale: Option<TailscaleList>,
     profile: Option<SyncedProfile>,
@@ -81,6 +83,7 @@ impl AccountPanel {
                 origin
             },
             signed_in: false,
+            select_official: false,
             list: None,
             tailscale: None,
             profile: None,
@@ -127,6 +130,7 @@ impl AccountPanel {
                         save_origin()?;
                         client.verify_email(&challenge, &code)?;
                         emit(Event::HasToken(true));
+                        if is_official_origin(&origin) { emit(Event::OfficialSignIn); }
                         emit(Event::Devices(client.devices()?));
                         Ok(())
                     }
@@ -181,6 +185,7 @@ impl AccountPanel {
                             save_origin()?;
                         }
                         emit(Event::HasToken(present));
+                        if present && matches!(request, Request::SelectOfficial) { emit(Event::OfficialSignIn); }
                         if present {
                             emit(Event::Devices(client.devices()?));
                         }
@@ -214,6 +219,7 @@ impl AccountPanel {
                         self.email_challenge = None;
                         self.email_code.clear();
                     } else {
+                        self.select_official = false;
                         self.list = None;
                         self.tailscale = None;
                         self.profile = None;
@@ -221,6 +227,7 @@ impl AccountPanel {
                         self.sessions = None;
                     }
                 }
+                Ok(Event::OfficialSignIn) => self.select_official = true,
                 Ok(Event::Devices(list)) => self.list = Some(list),
                 Ok(Event::Tailscale(list)) => self.tailscale = Some(list),
                 Ok(Event::Profile(profile)) => self.profile = profile,
@@ -241,6 +248,32 @@ impl AccountPanel {
                     self.pending = None;
                 }
             }
+        }
+    }
+
+    pub(crate) fn apply_official_selection(&mut self, ctx: &egui::Context, idle: bool) -> bool {
+        self.poll(ctx);
+        if !idle || !std::mem::take(&mut self.select_official) || !self.signed_in || !is_official_origin(&self.origin) {
+            return false;
+        }
+        match crate::store::select_official_profile() {
+            Ok(changed) => {
+                self.notice = "已选择官方信令服务器";
+                changed
+            }
+            Err(error) => {
+                self.error = format!("官服节点切换失败：{error}");
+                false
+            }
+        }
+    }
+
+    fn official_switch_button(&mut self, ui: &mut egui::Ui) {
+        if self.signed_in && is_official_origin(&self.origin)
+            && ui.add_enabled(self.pending.is_none(), egui::Button::new("切到官方信令")).clicked()
+        {
+            self.select_official = true;
+            ui.ctx().request_repaint();
         }
     }
 
@@ -276,6 +309,7 @@ pub fn settings(ui: &mut egui::Ui, st: &mut State) {
     ui.label(egui::RichText::new("轻舟账号").strong().color(pal.text));
     if account.signed_in {
         ui.label(account.status());
+        account.official_switch_button(ui);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             if ui.button("管理设备、节点和会话").clicked() {
@@ -335,8 +369,11 @@ fn login_form(ui: &mut egui::Ui, account: &mut AccountPanel) {
 }
 
 fn is_official_origin(origin: &str) -> bool {
-    let origin = origin.trim();
-    origin.strip_suffix('/').unwrap_or(origin) == OFFICIAL_ORIGIN
+    url::Url::parse(origin.trim()).is_ok_and(|url| {
+        url.origin().ascii_serialization() == OFFICIAL_ORIGIN && url.path() == "/"
+            && url.username().is_empty() && url.password().is_none()
+            && url.query().is_none() && url.fragment().is_none()
+    })
 }
 
 fn email_login_form(ui: &mut egui::Ui, account: &mut AccountPanel) {
@@ -691,6 +728,7 @@ pub fn devices(ui: &mut egui::Ui, st: &mut State) {
                 .color(pal.text),
         );
         if account.signed_in {
+            account.official_switch_button(ui);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 ui.label(account.status());

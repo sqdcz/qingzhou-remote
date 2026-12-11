@@ -358,9 +358,17 @@ mod tests {
         assert_eq!(Profiles::default().saved, [new.clone(), old.clone()]);
         store::activate_profile(&old).unwrap();
         assert_eq!(Profiles::default().saved, [old.clone(), new.clone()]);
-        store::activate_profile(&store::official_profile()).unwrap();
-        assert_eq!(Profiles::default().saved, [store::official_profile(), old, new]);
-        for _ in 0..3 { store::remove_active_profile().unwrap(); }
+        assert!(store::select_official_profile().unwrap());
+        assert!(!store::select_official_profile().unwrap());
+        assert_eq!(Profiles::default().saved, [store::official_profile(), old, new.clone()]);
+        let same_name = NodeProfile { name: store::official_profile().name, ..new };
+        store::activate_profile(&same_name).unwrap();
+        assert!(store::select_official_profile().unwrap());
+        let saved = Profiles::default().saved;
+        assert_eq!(saved[0].signals, [crate::net::DEFAULT_SIGNAL]);
+        assert_ne!(saved[0].name, same_name.name);
+        assert_eq!(saved[1], same_name);
+        for _ in 0..saved.len() { store::remove_active_profile().unwrap(); }
         assert!(store::load_active_profile().is_err());
     }
 
@@ -415,7 +423,14 @@ pub fn show(ui: &mut Ui, st: &mut State, home: bool) {
     }
     if !home || current.is_none() {
         if ui.button("恢复官方服务器").clicked() {
-            activate = Some(store::official_profile());
+            match store::select_official_profile() {
+                Ok(changed) => {
+                    *panel = Profiles::default();
+                    st.services.reconnect |= changed;
+                    return;
+                }
+                Err(error) => panel.message = error,
+            }
         }
         if let Some(profile) = panel.editor(ui) {
             activate = Some(profile);

@@ -4,6 +4,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class NodePlanTest {
+    @Test fun officialPlanRegistersOnTheOfficialSignalEndpoint() {
+        val plan = Prefs.officialPlan()
+        assertEquals(listOf(Prefs.OFFICIAL_SERVER), plan.selected)
+        assertEquals("xn--eprp19h.xn--0iv.gay:21116", plan.registration())
+        assertEquals("automatic", plan.mode)
+    }
+
     @Test fun unselectedOfficialNodeLeavesRegistrationEmpty() {
         val plan = NodePlan(listOf(ServerNode(Prefs.OFFICIAL_SERVER, false)), false)
         assertEquals("", plan.registration())
