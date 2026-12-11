@@ -74,6 +74,15 @@ pub fn window_in_background() -> bool {
 }
 
 #[cfg(windows)]
+pub(crate) fn minimize_window() -> bool {
+    MAIN_WINDOW.get().is_some_and(|&handle| unsafe {
+        let hwnd = handle as win::HWND;
+        win::IsWindowVisible(hwnd) == 0 || win::IsIconic(hwnd) != 0
+            || win::ShowWindowAsync(hwnd, 6 /* SW_MINIMIZE */) != 0
+    })
+}
+
+#[cfg(windows)]
 pub fn show_consent_request() {
     ACTIVATE.store(true, Ordering::Release);
     wake();

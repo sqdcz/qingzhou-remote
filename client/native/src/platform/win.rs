@@ -186,7 +186,12 @@ impl Capturer for WinCapturer {
             let mem = CreateCompatibleDC(screen);
             let bmp = CreateCompatibleBitmap(screen, w, h);
             let old = SelectObject(mem, bmp);
-            let ok = BitBlt(mem, 0, 0, w, h, screen, ox, oy, SRCCOPY);
+            // Include layered windows so visible hit targets are also visible to the viewer.
+            const CAPTUREBLT: u32 = 0x4000_0000;
+            let mut ok = BitBlt(mem, 0, 0, w, h, screen, ox, oy, SRCCOPY | CAPTUREBLT);
+            if ok == 0 {
+                ok = BitBlt(mem, 0, 0, w, h, screen, ox, oy, SRCCOPY);
+            }
             if ok == 0 {
                 SelectObject(mem, old);
                 DeleteObject(bmp);

@@ -582,6 +582,8 @@ struct Desktop {
     /// 上次拉用的时间，60 秒一次
     pub last_usage: Option<Instant>,
     was_hosting: bool,
+    #[cfg(windows)]
+    was_background: bool,
     /// 延迟到这一刻再判断能否隐藏（托盘线程注册图标需要一点时间）
     pub hide_at: Option<Instant>,
 }
@@ -604,6 +606,7 @@ impl App {
                 views::session::release_input(&ctx, st, net);
             }
             if net.needs_session_tick(st) { net.tick(st, &ctx, false); }
+            desktop.update_session_window(&ctx);
         }).expect("启动会话维护线程");
         Self(desktop)
     }
@@ -668,7 +671,9 @@ impl Desktop {
         if hosting && !self.was_hosting {
             // 实际移走窗口，避免它在远端画面中不可见却仍挡住鼠标。
             #[cfg(windows)]
-            _ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            if !crate::tray::minimize_window() {
+                _ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
             if self.st.lock_on_remote && !self.st.locked && self.st.fixed_pwd_set {
                 self.st.locked = true;
                 self.st.lock_by_remote = true;
@@ -682,6 +687,24 @@ impl Desktop {
             log_line("远程协助结束：自动解除锁定");
         }
         self.was_hosting = hosting;
+    }
+
+    fn update_session_window(&mut self, ctx: &egui::Context) {
+        let hosting = matches!(self.net.active, Some(crate::net_task::Active::Hosting { .. }));
+        self.update_hosting_window(ctx, hosting);
+        #[cfg(windows)]
+        {
+            let background = crate::tray::window_in_background();
+            if self.was_background && !background {
+                if let Some(crate::net_task::Active::Viewing { uploaded, .. }) = self.net.active.as_mut() {
+                    // Re-upload the latest canvas even if the desktop has not changed.
+                    *uploaded = u64::MAX;
+                    self.net.send_control(qzoj_proto::Control::Keyframe);
+                    ctx.request_repaint();
+                }
+            }
+            self.was_background = background;
+        }
     }
 
     /// 统一退出：落审计，然后结束进程。
@@ -740,6 +763,8 @@ impl Desktop {
             last_query: None,
             last_usage: None,
             was_hosting: false,
+            #[cfg(windows)]
+            was_background: false,
             hide_at: if START_HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
                 Some(Instant::now() + std::time::Duration::from_millis(1500))
             } else {
@@ -1000,8 +1025,7 @@ impl Desktop {
 
         // 网络状态机：收事件、推进连接流程、刷新画面纹理
         self.net.tick(&mut self.st, ctx, true);
-        let hosting = matches!(self.net.active, Some(crate::net_task::Active::Hosting { .. }));
-        self.update_hosting_window(ctx, hosting);
+        self.update_session_window(ctx);
         if self.st.status.online {
             self.st.status.rtt = self.net.signal_rtt();
         }
@@ -1189,17 +1213,22 @@ mod responsive_shell_tests {
                 {
                     if nav == "账号设备" {
                         find(&out, "账号网关");
-                        if locate(&out, section).is_none() {
-                            out = frame(vec![
-                                egui::Event::PointerMoved(pos2(size.x / 2.0, size.y - 65.0)),
-                                egui::Event::MouseWheel {
-                                    unit: egui::MouseWheelUnit::Point,
-                                    delta: vec2(0.0, -160.0),
-                                    modifiers: egui::Modifiers::NONE,
-                                },
-                            ]);
-                            for _ in 0..8 { out = frame(vec![]); }
+                    }
+                    // On compact windows, the fixed-password card can push
+                    // the settings account section below the scroll viewport.
+                    for _ in 0..8 {
+                        if locate(&out, section).is_some() {
+                            break;
                         }
+                        out = frame(vec![
+                            egui::Event::PointerMoved(pos2(size.x / 2.0, size.y - 65.0)),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: vec2(0.0, -96.0),
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ]);
+                        for _ in 0..8 { out = frame(vec![]); }
                     }
                     find(&out, section);
                 }
