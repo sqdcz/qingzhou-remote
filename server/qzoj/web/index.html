@@ -229,6 +229,22 @@ input, textarea, select { padding: 9px 11px; border: 1px solid var(--border-stro
 .tl-dot.warn { background: var(--warning); }
 .tl-dot.error { background: var(--danger); }
 .tl-msg { overflow-wrap: anywhere; min-width: 0; }
+.traffic-section + .traffic-section { margin-top: 16px; }
+.traffic-list { list-style: none; margin: 0; padding: 0; }
+.traffic-log { display: grid; grid-template-columns: minmax(115px, .9fr) minmax(145px, 1fr) minmax(0, 1.6fr) 64px 100px; }
+.traffic-log .traffic-list, .traffic-log li { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; }
+.traffic-column { padding: 10px 12px; background: var(--soft); font-weight: 650; }
+.traffic-log li { border-bottom: 1px solid var(--border); align-items: center; }
+.traffic-log li:last-child { border-bottom: 0; }
+.traffic-cell { min-width: 0; padding: 10px 12px; overflow-wrap: anywhere; }
+.traffic-cell-label { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
+.traffic-ip { overflow-wrap: anywhere; }
+.traffic-blocked li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 0; }
+.traffic-blocked li + li { border-top: 1px solid var(--border); }
+.traffic-note { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.traffic-note[data-error="true"] { color: var(--danger); }
+.traffic-note:empty { display: none; }
+#webTrafficData .btn[aria-disabled="true"] { opacity: .55; cursor: default; }
 .donation-card { width: fit-content; max-width: 100%; }
 .donation-card img { display: block; height: auto; max-width: 100%; }
 
@@ -262,6 +278,15 @@ input, textarea, select { padding: 9px 11px; border: 1px solid var(--border-stro
   .brand { padding-bottom: 18px; }
   .menu-btn { display: grid; margin-left: -7px; }
   .view { padding-top: 20px; }
+}
+@media (max-width: 920px) {
+  .traffic-log, .traffic-log .traffic-list { display: block; }
+  .traffic-column { display: none; }
+  .traffic-log li { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 12px; padding: 12px 0; }
+  .traffic-cell { padding: 0; }
+  .traffic-cell-label { display: block; position: static; width: auto; height: auto; clip-path: none; color: var(--muted); font-size: 12px; }
+  .traffic-path { grid-column: 1 / -1; }
+  .traffic-action { justify-self: end; }
 }
 @media (max-width: 480px) {
   .topbar { gap: 4px; padding-right: 9px; padding-left: 11px; }
@@ -318,6 +343,9 @@ input, textarea, select { padding: 9px 11px; border: 1px solid var(--border-stro
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3.5" width="14" height="17" rx="2"/><path d="M9 8h6m-6 4h6m-6 4h3"/></svg><span>事件日志</span>
       </button>
       <p class="nav-group">管理</p>
+      <button class="nav-item" type="button" data-view="webTraffic" id="webTrafficNav" hidden>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><span>网站访问</span>
+      </button>
       <button class="nav-item" type="button" data-view="accounts" id="accountsNav" hidden>
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.5"/><path d="M4 20v-2a8 8 0 0 1 16 0v2"/></svg><span>账号管理</span>
       </button>
@@ -460,7 +488,8 @@ function setConn(status, text) {
   if ($("#connText").textContent !== text) $("#connText").textContent = text;
 }
 
-function setMailAccess(allowed) {
+function setAdminAccess(allowed) {
+  $("#webTrafficNav").hidden = !allowed;
   $("#accountsNav").hidden = !allowed;
   $("#mailNav").hidden = !allowed;
   if (!allowed) $("#mailView").hidden = true;
@@ -469,7 +498,11 @@ function setMailAccess(allowed) {
 function requireLogin() {
   state.token = "";
   localStorage.removeItem("qzoj-token");
-  setMailAccess(false);
+  setAdminAccess(false);
+  if (state.view === "webTraffic") {
+    state.view = "overview";
+    $("#view").replaceChildren();
+  }
   setConn("off", "未登录");
   $("#shell").inert = true;
   $("#mask").hidden = false;
@@ -493,7 +526,7 @@ async function adminRequest(path, options = {}) {
     throw new Error("未登录");
   }
   if (response.ok && token && token === state.token) {
-    setMailAccess(true);
+    setAdminAccess(true);
     setConn("on", "已连接");
   }
   return response;
@@ -881,6 +914,136 @@ async function eventsFrame() {
   </div>`;
 }
 
+const webTrafficRefreshSeconds = 5;
+let webTrafficRequest = 0;
+let webTrafficMutation = false;
+
+function webTrafficFrame() {
+  return `<div class="inner" id="webTrafficData">
+    ${viewHead("网站访问", "查看最近的网站 HTTP/HTTPS 请求。封禁针对单个 IP，只影响网站访问，与信令、中继无关。封禁或解除可能需要几秒生效。")}
+    <div class="toolbar">
+      <div class="traffic-note" id="webTrafficRefreshNote">每 ${webTrafficRefreshSeconds} 秒自动刷新</div>
+      <button class="btn" id="refreshWebTraffic" type="button">${icon("refresh")}立即刷新</button>
+    </div>
+    <p class="form-result traffic-note" id="webTrafficResult" role="status"></p>
+    <section class="card traffic-section" aria-labelledby="webTrafficLogTitle">
+      <div class="card-head"><h2 id="webTrafficLogTitle">最近访问</h2><p class="sub">按访问时间从新到旧，时间使用本机时区。</p></div>
+      <div class="card-body" id="webTrafficLog">${empty("正在加载访问记录…")}</div>
+    </section>
+    <section class="card traffic-section" aria-labelledby="webTrafficBlockedTitle">
+      <div class="card-head"><h2 id="webTrafficBlockedTitle">IP 封禁列表</h2></div>
+      <div class="card-body" id="webTrafficBlocked">${empty("正在加载封禁列表…")}</div>
+    </section>
+  </div>`;
+}
+
+function trafficAction(ip, action, enabled) {
+  const label = action === "block" ? "封禁" : "解除封禁";
+  return `<button type="button" class="btn sm ${action === "block" ? "danger" : ""}" data-traffic-action="${action}" data-ip="${esc(ip)}" aria-label="${label}（IP ${esc(ip)}）" ${enabled ? "" : "disabled"}>${label}</button>`;
+}
+
+function renderWebTraffic({rows, blocked, log_available, block_available}) {
+  const denied = new Set(blocked);
+  const time = new Intl.DateTimeFormat("zh-CN", {year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false});
+  const log = $("#webTrafficLog");
+  const list = $("#webTrafficBlocked");
+  const focused = document.activeElement;
+  const logHtml = !log_available ? '<p class="muted">访问日志不可用。</p>' : !rows.length ? '<p class="muted">暂无网站访问记录。</p>' : `
+    <div class="traffic-log">
+      <span class="traffic-column" aria-hidden="true">时间</span><span class="traffic-column" aria-hidden="true">来源 IP</span>
+      <span class="traffic-column" aria-hidden="true">路径</span><span class="traffic-column" aria-hidden="true">状态</span><span class="traffic-column" aria-hidden="true">操作</span>
+      <ul class="traffic-list" role="list">${rows.map((row) => {
+        const date = new Date(row.time);
+        const statusTone = row.status >= 400 ? "bad" : row.status >= 300 ? "relay" : "on";
+        return `<li>
+          <div class="traffic-cell"><span class="traffic-cell-label">时间</span><time class="mono" datetime="${esc(row.time)}">${Number.isFinite(date.getTime()) ? time.format(date) : "—"}</time></div>
+          <div class="traffic-cell traffic-ip"><span class="traffic-cell-label">来源 IP</span><span class="mono">${esc(row.ip)}</span></div>
+          <div class="traffic-cell traffic-path"><span class="traffic-cell-label">路径</span><span class="mono">${row.method ? `<span class="muted">${esc(row.method)}</span> ` : ""}${esc(row.path)}</span></div>
+          <div class="traffic-cell"><span class="traffic-cell-label">状态</span><span class="badge ${statusTone}">${esc(row.status)}</span></div>
+          <div class="traffic-cell traffic-action">${trafficAction(row.ip, denied.has(row.ip) ? "unblock" : "block", block_available)}</div>
+        </li>`;
+      }).join("")}</ul>
+    </div>`;
+  const listHtml = !block_available ? '<p class="muted">IP 封禁功能不可用。</p>' : !blocked.length ? '<p class="muted">暂无封禁的 IP。</p>' : `
+    <ul class="traffic-list traffic-blocked" role="list">${blocked.map((ip) => `<li><span class="mono traffic-ip">${esc(ip)}</span>${trafficAction(ip, "unblock", true)}</li>`).join("")}</ul>`;
+  log.innerHTML = logHtml;
+  list.innerHTML = listHtml;
+  if (focused?.dataset.trafficAction) {
+    const next = [...document.querySelectorAll("[data-traffic-action]")].find((button) => button.dataset.ip === focused.dataset.ip && button.dataset.trafficAction === focused.dataset.trafficAction && !button.disabled);
+    (next || $("#refreshWebTraffic")).focus({preventScroll: true});
+  }
+}
+
+function isCurrentWebTraffic(content, token) {
+  return content?.isConnected && token === state.token && state.view === "webTraffic";
+}
+
+async function refreshWebTraffic({force = false} = {}) {
+  const content = $("#webTrafficData");
+  const button = $("#refreshWebTraffic");
+  const token = state.token;
+  if (!token || !isCurrentWebTraffic(content, token) || webTrafficMutation || (!force && button.hasAttribute("aria-busy"))) return;
+  const request = ++webTrafficRequest;
+  const note = $("#webTrafficRefreshNote");
+  button.setAttribute("aria-disabled", "true");
+  button.setAttribute("aria-busy", "true");
+  try {
+    const data = await api("/api/web-traffic", {cache: "no-store"});
+    if (request !== webTrafficRequest || !isCurrentWebTraffic(content, token)) return;
+    renderWebTraffic(data);
+    content.dataset.loaded = "true";
+    note.dataset.error = "false";
+    note.textContent = `更新于 ${refreshTime.format(new Date())} · 每 ${webTrafficRefreshSeconds} 秒刷新`;
+  } catch (error) {
+    if (request !== webTrafficRequest || !isCurrentWebTraffic(content, token)) return;
+    if (!content.dataset.loaded) {
+      $("#webTrafficLog").textContent = "加载访问记录失败";
+      $("#webTrafficBlocked").textContent = "加载封禁列表失败";
+    }
+    note.textContent = `刷新失败：${error.message}`;
+    note.dataset.error = "true";
+  } finally {
+    if (request === webTrafficRequest) {
+      button.removeAttribute("aria-disabled");
+      button.removeAttribute("aria-busy");
+    }
+  }
+}
+
+async function updateWebTrafficBlock(button) {
+  if (webTrafficMutation || !state.token) return;
+  const token = state.token;
+  const content = $("#webTrafficData");
+  const result = $("#webTrafficResult");
+  const {ip, trafficAction: action} = button.dataset;
+  const label = action === "block" ? "封禁" : "解除封禁";
+  const controls = [...content.querySelectorAll("[data-traffic-action]:not(:disabled)")];
+  webTrafficMutation = true;
+  ++webTrafficRequest;
+  controls.forEach((control) => control.setAttribute("aria-disabled", "true"));
+  $("#refreshWebTraffic").setAttribute("aria-disabled", "true");
+  result.dataset.error = "false";
+  result.textContent = `正在${label} ${ip}…`;
+  try {
+    const response = await adminRequest(`/api/web-traffic/${action}`, {method: "POST", body: JSON.stringify({ip})});
+    if (response.status === 503) throw new Error("IP 封禁功能不可用");
+    if (response.status === 403) throw new Error("后台访问受限");
+    if (response.status === 400) throw new Error("服务端拒绝了此 IP");
+    if (response.status === 409) throw new Error("封禁列表已满");
+    if (!response.ok || !(await response.json()).ok) throw new Error("服务端未确认操作成功");
+    if (isCurrentWebTraffic(content, token)) result.textContent = `已记录${label} ${ip} 的操作，可能需要几秒生效。`;
+  } catch (error) {
+    if (isCurrentWebTraffic(content, token)) {
+      result.dataset.error = "true";
+      result.textContent = `${label}失败：${error.message}`;
+    }
+  } finally {
+    webTrafficMutation = false;
+    controls.forEach((control) => control.removeAttribute("aria-disabled"));
+    if (state.token === token && state.view === "webTraffic") await refreshWebTraffic({force: true});
+  }
+}
+
 function donationFrame() {
   return `<div class="inner">
     ${viewHead("自愿捐赠", "如愿支持轻舟远程的开发与维护，可使用微信扫码。")}
@@ -1043,6 +1206,7 @@ const views = {
   devices: deviceFrame,
   sessions: sessionsFrame,
   events: eventsFrame,
+  webTraffic: webTrafficFrame,
   security: securityFrame,
   donation: donationFrame,
 };
@@ -1078,6 +1242,7 @@ async function render({ focus = false } = {}) {
       refreshConnectivity();
     }
     if (name === "devices") renderDevices();
+    if (name === "webTraffic") refreshWebTraffic();
   } catch (error) {
     if (request === renderRequest && error.message !== "未登录") {
       view.innerHTML = `<div class="inner"><div class="card">${empty("加载失败", esc(error.message))}</div></div>`;
@@ -1106,6 +1271,8 @@ $("#view").addEventListener("click", (event) => {
     refreshConnectivity();
   }
   if (button.id === "checkConnectivity") refreshConnectivity();
+  if (button.id === "refreshWebTraffic") refreshWebTraffic();
+  if (button.hasAttribute("data-traffic-action")) updateWebTrafficBlock(button);
   if (button.hasAttribute("data-copy-field")) copyConnectivityField(button);
   if (button.hasAttribute("data-detail")) openDeviceDetail(button);
   if (button.hasAttribute("data-ban")) updateDevice(button);
@@ -1189,7 +1356,7 @@ $("#loginForm").addEventListener("submit", async (event) => {
     if (!response.ok || !(await response.json()).ok) throw new Error("登录失败");
     state.token = token;
     localStorage.setItem("qzoj-token", token);
-    setMailAccess(true);
+    setAdminAccess(true);
     $("#tokenInput").value = "";
     $("#mask").hidden = true;
     $("#shell").inert = false;
@@ -1209,6 +1376,9 @@ else requireLogin();
 setInterval(() => {
   if (state.view === "overview" && state.token) refreshOverview();
 }, 15000);
+setInterval(() => {
+  if (state.view === "webTraffic" && !document.hidden) refreshWebTraffic();
+}, webTrafficRefreshSeconds * 1000);
 </script>
 </body>
 </html>

@@ -8,6 +8,8 @@
 
 #[path = "crossdesk.rs"]
 mod crossdesk;
+#[path = "web_traffic.rs"]
+mod web_traffic;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -50,6 +52,7 @@ pub async fn run(cfg: Config, db: Db) -> Result<(), String> {
         account_registration: std::env::var("QZOJ_ACCOUNT_REGISTRATION").as_deref() == Ok("1"),
         account_workers: Arc::new(tokio::sync::Semaphore::new(2)),
         admin_mail_last: std::sync::Mutex::new(None),
+        web_traffic: web_traffic::WebTraffic::from_env(),
     });
 
     loop {
@@ -75,6 +78,7 @@ struct Ctx {
     account_registration: bool,
     account_workers: Arc<tokio::sync::Semaphore>,
     admin_mail_last: std::sync::Mutex<Option<std::time::Instant>>,
+    web_traffic: web_traffic::WebTraffic,
 }
 
 struct Req {
@@ -144,6 +148,7 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
     let mut content_len = 0usize;
     let mut auth = String::new();
     let mut json_content = false;
+    let mut transfer_encoding = false;
     for line in lines {
         // 只把**头部字段名**小写化，值必须原样保留。
         // 之前整行 to_ascii_lowercase，导致 "Bearer admin" 变成 "bearer admin"，
@@ -153,6 +158,7 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
         match name.trim().to_ascii_lowercase().as_str() {
             "content-length" => content_len = value.parse().unwrap_or(0),
             "authorization" => auth = value.to_string(),
+            "transfer-encoding" => transfer_encoding = true,
             "content-type" => json_content = value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json"),
             _ => {}
         }
@@ -214,6 +220,47 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
         return respond_with_headers(&mut sock, status, "application/json", value.to_string().as_bytes(), account::HEADERS).await;
     }
 
+    // 认证方案名 Bearer 按 RFC 6750 大小写不敏感，这里两种都认
+    let scheme_len = "Bearer ".len();
+    let authed = auth
+        .get(..scheme_len)
+        .filter(|p| p.eq_ignore_ascii_case("Bearer "))
+        .map(|_| auth[scheme_len..].trim() == ctx.token)
+        .unwrap_or(false);
+
+    if matches!(path.as_str(), "/api/web-traffic" | "/api/web-traffic/block" | "/api/web-traffic/unblock") {
+        const JSON: &str = "application/json; charset=utf-8";
+        const INVALID: &[u8] = br#"{"error":"invalid_request"}"#;
+        if !authed {
+            return respond(&mut sock, 401, JSON, ADMIN_UNAUTHORIZED.as_bytes()).await;
+        }
+        let block = match (method.as_str(), path.as_str()) {
+            ("GET", "/api/web-traffic") => None,
+            ("POST", "/api/web-traffic/block") => Some(true),
+            ("POST", "/api/web-traffic/unblock") => Some(false),
+            _ => return respond(&mut sock, 404, JSON, br#"{"error":"not_found"}"#).await,
+        };
+        if transfer_encoding || (block.is_none() && content_len != 0)
+            || (block.is_some() && (!json_content || content_len == 0 || content_len > web_traffic::MAX_BODY))
+        {
+            return respond(&mut sock, 400, JSON, INVALID).await;
+        }
+        let mut body = raw.split_off(head_end);
+        body.truncate(content_len);
+        let received = body.len();
+        body.resize(content_len, 0);
+        if !matches!(tokio::time::timeout(std::time::Duration::from_secs(5), sock.read_exact(&mut body[received..])).await, Ok(Ok(_))) {
+            return respond(&mut sock, 400, JSON, INVALID).await;
+        }
+        let (status, value) = tokio::task::spawn_blocking(move || match block {
+            Some(blocked) => ctx.web_traffic.change(&body, blocked),
+            None => (200, ctx.web_traffic.report()),
+        })
+        .await
+        .unwrap_or_else(|_| (503, serde_json::json!({"error":"web_traffic_unavailable"})));
+        return respond(&mut sock, status, JSON, value.to_string().as_bytes()).await;
+    }
+
     if path == "/api/mail/send" {
         if method != "POST" || !json_content || content_len > 28 * 1024 {
             return respond(&mut sock, 400, "application/json", br#"{"error":"invalid_request"}"#).await;
@@ -240,14 +287,6 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
     }
     let body = String::from_utf8_lossy(&body[..body.len().min(content_len.max(body.len()))]).to_string();
 
-    // 认证方案名 Bearer 按 RFC 6750 大小写不敏感，这里两种都认
-    let scheme_len = "Bearer ".len();
-    let authed = auth
-        .get(..scheme_len)
-        .filter(|p| p.eq_ignore_ascii_case("Bearer "))
-        .map(|_| auth[scheme_len..].trim() == ctx.token)
-        .unwrap_or(false);
-
     let req = Req {
         method: method.clone(),
         path: path.clone(),
@@ -259,6 +298,8 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
     let (status, ctype, payload) = route(&ctx, req).await?;
     respond(&mut sock, status, &ctype, &payload).await
 }
+
+const ADMIN_UNAUTHORIZED: &str = r#"{"error":"未登录或令牌无效"}"#;
 
 const VIEWER_HEADERS: &str = concat!(
     "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; ",
@@ -433,7 +474,7 @@ async fn route(ctx: &Ctx, req: Req) -> Result<(u16, String, Vec<u8>), String> {
         return Ok((
             401,
             json.clone(),
-            serde_json::to_vec(&serde_json::json!({"error":"未登录或令牌无效"})).unwrap(),
+            ADMIN_UNAUTHORIZED.as_bytes().to_vec(),
         ));
     }
 
