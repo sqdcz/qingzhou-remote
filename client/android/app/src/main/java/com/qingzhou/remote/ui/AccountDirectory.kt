@@ -1,6 +1,7 @@
 package com.qingzhou.remote.ui
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.AtomicFile
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -104,10 +105,11 @@ internal class AccountDirectory(context: Context) {
     var notice by mutableStateOf("")
     var busy by mutableStateOf(false)
 
-    private fun persist() {
-        val json = JSONObject().put("origin", origin).put("account", account).put("token", token)
-            .put("deviceCode", deviceCode).put("userCode", userCode).put("browserUrl", browserUrl)
-            .put("expires", expires).put("interval", interval).put("scope", scope)
+    private fun savedState() = JSONObject().put("origin", origin).put("account", account).put("token", token)
+        .put("deviceCode", deviceCode).put("userCode", userCode).put("browserUrl", browserUrl)
+        .put("expires", expires).put("interval", interval).put("scope", scope)
+
+    private fun persist(json: JSONObject = savedState()) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key())
         val sealedBytes = cipher.iv + cipher.doFinal(json.toString().toByteArray())
@@ -154,25 +156,53 @@ internal class AccountDirectory(context: Context) {
         persist()
     }
 
+    suspend fun requestEmailLogin(email: String): EmailLoginChallenge {
+        check(token.isEmpty() && deviceCode.isEmpty())
+        val result = request(officialAccountOrigin, "account/login/email/request", JSONObject().put("email", email.trim()))
+        return EmailLoginChallenge.fromResponse(result.getString("challenge"), result.getLong("expires_in"), SystemClock.elapsedRealtime())
+    }
+
+    suspend fun verifyEmailLogin(challenge: EmailLoginChallenge, code: String) {
+        check(token.isEmpty() && deviceCode.isEmpty())
+        if (challenge.isExpired(SystemClock.elapsedRealtime())) throw AccountError(400, "challenge_expired")
+        val partial = JSONObject().put("challenge", challenge.value).put("code", code.trim())
+        val response = request(officialAccountOrigin, "account/login/email/verify", partial)
+        saveSession(officialAccountOrigin, response, requireEmailScope = true)
+    }
+
     suspend fun poll(code: String) {
-        val response = request(accountOrigin(origin), "account/device/token", JSONObject().put("device_code", code))
+        val base = accountOrigin(origin)
+        val response = request(base, "account/device/token", JSONObject().put("device_code", code))
         if (code != deviceCode) return
+        saveSession(base, response)
+    }
+
+    private fun saveSession(base: URI, response: JSONObject, requireEmailScope: Boolean = false) {
         val name = response.getString("account")
         val access = response.getString("access_token")
         check(name.isNotBlank() && access.isNotBlank()) { "账号服务返回了空会话" }
         check(response.optString("token_type", "Bearer").equals("Bearer", ignoreCase = true)) { "账号服务返回了未知会话类型" }
+        val grant = response.optString("scope", DIRECTORY_SCOPE)
+        check(!requireEmailScope || hasEmailLoginScope(grant)) { "账号服务返回了无效的邮件登录权限" }
+        persist(savedState().put("origin", base.toString()).put("account", name).put("token", access).put("scope", grant)
+            .put("deviceCode", "").put("userCode", "").put("browserUrl", "").put("expires", 0))
+        origin = base.toString()
         account = name
-        scope = response.optString("scope", DIRECTORY_SCOPE)
+        scope = grant
+        resetDeviceChallenge()
         token = access
-        clearChallenge()
         notice = ""
     }
 
-    fun clearChallenge() {
+    private fun resetDeviceChallenge() {
         deviceCode = ""
         userCode = ""
         browserUrl = ""
         expires = 0
+    }
+
+    fun clearChallenge() {
+        resetDeviceChallenge()
         persist()
     }
 

@@ -7,14 +7,18 @@ use std::sync::{
 use qzoj_proto::profile::{NodeProfile, SelectionPolicy};
 
 use crate::account_client::{
-    AccountClient, AccountSession, DeviceList, ProfileSave, SyncedProfile, TailscaleList,
+    AccountClient, AccountSession, DeviceList, EmailChallenge, ProfileSave, SyncedProfile,
+    TailscaleList, OFFICIAL_ORIGIN,
 };
 use crate::app::State;
 use crate::widgets::{button, card_ret, BtnKind};
 
 enum Request {
     Restore,
-    Login { sync: bool },
+    BrowserLogin { sync: bool },
+    SelectOfficial,
+    RequestEmail(String),
+    VerifyEmail { challenge: EmailChallenge, code: String },
     Refresh,
     Logout,
     Tailscale,
@@ -30,6 +34,7 @@ enum ProfileConfirmation {
 }
 enum Event {
     Code(String, String),
+    EmailChallenge(EmailChallenge),
     HasToken(bool),
     Devices(DeviceList),
     Tailscale(TailscaleList),
@@ -54,6 +59,9 @@ pub struct AccountPanel {
     pending: Option<mpsc::Receiver<Event>>,
     cancel: Arc<AtomicBool>,
     code: Option<(String, String)>,
+    email: String,
+    email_challenge: Option<EmailChallenge>,
+    email_code: String,
     error: String,
 }
 
@@ -81,6 +89,9 @@ impl AccountPanel {
             pending: None,
             cancel: Default::default(),
             code: None,
+            email: String::new(),
+            email_challenge: None,
+            email_code: String::new(),
             error: String::new(),
         }
     }
@@ -103,19 +114,33 @@ impl AccountPanel {
                 ctx.request_repaint();
             };
             let result = AccountClient::new(&origin).and_then(|client| {
+                let save_origin = || {
+                    crate::store::write_atomic(
+                        &crate::store::data_dir().join("account-origin.txt"),
+                        origin.as_bytes(),
+                    )
+                    .map_err(|e| format!("保存账号服务地址失败：{e}"))
+                };
                 let result = (|| match request {
-                    Request::Login { sync } => {
-                        crate::store::write_atomic(
-                            &crate::store::data_dir().join("account-origin.txt"),
-                            origin.as_bytes(),
-                        )
-                        .map_err(|e| format!("保存账号服务地址失败：{e}"))?;
+                    Request::BrowserLogin { sync } => {
+                        save_origin()?;
                         let challenge = client.start(sync)?;
                         emit(Event::Code(
                             challenge.user_code.clone(),
                             challenge.verification_url.clone(),
                         ));
                         client.wait(&challenge, &cancel)?;
+                        emit(Event::HasToken(true));
+                        emit(Event::Devices(client.devices()?));
+                        Ok(())
+                    }
+                    Request::RequestEmail(email) => {
+                        emit(Event::EmailChallenge(client.request_email(&email)?));
+                        Ok(())
+                    }
+                    Request::VerifyEmail { challenge, code } => {
+                        save_origin()?;
+                        client.verify_email(&challenge, &code)?;
                         emit(Event::HasToken(true));
                         emit(Event::Devices(client.devices()?));
                         Ok(())
@@ -165,8 +190,11 @@ impl AccountPanel {
                         emit(Event::Notice("所选账号会话已撤销"));
                         Ok(())
                     }
-                    Request::Refresh | Request::Restore => {
+                    Request::Refresh | Request::Restore | Request::SelectOfficial => {
                         let present = client.has_token()?;
+                        if present && matches!(request, Request::SelectOfficial) {
+                            save_origin()?;
+                        }
                         emit(Event::HasToken(present));
                         if present {
                             emit(Event::Devices(client.devices()?));
@@ -190,9 +218,18 @@ impl AccountPanel {
         while let Some(rx) = self.pending.as_ref() {
             match rx.try_recv() {
                 Ok(Event::Code(code, url)) => self.code = Some((code, url)),
+                Ok(Event::EmailChallenge(challenge)) => {
+                    self.email_challenge = Some(challenge);
+                    self.email_code.clear();
+                    self.notice = "请查收邮件并输入验证码";
+                }
                 Ok(Event::HasToken(signed_in)) => {
                     self.signed_in = signed_in;
-                    if !signed_in {
+                    if signed_in {
+                        self.email.clear();
+                        self.email_challenge = None;
+                        self.email_code.clear();
+                    } else {
                         self.list = None;
                         self.tailscale = None;
                         self.profile = None;
@@ -278,20 +315,44 @@ pub fn settings(ui: &mut egui::Ui, st: &mut State) {
 }
 
 fn login_form(ui: &mut egui::Ui, account: &mut AccountPanel) {
-    ui.label("打开自托管账号服务，在浏览器中登录并授权。可用的注册入口由管理员开启。");
-    ui.label("账号服务地址");
-    ui.add_enabled(
-        account.pending.is_none(),
-        egui::TextEdit::singleline(&mut account.origin)
-            .desired_width(ui.available_width().min(420.0))
-            .hint_text("https://remote.example.com"),
-    );
+    ui.label("账号网关");
+    ui.horizontal(|ui| {
+        let available = account.pending.is_none();
+        let official = egui::Button::new("官方 HTTPS");
+        let width = (ui.available_width() - 105.0).clamp(60.0, 420.0);
+        if ui
+            .add_enabled(
+                available,
+                egui::TextEdit::singleline(&mut account.origin)
+                    .desired_width(width)
+                    .hint_text("https://remote.example.com"),
+            )
+            .changed()
+        {
+            account.email_challenge = None;
+            account.email_code.clear();
+            account.notice = "";
+            account.error.clear();
+        }
+        if ui
+            .add_enabled(available, official)
+            .on_hover_text(OFFICIAL_ORIGIN)
+            .clicked()
+        {
+            if !is_official_origin(&account.origin) {
+                account.email_challenge = None;
+                account.email_code.clear();
+            }
+            account.origin = OFFICIAL_ORIGIN.into();
+            account.start(ui.ctx(), Request::SelectOfficial);
+        }
+    });
     if let Some((code, url)) = &account.code {
-        ui.label("在授权页中核对并输入以下授权码。");
+        ui.label("在授权页中核对并输入以下设备码。");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             ui.monospace(code);
-            if ui.button("复制授权码").clicked() {
+            if ui.button("复制设备码").clicked() {
                 ui.ctx().copy_text(code.clone());
             }
             ui.hyperlink_to("打开授权页", url);
@@ -299,24 +360,86 @@ fn login_form(ui: &mut egui::Ui, account: &mut AccountPanel) {
                 account.cancel.store(true, Ordering::Release);
             }
         });
+        return;
+    }
+    ui.add_enabled_ui(account.pending.is_none(), |ui| {
+        if is_official_origin(&account.origin) {
+            email_login_form(ui, account);
+            ui.separator();
+        }
+        ui.checkbox(&mut account.request_sync, "浏览器授权包含节点同步和会话管理");
+        if ui
+            .add_enabled(
+                !account.origin.trim().is_empty(),
+                egui::Button::new("浏览器登录（兼容）"),
+            )
+            .clicked()
+        {
+            account.start(
+                ui.ctx(),
+                Request::BrowserLogin {
+                    sync: account.request_sync,
+                },
+            );
+        }
+    });
+}
+
+fn is_official_origin(origin: &str) -> bool {
+    let origin = origin.trim();
+    origin.strip_suffix('/').unwrap_or(origin) == OFFICIAL_ORIGIN
+}
+
+fn email_login_form(ui: &mut egui::Ui, account: &mut AccountPanel) {
+    ui.label("使用邮箱登录，授权读取设备、同步节点和管理会话。");
+    let width = ui.available_width().min(320.0);
+    if ui
+        .add(
+            egui::TextEdit::singleline(&mut account.email)
+                .desired_width(width)
+                .hint_text("邮箱地址"),
+        )
+        .changed()
+    {
+        account.email_challenge = None;
+        account.email_code.clear();
+        account.notice = "";
+        account.error.clear();
+    }
+    let send_label = if account.email_challenge.is_some() {
+        "重新发送验证码"
     } else {
-        ui.add_enabled_ui(account.pending.is_none(), |ui| {
-            ui.checkbox(&mut account.request_sync, "同时授权节点同步和会话管理");
-            if ui
-                .add_enabled(
-                    !account.origin.trim().is_empty(),
-                    egui::Button::new("登录轻舟账号"),
-                )
-                .clicked()
-            {
-                account.start(
-                    ui.ctx(),
-                    Request::Login {
-                        sync: account.request_sync,
-                    },
-                );
-            }
-        });
+        "发送邮件验证码"
+    };
+    if ui
+        .add_enabled(!account.email.trim().is_empty(), egui::Button::new(send_label))
+        .clicked()
+    {
+        account.start(ui.ctx(), Request::RequestEmail(account.email.clone()));
+    }
+    if let Some(challenge) = account.email_challenge.clone() {
+        let remaining = challenge.remaining();
+        if remaining.is_zero() {
+            ui.label("邮件验证码已过期，请重新发送。");
+            return;
+        }
+        ui.ctx().request_repaint_after(remaining);
+        ui.add(
+            egui::TextEdit::singleline(&mut account.email_code)
+                .password(true)
+                .desired_width(width)
+                .hint_text("邮件验证码"),
+        );
+        if ui
+            .add_enabled(
+                !account.email_code.trim().is_empty(),
+                egui::Button::new("验证并登录"),
+            )
+            .clicked()
+        {
+            let code = std::mem::take(&mut account.email_code);
+            account.start(ui.ctx(), Request::VerifyEmail { challenge, code });
+        }
     }
 }
 
@@ -343,6 +466,35 @@ fn request_status(ui: &mut egui::Ui, account: &AccountPanel) {
 mod account_ui_tests {
     use super::*;
     use crate::account_client::Device;
+
+    #[test]
+    fn official_gateway_offers_email_and_keeps_browser_compatibility() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        for (origin, offers_email) in [(OFFICIAL_ORIGIN, true), ("https://private.example.org", false)] {
+            let mut account = AccountPanel::from_origin(origin.into());
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 400.0));
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| login_form(ui, &mut account));
+                },
+            );
+            let visible = |label| {
+                frame.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text)
+                        if text.galley.job.text == label
+                            && screen.contains_rect(shape.shape.visual_bounding_rect()))
+                })
+            };
+            assert!(visible("官方 HTTPS"));
+            assert!(visible("浏览器登录（兼容）"));
+            assert_eq!(visible("发送邮件验证码"), offers_email);
+        }
+    }
 
     #[test]
     fn account_device_click_uses_existing_password_dialog() {

@@ -3,7 +3,7 @@
 mod credentials;
 #[path = "account_email.rs"]
 mod email;
-pub(crate) use email::{email_route, verified_email};
+pub(crate) use email::{email_route, is_email_path, verified_email};
 #[path = "account_profile.rs"]
 mod profile;
 
@@ -244,6 +244,38 @@ pub(crate) fn identity(db: &Db, auth: &str) -> Result<String, Reply> {
     Ok(authenticated(&conn, auth)?.owner)
 }
 
+// The caller commits session issuance together with consuming its authorization.
+fn issue_session(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &str,
+    scope: &str,
+    ts: i64,
+) -> Result<Reply, Reply> {
+    tx.execute("DELETE FROM qz_read_sessions WHERE expires<=?1", [ts])
+        .map_err(internal)?;
+    let count: i64 = tx
+        .query_row(
+            "SELECT count(*) FROM qz_read_sessions WHERE owner=?1 AND expires>?2",
+            params![owner, ts],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if count >= MAX_ACTIVE_SESSIONS {
+        return Err(error(429, "session_limit"));
+    }
+    let token = format!("qza_{}", random::<32>().map_err(internal)?);
+    let id = random::<16>().map_err(internal)?;
+    tx.execute(
+        "INSERT INTO qz_read_sessions(secret,owner,expires,id,created_at,scope) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![digest(&token), owner, ts + SESSION_LIFETIME, id, ts, scope],
+    )
+    .map_err(internal)?;
+    Ok((
+        200,
+        json!({"account":owner,"access_token":token,"expires_in":SESSION_LIFETIME,"scope":scope,"token_type":"Bearer"}),
+    ))
+}
+
 pub(crate) fn route(
     db: &Db,
     method: &str,
@@ -347,28 +379,9 @@ pub(crate) fn route(
                     tx.commit().map_err(internal)?;
                     return Err(error(400, "access_denied"));
                 }
-                let count: i64 = tx
-                    .query_row(
-                        "SELECT count(*) FROM qz_read_sessions WHERE owner=?1 AND expires>?2",
-                        params![owner, ts],
-                        |r| r.get(0),
-                    )
-                    .map_err(internal)?;
-                if count >= MAX_ACTIVE_SESSIONS {
-                    return Err(error(429, "session_limit"));
-                }
-                let token = format!("qza_{}", random::<32>().map_err(internal)?);
-                let id = random::<16>().map_err(internal)?;
-                tx.execute(
-                    "INSERT INTO qz_read_sessions(secret,owner,expires,id,created_at,scope) VALUES(?1,?2,?3,?4,?5,?6)",
-                    params![digest(&token), owner, ts + SESSION_LIFETIME, id, ts, scope],
-                )
-                .map_err(internal)?;
+                let reply = issue_session(&tx, &owner, &scope, ts)?;
                 tx.commit().map_err(internal)?;
-                Ok((
-                    200,
-                    json!({"account":owner,"access_token":token,"expires_in":SESSION_LIFETIME,"scope":scope,"token_type":"Bearer"}),
-                ))
+                Ok(reply)
             }
             ("GET" | "POST", "/account/name") => {
                 let session = authenticated(&conn, auth)?;

@@ -195,7 +195,7 @@ async fn handle(mut sock: TcpStream, _peer: SocketAddr, ctx: Arc<Ctx>) -> Result
                 Ok(owner) => crate::account_tailscale::devices(&owner).await,
                 Err(error) => error,
             }
-        } else if method == "POST" && matches!(path.as_str(), "/account/device/email/request" | "/account/device/email/approve") {
+        } else if method == "POST" && account::is_email_path(&path) {
             account::email_route(&ctx.db, &path, &body).await
         } else if method == "POST" && (path == "/account/device/approve" || (path == "/account/register" && ctx.account_registration)) {
             // Password hashing uses a bounded pool and runs outside the async executor.

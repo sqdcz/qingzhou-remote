@@ -38,6 +38,7 @@ pub struct TailscaleDevice {
     pub os: String,
 }
 const SYNC_SCOPE: &str = "devices:read profiles:sync";
+pub const OFFICIAL_ORIGIN: &str = "https://xn--eprp19h.xn--0iv.gay";
 
 #[derive(Deserialize)]
 pub struct SyncedProfile {
@@ -83,6 +84,34 @@ pub struct Challenge {
     origin: String,
 }
 #[derive(Clone)]
+pub struct EmailChallenge {
+    challenge: String,
+    deadline: Instant,
+    origin: String,
+}
+
+impl EmailChallenge {
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+}
+
+#[derive(Deserialize)]
+struct Grant {
+    access_token: String,
+    token_type: String,
+    scope: String,
+    #[serde(default)]
+    expires_in: u64,
+}
+
+impl Grant {
+    fn valid_bearer(&self) -> bool {
+        self.token_type.eq_ignore_ascii_case("bearer") && valid_token(&self.access_token)
+    }
+}
+
+#[derive(Clone)]
 pub struct AccountClient {
     origin: String,
     target: Vec<u16>,
@@ -111,6 +140,24 @@ fn http_error(err: ureq::Error) -> String {
         _ => "无法连接账号网关，请检查地址和网络".into(),
     }
 }
+fn email_login_error(err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(404 | 405 | 501, _) => {
+            "此网关未提供客户端邮箱登录。可使用浏览器登录（兼容）。".into()
+        }
+        ureq::Error::Status(400, resp) => {
+            if response::<Value>(resp).is_ok_and(|body| body["error"] == "invalid_email") {
+                "请输入有效的邮箱地址".into()
+            } else {
+                "账号网关返回 HTTP 400".into()
+            }
+        }
+        ureq::Error::Status(429, _) => "邮件登录请求过于频繁，请稍后再试".into(),
+        ureq::Error::Status(503, _) => "邮件服务暂不可用。可稍后重试或使用浏览器登录（兼容）。".into(),
+        err => http_error(err),
+    }
+}
+
 impl AccountClient {
     pub fn new(origin: &str) -> Result<Self, String> {
         let url = Url::parse(origin.trim()).map_err(|_| "请输入完整的账号网关地址")?;
@@ -159,6 +206,69 @@ impl AccountClient {
         }
         req.send_string(&body.to_string())
     }
+    pub fn request_email(&self, email: &str) -> Result<EmailChallenge, String> {
+        #[derive(Deserialize)]
+        struct Start {
+            challenge: String,
+            expires_in: u64,
+        }
+        let email = email.trim();
+        if !email.contains('@') || email.chars().any(char::is_whitespace) {
+            return Err("请输入有效的邮箱地址".into());
+        }
+        let start: Start = response(
+            self.post("/account/login/email/request", json!({"email": email}), None)
+                .map_err(email_login_error)?,
+        )?;
+        if start.challenge.trim().is_empty() || start.expires_in == 0 {
+            return Err("网关返回的邮件登录请求无效".into());
+        }
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(start.expires_in))
+            .ok_or("验证码有效期无效")?;
+        Ok(EmailChallenge {
+            challenge: start.challenge,
+            deadline,
+            origin: self.origin.clone(),
+        })
+    }
+
+    pub fn verify_email(&self, pending: &EmailChallenge, code: &str) -> Result<(), String> {
+        if pending.origin != self.origin {
+            return Err("账号网关已改变".into());
+        }
+        if pending.remaining().is_zero() {
+            return Err("邮件验证码已过期，请重新发送".into());
+        }
+        let code = code.trim();
+        if code.is_empty() {
+            return Err("请输入邮件验证码".into());
+        }
+        let grant: Grant = match self.post(
+            "/account/login/email/verify",
+            json!({"challenge": pending.challenge, "code": code}),
+            None,
+        ) {
+            Ok(resp) => response(resp)?,
+            Err(ureq::Error::Status(400 | 401 | 410, _)) => {
+                return Err("邮件验证码不正确或已失效，请核对或重新发送".into());
+            }
+            Err(err) => return Err(email_login_error(err)),
+        };
+        if !grant.valid_bearer() {
+            return Err("网关授权响应无效".into());
+        }
+        let result = if grant.scope != SYNC_SCOPE || grant.expires_in == 0 {
+            Err("网关授权响应无效".into())
+        } else {
+            self.save(&grant.access_token)
+        };
+        if result.is_err() {
+            let _ = self.post("/account/logout", json!({}), Some(&grant.access_token));
+        }
+        result
+    }
+
     fn challenge(&self, scope: &str) -> Result<Challenge, String> {
         #[derive(Deserialize)]
         struct Start {
@@ -210,12 +320,6 @@ impl AccountClient {
         Ok(c)
     }
     pub fn wait(&self, c: &Challenge, cancel: &AtomicBool) -> Result<(), String> {
-        #[derive(Deserialize)]
-        struct Grant {
-            access_token: String,
-            token_type: String,
-            scope: String,
-        }
         if c.origin != self.origin {
             return Err("账号网关已改变".into());
         }
@@ -241,10 +345,9 @@ impl AccountClient {
             ) {
                 Ok(resp) => {
                     let grant: Grant = response(resp)?;
-                    if !grant.token_type.eq_ignore_ascii_case("bearer")
+                    if !grant.valid_bearer()
                         || !(grant.scope == "devices:read"
                             || (c.requests_sync && grant.scope == SYNC_SCOPE))
-                        || !valid_token(&grant.access_token)
                     {
                         return Err("网关授权响应无效".into());
                     }
@@ -654,6 +757,136 @@ mod tests {
         client.revoke(&sessions[1].id).unwrap();
         assert!(client.has_token().unwrap());
         client.logout().unwrap();
+        assert!(!client.has_token().unwrap());
+        host.join().unwrap();
+    }
+
+    #[test]
+    fn email_login_verifies_sync_scope_and_restores_saved_credential() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let client = AccountClient::new(&origin).unwrap();
+        const TOKEN: &str = "qingzhou-test-direct-email-token";
+        const WRONG_SCOPE_TOKEN: &str = "qingzhou-test-direct-email-wrong-scope";
+        struct TestCredential<'a>(&'a AccountClient);
+        impl Drop for TestCredential<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.delete_if_current(TOKEN);
+            }
+        }
+        let _cleanup = TestCredential(&client);
+        let grant = |access_token, scope| {
+            json!({"access_token":access_token,"token_type":"Bearer","expires_in":3600,"scope":scope})
+        };
+        let requests = [
+            (
+                "/account/login/email/request",
+                json!({"email":"tester@example.org"}),
+                None,
+                "200 OK",
+                json!({"challenge":"challenge-1","expires_in":120}),
+            ),
+            (
+                "/account/login/email/verify",
+                json!({"challenge":"challenge-1","code":"001000"}),
+                None,
+                "400 Bad Request",
+                json!({"error":"invalid_email_code"}),
+            ),
+            (
+                "/account/login/email/verify",
+                json!({"challenge":"challenge-1","code":"001234"}),
+                None,
+                "200 OK",
+                grant(WRONG_SCOPE_TOKEN, "devices:read"),
+            ),
+            (
+                "/account/logout",
+                json!({}),
+                Some(WRONG_SCOPE_TOKEN),
+                "200 OK",
+                json!({"ok":true}),
+            ),
+            (
+                "/account/login/email/request",
+                json!({"email":"tester@example.org"}),
+                None,
+                "200 OK",
+                json!({"challenge":"challenge-2","expires_in":120}),
+            ),
+            (
+                "/account/login/email/verify",
+                json!({"challenge":"challenge-2","code":"004321"}),
+                None,
+                "200 OK",
+                grant(TOKEN, SYNC_SCOPE),
+            ),
+            (
+                "/account/logout",
+                json!({}),
+                Some(TOKEN),
+                "200 OK",
+                json!({"ok":true}),
+            ),
+        ];
+        let host = thread::spawn(move || {
+            for (path, body, token, status, reply) in requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), format!("POST {path} HTTP/1.1"));
+                let mut authorization = None;
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("authorization") {
+                        authorization = Some(value.trim().to_owned());
+                    } else if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                assert_eq!(authorization, token.map(|token| format!("Bearer {token}")));
+                let mut data = vec![0; content_length];
+                reader.read_exact(&mut data).unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(), body);
+                let reply = reply.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let challenge = client.request_email(" tester@example.org ").unwrap();
+        assert!(!challenge.remaining().is_zero());
+        let other_gateway = AccountClient::new(OFFICIAL_ORIGIN).unwrap();
+        assert_eq!(
+            other_gateway.verify_email(&challenge, "001234").unwrap_err(),
+            "账号网关已改变"
+        );
+        let expired = EmailChallenge { deadline: Instant::now(), ..challenge.clone() };
+        assert!(client.verify_email(&expired, "001234").unwrap_err().contains("已过期"));
+        assert!(client.verify_email(&challenge, "001000").unwrap_err().contains("验证码不正确"));
+        assert!(client.verify_email(&challenge, "001234").is_err());
+        assert!(!client.has_token().unwrap());
+
+        let challenge = client.request_email("tester@example.org").unwrap();
+        client.verify_email(&challenge, " 004321 ").unwrap();
+        let restored = AccountClient::new(&origin).unwrap();
+        assert_eq!(restored.token().unwrap().as_deref(), Some(TOKEN));
+        restored.logout().unwrap();
         assert!(!client.has_token().unwrap());
         host.join().unwrap();
     }

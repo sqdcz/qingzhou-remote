@@ -1,0 +1,14 @@
+**
+!shared/
+!shared/**
+!server/
+!server/qzoj/
+!server/qzoj/**
+!web/
+!web/**
+!website/
+!website/donation.png
+!deploy/
+!deploy/docker/
+!deploy/docker/entrypoint.sh
+**/target/

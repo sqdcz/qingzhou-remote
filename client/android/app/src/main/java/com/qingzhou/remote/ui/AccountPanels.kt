@@ -89,6 +89,7 @@ internal fun AccountPanel(directory: AccountDirectory, plan: NodePlan, onApply: 
     val clip = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var origin by rememberSaveable { mutableStateOf(directory.origin) }
+    var officialLogin by remember { mutableStateOf(false) }
     DeviceCard("账号") {
         if (directory.token.isNotEmpty()) {
             Text(directory.account)
@@ -103,9 +104,15 @@ internal fun AccountPanel(directory: AccountDirectory, plan: NodePlan, onApply: 
                 catch (e: android.content.ActivityNotFoundException) { directory.notice = "没有可用的浏览器。" }
             }) { Text("复制授权码并打开浏览器") }
             TextButton(onClick = { directory.clearChallenge(); directory.notice = "" }) { Text("取消授权") }
+        } else if (officialLogin) {
+            OfficialEmailLogin(directory, onBack = { officialLogin = false })
         } else {
             OutlinedTextField(origin, { origin = it }, Modifier.fillMaxWidth(), singleLine = true,
                 label = { Text("自托管账号网关") }, placeholder = { Text("https://gateway.example.org") })
+            Button(enabled = !directory.busy, onClick = {
+                directory.notice = ""
+                officialLogin = true
+            }) { Text("官方 HTTPS · 邮件登录") }
             Text("在网关浏览器页面授权后，可查看账号设备。新版授权支持手动同步节点配置，并查看和撤销登录会话。远程连接仍需设备授权。", style = MaterialTheme.typography.bodyMedium)
             Button(enabled = !directory.busy && origin.isNotBlank(), onClick = {
                 if (runCatching { accountOrigin(origin) }.isFailure) directory.notice = "请输入有效的 HTTPS 网关地址。"

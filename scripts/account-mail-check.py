@@ -51,7 +51,7 @@ def main(executable):
         messages = queue.Queue()
 
         def sink():
-            for _ in range(2):
+            for _ in range(3):
                 entries = []
                 receive(smtp, entries)
                 position = entries.index(b'data\r\n')
@@ -116,7 +116,23 @@ def main(executable):
             assert message['To'].addresses[0].addr_spec == address
             assert message['Subject'] == notice['subject'] and message.get_content().splitlines() == notice['text'].splitlines()
             assert request(port, send, notice, admin)[0] == 429
-            print('PASS: localhost SMTP, device OTP, throttle, one-time approval, same scope, admin-only verified-recipient notice')
+            direct = '/account/login/email/'
+            direct_address = 'direct@example.test'
+            status, challenge = request(port, direct + 'request', {'email': direct_address})
+            assert status == 200 and challenge['expires_in'] > 0 and len(challenge['challenge']) >= 32
+            message = messages.get(timeout=10)
+            assert message['To'].addresses[0].addr_spec == direct_address
+            code = re.search(r'\b\d{6}\b', message.get_content()).group()
+            credentials = {'challenge': challenge['challenge'], 'code': code}
+            assert request(port, direct + 'verify', dict(credentials, challenge=grant['device_code']))[0] == 400
+            assert request(port, direct + 'verify', dict(credentials, code='123456' if code != '123456' else '654321'))[0] == 400
+            status, signed_in = request(port, direct + 'verify', credentials)
+            assert status == 200 and signed_in['scope'] == 'devices:read profiles:sync'
+            assert signed_in['account'] != session['account']
+            assert request(port, direct + 'verify', credentials)[0] == 400
+            assert request(port, '/account/profile', token=signed_in['access_token']) == (200, {'revision': 0, 'profile': None})
+            assert request(port, '/api/accounts', token=signed_in['access_token'])[0] == 401
+            print('PASS: legacy and direct email OTP via localhost SMTP, scope/replay checks, admin-only notices')
         finally:
             server.terminate()
             server.wait(timeout=10)
