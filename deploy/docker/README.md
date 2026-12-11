@@ -6,11 +6,11 @@
 docker compose -f deploy/docker/compose.yaml up -d --build --wait
 ```
 
-Linux x86_64 也可加载预构建的 `qingzhou-docker-beta18-linux-amd64.tar.gz` 镜像。在仓库根目录或解压的 Compose 源码包根目录执行：
+如果有配套的 Linux x86_64 镜像归档，可执行 `docker load -i <镜像文件>`，将输出中的镜像名填到 `QZOJ_IMAGE` 再启动。要体验本页描述的功能，请使用与源码对应的镜像。
 
 ```sh
-docker load -i qingzhou-docker-beta18-linux-amd64.tar.gz
-docker compose -f deploy/docker/compose.yaml up -d --no-build --wait
+docker load -i ./qingzhou-docker-linux-amd64.tar.gz
+QZOJ_IMAGE=qingzhou-qzoj:local docker compose -f deploy/docker/compose.yaml up -d --no-build --wait
 ```
 
 默认通告的中继地址是 `127.0.0.1:21117`，适用于本机试用。**从其他设备连接前，设置 `QZOJ_PUBLIC` 为客户端可达的宿主机 IP 或域名**，例如 `192.168.1.10` 或 `remote.example.com`。可在 `deploy/docker/.env` 中配置 `QZOJ_PUBLIC=remote.example.com`，或设置同名环境变量，再执行上面的命令。客户端在「设置 → 连接 → 服务器地址」中填入 `remote.example.com:21116`，然后保存并重连。原生设备注册和远控无需创建账号。此部署未启用账号注册或 SMTP 邮件功能。
@@ -22,6 +22,12 @@ docker compose -f deploy/docker/compose.yaml up -d --no-build --wait
 | `127.0.0.1:8080/tcp` | 后台和本机网页入口 |
 
 跨机器使用时，在宿主机防火墙、路由器或云安全组放行所需的两个原生 TCP 端口。若修改中继端口，服务内部监听端口和宿主机映射应一致，因为 qzoj 会把监听端口通告给客户端。
+
+## 首次连接
+
+在后台登录后打开「概览」，找到自部署连接卡。两台客户端导入同一份邀请，Android 可扫二维码，Windows 可粘贴邀请链接。安装时若仍使用默认的 127.0.0.1，连接卡只显示本机试用地址。设置可达的 `QZOJ_PUBLIC` 并重建容器后，会生成供其他设备使用的邀请。
+
+连接卡检查容器内的 TCP 监听。若从其他设备连不上，请在那台设备所在网络检查宿主机防火墙、端口映射和路由；监听通过仅代表服务端可以接到本机连接。启用公网页面后，还可以在另一台电脑运行 `python3 deploy/linux/check-node.py <域名>`，同时验证 HTTPS 和两个客户端入口。
 
 ## 管理令牌与数据
 

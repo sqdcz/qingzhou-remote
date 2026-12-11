@@ -43,6 +43,7 @@ pub async fn run(cfg: Config, db: Db) -> Result<(), String> {
             std::net::IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
             ip => ip,
         },
+        public_host: cfg.public_host,
         signal_port: cfg.signal_port,
         relay_port: cfg.relay_port,
         relay_secret: cfg.secret,
@@ -67,6 +68,7 @@ struct Ctx {
     db: Db,
     token: String,
     bridge_ip: std::net::IpAddr,
+    public_host: String,
     signal_port: u16,
     relay_port: u16,
     relay_secret: String,
@@ -476,6 +478,9 @@ async fn route(ctx: &Ctx, req: Req) -> Result<(u16, String, Vec<u8>), String> {
             let next = rows.len() > PAGE_SIZE;
             rows.truncate(PAGE_SIZE);
             serde_json::json!({"accounts":rows,"next":next})
+        }
+        ("GET", "/api/connectivity") => {
+            crate::connectivity::report(&ctx.public_host, ctx.bridge_ip, ctx.signal_port, ctx.relay_port).await
         }
         ("GET", "/api/overview") => {
             let stats = db::stats(&ctx.db);

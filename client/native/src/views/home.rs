@@ -407,13 +407,18 @@ fn outgoing_page(ui: &mut Ui, pal: &Palette, phase: &crate::app::ConnectPhase, t
             ConnectPhase::Connecting { peer, stage, started } => {
                 if Some(peer.as_str()) != target { ui.strong(peer); }
                 ui.label(stage);
-                if direct { ui.label("请确认对方的轻舟正在运行。建立直连后，对方需要批准连接。"); }
+                if stage == "正在查询设备或等待对方批准" {
+                    ui.label("如果对方收到连接请求，请让对方在轻舟中选择「接受」。");
+                }
                 ui.weak(format!("当前阶段已用 {} 秒", started.elapsed().as_secs()));
                 ui.add_space(16.0);
                 if button(ui, pal, "取消连接", BtnKind::Ghost, vec2(92.0, 32.0)).clicked() { action = Some(PhaseAction::Cancel); }
             }
             ConnectPhase::Failed(reason) => {
                 ui.add(egui::Label::new(reason).wrap().selectable(true));
+                if let Some(help) = connection_failure_help(reason) {
+                    ui.label(help);
+                }
                 ui.add_space(16.0);
                 ui.horizontal_wrapped(|ui| {
                     if target.is_some() {
@@ -427,6 +432,27 @@ fn outgoing_page(ui: &mut Ui, pal: &Palette, phase: &crate::app::ConnectPhase, t
         }
     });
     action
+}
+
+fn connection_failure_help(reason: &str) -> Option<&'static str> {
+    // 局域网拨号失败与信令节点返回的原因可能带有前缀。
+    let message = reason.rsplit_once('：').map_or(reason, |(_, message)| message);
+    match message {
+        "无法连接地址，请确认对方已打开轻舟且地址、端口可达" => Some(
+            "请让对方重新发来当前的直连地址和端口，并确认两台设备所在的网络可以互通。",
+        ),
+        "在可用信令节点未找到对方" | "对方不在线" | "对方未在此节点上线" => Some(
+            "请让对方打开轻舟，核对对方当前显示的设备 ID，再重新连接。",
+        ),
+        "等待对方批准超时" => Some(
+            "重试后，请让对方在轻舟的连接请求中选择「接受」。",
+        ),
+        "对方已批准，数据通道在收到首帧前断开"
+        | "对方已批准，屏幕共享未在限时内送达首帧" => Some(
+            "重试时，请让对方保持设备唤醒，并确认轻舟开始共享屏幕。",
+        ),
+        _ => None,
+    }
 }
 
 fn connection_heading(ui: &mut Ui, pal: &Palette, title: &str, failed: bool) {

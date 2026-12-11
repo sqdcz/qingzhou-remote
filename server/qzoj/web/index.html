@@ -163,6 +163,20 @@ h2 { font-size: 16px; line-height: 1.4; }
 .transport-row strong { margin-left: auto; font-variant-numeric: tabular-nums; }
 .transport-row .dot { background: var(--brand); }
 .transport-row.relay .dot { background: var(--relay); }
+.connectivity-card { margin-top: 20px; }
+.connectivity-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.connectivity-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 210px); gap: 22px; align-items: start; }
+.connectivity-fields { display: grid; gap: 14px; min-width: 0; }
+.connectivity-label { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; font-weight: 600; }
+.connectivity-copy { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.connectivity-copy input, .connectivity-copy textarea { flex: 1; min-width: 0; width: 100%; }
+.connectivity-copy textarea { overflow-wrap: anywhere; resize: vertical; }
+.connectivity-qr { display: grid; justify-items: center; gap: 8px; text-align: center; color: var(--muted); font-size: 12px; }
+.connectivity-qr img { display: block; width: 190px; max-width: 100%; height: auto; background: #fff; border-radius: 8px; padding: 8px; }
+.connectivity-notice { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--warning-bg); color: var(--warning); font-size: 13px; overflow-wrap: anywhere; }
+.connectivity-notice code { font-size: 12px; }
+.connectivity-status { margin-top: 8px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.connectivity-status[data-error="true"] { color: var(--danger); }
 
 /* 表格、表单与反馈 */
 .table-wrap { overflow-x: auto; border-radius: var(--radius) var(--radius) 0 0; }
@@ -237,6 +251,7 @@ input, textarea, select { padding: 9px 11px; border: 1px solid var(--border-stro
 }
 @media (max-width: 920px) {
   .overview-grid { grid-template-columns: minmax(0, 1fr); }
+  .connectivity-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 740px) {
   :root { --topbar-height: 57px; }
@@ -259,6 +274,9 @@ input, textarea, select { padding: 9px 11px; border: 1px solid var(--border-stro
   .overview-hero::before { mask-image: linear-gradient(90deg, transparent 4%, #000 92%); }
   .grid-4, .overview-grid { gap: 9px; }
   .grid-4 { margin-bottom: 12px; }
+  .connectivity-card { margin-top: 12px; }
+  .connectivity-copy { gap: 5px; }
+  .connectivity-copy .btn { padding: 7px 9px; }
   .stat { padding: 11px; }
   .stat .label { gap: 5px; font-size: 12px; }
   .metric-icon { width: 25px; height: 25px; border-radius: 6px; }
@@ -517,7 +535,132 @@ function overviewFrame() {
       <button class="btn hero-btn" id="refreshBtn" type="button">${icon("refresh")}立即刷新</button>
     </div>
     <div id="overviewData" aria-busy="true">${empty("正在加载运行数据…")}</div>
+    <section class="card connectivity-card" aria-labelledby="connectivityTitle">
+      <div class="card-head connectivity-head">
+        <div><h2 id="connectivityTitle">客户端连接</h2><p class="sub">自托管服务器通告地址与连接邀请</p></div>
+        <button class="btn sm" id="checkConnectivity" type="button">重新检查</button>
+      </div>
+      <div class="card-body" id="connectivityData" aria-busy="true">
+        <div class="connectivity-grid" id="connectivityDetails" hidden>
+          <div class="connectivity-fields">
+            <div>
+              <div class="connectivity-label"><label for="connectivitySignal">信令地址</label><span class="badge" id="signalListening"></span></div>
+              <div class="connectivity-copy"><input class="mono" id="connectivitySignal" type="text" readonly spellcheck="false" placeholder="未配置" /><button class="btn" type="button" data-copy-field="connectivitySignal" disabled>复制地址</button></div>
+            </div>
+            <div>
+              <div class="connectivity-label"><label for="connectivityRelay">中继地址</label><span class="badge" id="relayListening"></span></div>
+              <div class="connectivity-copy"><input class="mono" id="connectivityRelay" type="text" readonly spellcheck="false" placeholder="未配置" /><button class="btn" type="button" data-copy-field="connectivityRelay" disabled>复制地址</button></div>
+            </div>
+            <div id="connectivityInviteRow" hidden>
+              <div class="connectivity-label"><label for="connectivityInvite">连接邀请</label></div>
+              <div class="connectivity-copy"><textarea class="mono" id="connectivityInvite" rows="2" readonly spellcheck="false"></textarea><button class="btn" type="button" data-copy-field="connectivityInvite" disabled>复制邀请</button></div>
+            </div>
+          </div>
+          <div class="connectivity-qr" id="connectivityQr" hidden>
+            <img id="connectivityQrImage" width="190" height="190" alt="服务器连接邀请二维码" />
+            <p>使用 Android 轻舟客户端扫描二维码导入服务器地址。</p>
+          </div>
+        </div>
+        <p class="connectivity-notice" id="connectivityConfig" hidden>尚无有效的地址配置，请检查服务端环境变量 <code>QZOJ_PUBLIC</code>。</p>
+        <p class="connectivity-notice" id="connectivityLoopback" hidden>当前通告使用回环地址，仅适合在服务器本机试用。生成连接邀请或供其他设备连接时，请将 <code>QZOJ_PUBLIC</code> 设置为客户端可访问的地址。</p>
+        <p class="connectivity-notice">监听状态仅反映服务端本机 TCP 检查结果，不代表公网可达。请从实际使用的客户端确认连接。</p>
+        <p class="connectivity-status" id="connectivityStatus" role="status">正在检查连接配置…</p>
+      </div>
+    </section>
   </div>`;
+}
+
+function isLoopbackAddress(address) {
+  try {
+    const host = new URL("http://" + address).hostname.toLowerCase();
+    return host === "localhost" || host === "localhost." || /^127\.\d+\.\d+\.\d+$/.test(host) || host === "[::1]" || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]+\]$/.test(host);
+  } catch {
+    return false;
+  }
+}
+
+function setConnectivityField(id, value) {
+  const field = $("#" + id);
+  field.value = typeof value === "string" ? value : "";
+  $(`[data-copy-field="${id}"]`).disabled = !field.value;
+}
+
+function setListeningBadge(id, listening) {
+  const badge = $("#" + id);
+  badge.className = "badge " + (listening ? "on" : "bad");
+  badge.textContent = listening ? "本机 TCP 检查通过" : "本机 TCP 检查未通过";
+}
+
+async function refreshConnectivity() {
+  const content = $("#connectivityData");
+  const button = $("#checkConnectivity");
+  if (!content || button.disabled || !state.token) return;
+  const token = state.token;
+  const status = $("#connectivityStatus");
+  button.disabled = true;
+  content.setAttribute("aria-busy", "true");
+  status.dataset.error = "false";
+  status.textContent = "正在检查连接配置…";
+  try {
+    const {signal, relay, configured, signal_listening, relay_listening, invite, qr_svg} = await api("/api/connectivity");
+    if (!content.isConnected || token !== state.token) return;
+    setConnectivityField("connectivitySignal", signal);
+    setConnectivityField("connectivityRelay", relay);
+    setListeningBadge("signalListening", signal_listening);
+    setListeningBadge("relayListening", relay_listening);
+    const loopback = [signal, relay].some(isLoopbackAddress);
+    $("#connectivityConfig").hidden = configured || loopback;
+    $("#connectivityLoopback").hidden = !loopback;
+
+    setConnectivityField("connectivityInvite", configured ? invite : null);
+    $("#connectivityInviteRow").hidden = !$("#connectivityInvite").value;
+    const qr = $("#connectivityQrImage");
+    if (configured && typeof qr_svg === "string" && qr_svg) {
+      qr.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(qr_svg);
+      $("#connectivityQr").hidden = false;
+    } else {
+      qr.removeAttribute("src");
+      $("#connectivityQr").hidden = true;
+    }
+    $("#connectivityDetails").hidden = false;
+    status.textContent = `检查于 ${refreshTime.format(new Date())}`;
+  } catch (error) {
+    if (content.isConnected && token === state.token && error.message !== "未登录") {
+      $("#connectivityDetails").hidden = true;
+      $("#connectivityConfig").hidden = true;
+      $("#connectivityLoopback").hidden = true;
+      status.dataset.error = "true";
+      status.textContent = "连接配置检查失败，请重试：" + error.message;
+    }
+  } finally {
+    if (content.isConnected) {
+      button.disabled = false;
+      content.setAttribute("aria-busy", "false");
+    }
+  }
+}
+
+async function copyConnectivityField(button) {
+  const field = $("#" + button.dataset.copyField);
+  const status = $("#connectivityStatus");
+  if (!field?.value || !status) return;
+  let copied = false;
+  try {
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(field.value);
+      copied = true;
+    }
+  } catch {
+    // HTTP 控制台或被拒绝的剪贴板权限可使用传统复制方式。
+  }
+  if (!field.isConnected) return;
+  if (!copied) {
+    field.focus();
+    field.select();
+    try { copied = document.execCommand("copy"); } catch { /* 保留选中文字以便手动复制。 */ }
+  }
+  status.dataset.error = "false";
+  status.textContent = copied ? "已复制" : "已选中文字，请手动复制。";
 }
 
 function metric(label, value, unit, note, emblem, tone = "") {
@@ -930,7 +1073,10 @@ async function render({ focus = false } = {}) {
     if (request !== renderRequest || !state.token) return;
     view.innerHTML = html;
     if (focus) view.querySelector("h1").focus({preventScroll: true});
-    if (name === "overview") refreshOverview();
+    if (name === "overview") {
+      refreshOverview();
+      refreshConnectivity();
+    }
     if (name === "devices") renderDevices();
   } catch (error) {
     if (request === renderRequest && error.message !== "未登录") {
@@ -955,7 +1101,12 @@ $("#view").addEventListener("input", (event) => {
 $("#view").addEventListener("click", (event) => {
   const button = event.target.closest("button");
   if (!button || button.disabled) return;
-  if (button.id === "refreshBtn") refreshOverview();
+  if (button.id === "refreshBtn") {
+    refreshOverview();
+    refreshConnectivity();
+  }
+  if (button.id === "checkConnectivity") refreshConnectivity();
+  if (button.hasAttribute("data-copy-field")) copyConnectivityField(button);
   if (button.hasAttribute("data-detail")) openDeviceDetail(button);
   if (button.hasAttribute("data-ban")) updateDevice(button);
   if (button.hasAttribute("data-mail-account")) {

@@ -117,9 +117,15 @@ internal fun ConnectionProgress(
                     if (failure != null) {
                         val reason = failure.reason.ifBlank { "连接未建立，客户端未收到具体原因。" }
                         Text(reason, color = colors.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                        if (direct && (failure.reason.startsWith("局域网地址不可达") || failure.reason == "连接超时")) {
-                            Text("请核对地址和端口，确认电脑端正在运行、两台设备可以互通，并使用电脑上当前显示的临时密码。")
+                        connectionFailureHelp(failure.reason, direct)?.let { Text(it) }
+                    } else if (!cancelling) {
+                        val help = when (stages.lastOrNull()) {
+                            "正在联系对方" -> "如果对方收到连接请求，请让对方在轻舟中选择「接受」。"
+                            "正在等待对方批准" -> "请让对方在轻舟的连接请求中选择「接受」。"
+                            "已批准，正在等待首帧" -> "请让对方保持设备唤醒，并确认轻舟正在共享屏幕。"
+                            else -> null
                         }
+                        help?.let { Text(it) }
                     }
                 }
             }
@@ -146,4 +152,20 @@ internal fun ConnectionProgress(
             }
         }
     }
+}
+
+// 信令查询失败可能带有节点地址前缀。
+private fun connectionFailureHelp(reason: String, direct: Boolean): String? = when (reason.substringAfterLast('：')) {
+    "局域网地址不可达，请检查地址和防火墙" ->
+        "请让对方打开轻舟并重新发来当前的直连地址和端口，确认两台设备所在的网络可以互通。"
+    "对方未在此节点上线", "对方未在可信信令节点上线", "对方不在线" ->
+        "请让对方打开轻舟，核对对方当前显示的设备 ID，再重新连接。"
+    "未收到对方的批准或首帧，请检查被控端" ->
+        "重试后，请让对方在轻舟的连接请求中选择「接受」。"
+    "对方已批准，但未收到首帧，请检查被控端的屏幕共享状态" ->
+        "请让对方保持设备唤醒，再重新连接。"
+    "已连接，但收不到对方画面" ->
+        "重试时，请让对方保持设备唤醒，并确认轻舟开始共享屏幕。"
+    "连接超时" -> if (direct) "请核对地址和端口，确认电脑端的轻舟正在运行、两台设备可以互通。" else null
+    else -> null
 }

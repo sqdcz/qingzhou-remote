@@ -2,7 +2,7 @@ name: qzoj
 
 services:
   qzoj:
-    image: qingzhou-qzoj:beta18
+    image: ${QZOJ_IMAGE:-qingzhou-qzoj:local}
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile

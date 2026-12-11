@@ -17,6 +17,7 @@ mod account;
 mod account_tailscale;
 pub mod api;
 mod community;
+mod connectivity;
 pub mod db;
 pub mod log;
 mod mail;
