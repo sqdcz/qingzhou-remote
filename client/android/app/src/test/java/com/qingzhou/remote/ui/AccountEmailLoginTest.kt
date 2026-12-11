@@ -7,8 +7,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AccountEmailLoginTest {
-    @Test fun directLoginUsesTheOfficialHttpsOrigin() {
-        assertEquals("https://xn--eprp19h.xn--0iv.gay/", officialAccountOrigin.toASCIIString())
+    private val gateway = accountOrigin("https://self-hosted.example:8443")
+
+    @Test fun officialGatewayUsesHttps() {
+        assertEquals("https://xn--eprp19h.xn--0iv.gay/", accountOrigin(OFFICIAL_ACCOUNT_URL).toASCIIString())
     }
 
     @Test fun directLoginRequiresBothGrants() {
@@ -19,8 +21,9 @@ class AccountEmailLoginTest {
         assertFalse(hasEmailLoginScope("devices:read profiles:sync-extra"))
     }
 
-    @Test fun challengeExpiresAtTheServerProvidedLifetime() {
-        val challenge = EmailLoginChallenge.fromResponse("opaque", expiresIn = 3, now = 1_000)
+    @Test fun challengeRemembersGatewayAndExpiresAtServerProvidedLifetime() {
+        val challenge = EmailLoginChallenge.fromResponse(gateway, "opaque", expiresIn = 3, now = 1_000)
+        assertEquals(gateway, challenge.origin)
         assertEquals("opaque", challenge.value)
         assertEquals(1L, challenge.remainingMs(3_999))
         assertFalse(challenge.isExpired(3_999))
@@ -29,7 +32,7 @@ class AccountEmailLoginTest {
     }
 
     @Test fun rejectsEmptyOrAlreadyExpiredChallenges() {
-        assertThrows(IllegalArgumentException::class.java) { EmailLoginChallenge.fromResponse(" ", 30, 1_000) }
-        assertThrows(IllegalArgumentException::class.java) { EmailLoginChallenge.fromResponse("opaque", 0, 1_000) }
+        assertThrows(IllegalArgumentException::class.java) { EmailLoginChallenge.fromResponse(gateway, " ", 30, 1_000) }
+        assertThrows(IllegalArgumentException::class.java) { EmailLoginChallenge.fromResponse(gateway, "opaque", 0, 1_000) }
     }
 }

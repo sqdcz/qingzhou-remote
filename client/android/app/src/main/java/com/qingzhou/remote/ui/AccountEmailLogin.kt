@@ -4,26 +4,27 @@ import android.os.SystemClock
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
+import java.net.URI
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 internal const val OFFICIAL_ACCOUNT_URL = "https://xn--eprp19h.xn--0iv.gay"
-internal val officialAccountOrigin = accountOrigin(OFFICIAL_ACCOUNT_URL)
 
 internal fun hasEmailLoginScope(scope: String): Boolean = DIRECTORY_SCOPE in scope.split(' ') && hasSyncScope(scope)
 
 internal class EmailLoginChallenge private constructor(
+    val origin: URI,
     val value: String,
     private val issuedAt: Long,
     private val lifetimeMs: Long,
@@ -33,16 +34,17 @@ internal class EmailLoginChallenge private constructor(
     fun isExpired(now: Long): Boolean = remainingMs(now) == 0L
 
     companion object {
-        fun fromResponse(value: String, expiresIn: Long, now: Long): EmailLoginChallenge {
+        fun fromResponse(origin: URI, value: String, expiresIn: Long, now: Long): EmailLoginChallenge {
             require(value.isNotBlank() && expiresIn > 0) { "账号服务返回了无效的邮件登录请求" }
-            return EmailLoginChallenge(value, now, TimeUnit.SECONDS.toMillis(expiresIn))
+            return EmailLoginChallenge(origin, value, now, TimeUnit.SECONDS.toMillis(expiresIn))
         }
     }
 }
 
 @Composable
-internal fun OfficialEmailLogin(directory: AccountDirectory, onBack: () -> Unit) {
+internal fun AccountEmailLogin(directory: AccountDirectory) {
     val scope = rememberCoroutineScope()
+    var origin by rememberSaveable { mutableStateOf(directory.origin.ifBlank { OFFICIAL_ACCOUNT_URL }) }
     var email by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var challenge by remember { mutableStateOf<EmailLoginChallenge?>(null) }
@@ -60,22 +62,38 @@ internal fun OfficialEmailLogin(directory: AccountDirectory, onBack: () -> Unit)
         if (challenge === sent) expireCode()
     }
 
-    Text(OFFICIAL_ACCOUNT_URL, style = MaterialTheme.typography.bodySmall)
+    OutlinedTextField(origin, {
+        origin = it
+        status = ""
+    }, Modifier.fillMaxWidth(),
+        enabled = !directory.busy && challenge == null, singleLine = true,
+        label = { Text("账号网关") }, placeholder = { Text("https://gateway.example.org") })
+    TextButton(enabled = !directory.busy && challenge == null, onClick = {
+        origin = OFFICIAL_ACCOUNT_URL
+        status = ""
+    }) { Text("官方 HTTPS") }
     OutlinedTextField(email, { email = it }, Modifier.fillMaxWidth(),
         enabled = !directory.busy && challenge == null, singleLine = true,
         label = { Text("邮箱") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email))
 
     val sent = challenge
     if (sent == null) {
-        Button(enabled = !directory.busy && email.isNotBlank(), onClick = {
+        Button(enabled = !directory.busy && origin.isNotBlank() && email.isNotBlank(), onClick = {
+            val base = runCatching { accountOrigin(origin) }.getOrNull()
+            if (base == null) {
+                status = "请输入有效的 HTTPS 网关地址。"
+                return@Button
+            }
             scope.launch {
                 directory.perform({ status = it }) {
                     try {
-                        challenge = directory.requestEmailLogin(email)
+                        challenge = directory.requestEmailLogin(base, email)
                         status = "请输入邮件中的验证码。"
                     } catch (e: AccountError) {
                         status = when {
                             e.status == 429 -> "请求过于频繁，请稍后重试。"
+                            e.status in listOf(404, 405, 501) -> "此网关未提供客户端邮箱登录，请联系管理员升级。"
+                            e.status == 503 -> "邮件服务暂不可用，请稍后重试。"
                             e.reason == "invalid_email" -> "请输入有效的邮箱地址。"
                             else -> "暂时无法发送验证码，请检查邮箱地址或稍后重试。"
                         }
@@ -91,7 +109,6 @@ internal fun OfficialEmailLogin(directory: AccountDirectory, onBack: () -> Unit)
                 directory.perform({ status = it }) {
                     try {
                         directory.verifyEmailLogin(sent, code)
-                        onBack()
                     } catch (e: AccountError) {
                         when {
                             e.reason == "challenge_expired" || e.status == 410 -> expireCode()
@@ -111,5 +128,4 @@ internal fun OfficialEmailLogin(directory: AccountDirectory, onBack: () -> Unit)
         }) { Text("重新发送或修改邮箱") }
     }
     if (status.isNotEmpty()) Text(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-    TextButton(enabled = !directory.busy, onClick = onBack) { Text("返回账号网关") }
 }

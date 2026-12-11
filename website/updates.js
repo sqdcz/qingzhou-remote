@@ -98,6 +98,24 @@ async function configureDeviceDownload() {
   }
 }
 
+function showPreviewUpdate() {
+  const status = document.getElementById('release-status');
+  const parse = value => {
+    const match = /^(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:-beta\.(\d{1,6}))?$/.exec(value || '');
+    return match && [Number(match[1]), Number(match[2]), Number(match[3]), match[4] === undefined ? Infinity : Number(match[4])];
+  };
+  const latest = status?.dataset.previewVersion;
+  const current = new URLSearchParams(location.search).get('installed');
+  const a = parse(current);
+  const b = parse(latest);
+  if (!a || !b) return;
+  const change = a.findIndex((part, i) => part !== b[i]);
+  const message = change < 0 ? '已是官网最新预览版'
+    : a[change] < b[change] ? '可下载新版 v' + latest : '官网提供 v' + latest + '，无需降级';
+  status.textContent = '当前 v' + current + ' · ' + message;
+}
+
+showPreviewUpdate();
 showRelease().finally(() => configureDeviceDownload());
 
 const webActions = document.getElementById('web-actions');

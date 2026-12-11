@@ -30,14 +30,6 @@ internal fun accountOrigin(input: String): URI {
     return URI(uri.scheme, null, uri.host, uri.port, "/", null, null)
 }
 
-internal fun verificationPage(base: URI, path: String): URI {
-    val page = base.resolve(path)
-    require(page.scheme == base.scheme && page.rawAuthority == base.rawAuthority && page.userInfo == null) {
-        "授权页面必须与网关同源"
-    }
-    return page
-}
-
 internal data class DirectoryDevice(val id: String, val name: String, val platform: String, val online: Boolean, val lastSeen: Long)
 internal data class TailDevice(val name: String, val addresses: List<String>, val os: String)
 internal const val DIRECTORY_SCOPE = "devices:read"
@@ -86,16 +78,6 @@ internal class AccountDirectory(context: Context) {
     val hasSyncGrant get() = hasSyncScope(scope)
     var sessions by mutableStateOf<List<AccountSession>?>(null)
         private set
-    var deviceCode by mutableStateOf(saved.optString("deviceCode"))
-        private set
-    var userCode by mutableStateOf(saved.optString("userCode"))
-        private set
-    var browserUrl by mutableStateOf(saved.optString("browserUrl"))
-        private set
-    var expires by mutableLongStateOf(saved.optLong("expires"))
-        private set
-    var interval by mutableLongStateOf(saved.optLong("interval", 5))
-        private set
     var devices by mutableStateOf(emptyList<DirectoryDevice>())
         private set
     var tailDevices by mutableStateOf(emptyList<TailDevice>())
@@ -106,8 +88,7 @@ internal class AccountDirectory(context: Context) {
     var busy by mutableStateOf(false)
 
     private fun savedState() = JSONObject().put("origin", origin).put("account", account).put("token", token)
-        .put("deviceCode", deviceCode).put("userCode", userCode).put("browserUrl", browserUrl)
-        .put("expires", expires).put("interval", interval).put("scope", scope)
+        .put("scope", scope)
 
     private fun persist(json: JSONObject = savedState()) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -140,70 +121,33 @@ internal class AccountDirectory(context: Context) {
         } finally { conn.disconnect() }
     }
 
-    suspend fun start(input: String) {
-        val base = accountOrigin(input)
-        val result = request(base, "account/device/start", JSONObject().put("scope", "$DIRECTORY_SCOPE $PROFILE_SCOPE"))
-        val url = verificationPage(base, result.getString("verification_uri"))
-        val code = result.getString("device_code")
-        val display = result.getString("user_code")
-        origin = base.toString()
-        browserUrl = url.toASCIIString()
-        userCode = display
-        expires = System.currentTimeMillis() + result.getLong("expires_in").coerceIn(1, 3600) * 1000
-        interval = result.optLong("interval", 5).coerceIn(1, 120)
-        deviceCode = code
-        notice = ""
-        persist()
-    }
-
-    suspend fun requestEmailLogin(email: String): EmailLoginChallenge {
-        check(token.isEmpty() && deviceCode.isEmpty())
-        val result = request(officialAccountOrigin, "account/login/email/request", JSONObject().put("email", email.trim()))
-        return EmailLoginChallenge.fromResponse(result.getString("challenge"), result.getLong("expires_in"), SystemClock.elapsedRealtime())
+    suspend fun requestEmailLogin(base: URI, email: String): EmailLoginChallenge {
+        check(token.isEmpty())
+        val result = request(base, "account/login/email/request", JSONObject().put("email", email.trim()))
+        return EmailLoginChallenge.fromResponse(base, result.getString("challenge"), result.getLong("expires_in"), SystemClock.elapsedRealtime())
     }
 
     suspend fun verifyEmailLogin(challenge: EmailLoginChallenge, code: String) {
-        check(token.isEmpty() && deviceCode.isEmpty())
+        check(token.isEmpty())
         if (challenge.isExpired(SystemClock.elapsedRealtime())) throw AccountError(400, "challenge_expired")
         val partial = JSONObject().put("challenge", challenge.value).put("code", code.trim())
-        val response = request(officialAccountOrigin, "account/login/email/verify", partial)
-        saveSession(officialAccountOrigin, response, requireEmailScope = true)
+        val response = request(challenge.origin, "account/login/email/verify", partial)
+        saveEmailSession(challenge.origin, response)
     }
 
-    suspend fun poll(code: String) {
-        val base = accountOrigin(origin)
-        val response = request(base, "account/device/token", JSONObject().put("device_code", code))
-        if (code != deviceCode) return
-        saveSession(base, response)
-    }
-
-    private fun saveSession(base: URI, response: JSONObject, requireEmailScope: Boolean = false) {
+    private fun saveEmailSession(base: URI, response: JSONObject) {
         val name = response.getString("account")
         val access = response.getString("access_token")
         check(name.isNotBlank() && access.isNotBlank()) { "账号服务返回了空会话" }
         check(response.optString("token_type", "Bearer").equals("Bearer", ignoreCase = true)) { "账号服务返回了未知会话类型" }
         val grant = response.optString("scope", DIRECTORY_SCOPE)
-        check(!requireEmailScope || hasEmailLoginScope(grant)) { "账号服务返回了无效的邮件登录权限" }
-        persist(savedState().put("origin", base.toString()).put("account", name).put("token", access).put("scope", grant)
-            .put("deviceCode", "").put("userCode", "").put("browserUrl", "").put("expires", 0))
+        check(hasEmailLoginScope(grant)) { "账号服务返回了无效的邮件登录权限" }
+        persist(savedState().put("origin", base.toString()).put("account", name).put("token", access).put("scope", grant))
         origin = base.toString()
         account = name
         scope = grant
-        resetDeviceChallenge()
         token = access
         notice = ""
-    }
-
-    private fun resetDeviceChallenge() {
-        deviceCode = ""
-        userCode = ""
-        browserUrl = ""
-        expires = 0
-    }
-
-    fun clearChallenge() {
-        resetDeviceChallenge()
-        persist()
     }
 
     suspend fun refresh() {
@@ -301,6 +245,6 @@ internal class AccountDirectory(context: Context) {
         devices = emptyList()
         tailDevices = emptyList()
         tailStatus = ""
-        clearChallenge()
+        persist()
     }
 }

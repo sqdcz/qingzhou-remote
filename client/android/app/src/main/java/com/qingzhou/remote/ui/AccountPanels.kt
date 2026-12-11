@@ -8,14 +8,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.qingzhou.remote.NodePlan
 import kotlinx.coroutines.CancellationException
 import androidx.lifecycle.repeatOnLifecycle
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -40,7 +37,6 @@ internal suspend fun AccountDirectory.perform(report: (String) -> Unit = { notic
             e is AccountError && e.revisionConflict -> "服务器节点配置已被其他客户端修改，本次上传未写入。请重新查看服务器配置后再确认。"
             e is AccountError && e.status == 403 -> "当前会话缺少此操作的权限，请重新登录授权。"
             e is AccountError && e.reason == "invalid_profile" -> "网关拒绝了此节点配置，请检查节点后重试。"
-            e is AccountError && e.reason == "slow_down" -> "请求过于频繁，请稍后重试。"
             e is AccountError -> e.message.orEmpty()
             else -> "无法完成操作，请检查网络和账号网关后重试。"
         })
@@ -55,69 +51,19 @@ internal fun DirectoryEffects(directory: AccountDirectory) {
             directory.perform { directory.refresh() }
         }
     }
-    LaunchedEffect(directory.deviceCode) {
-        val code = directory.deviceCode
-        if (code.isEmpty()) return@LaunchedEffect
-        var wait = directory.interval
-        while (directory.deviceCode == code) {
-            delay(wait * 1000)
-            if (System.currentTimeMillis() >= directory.expires) {
-                directory.clearChallenge(); directory.notice = "授权码已过期，请重新获取。"; break
-            }
-            try { directory.poll(code) }
-            catch (e: CancellationException) { throw e }
-            catch (e: AccountError) {
-                when {
-                    e.reason == "authorization_pending" -> directory.notice = ""
-                    e.reason == "session_limit" -> {
-                        directory.clearChallenge()
-                        directory.notice = "此账号的会话数已达上限，请在已登录的客户端撤销一个会话后重试。"
-                    }
-                    e.reason == "slow_down" || e.status == 429 -> wait = (wait + 5).coerceAtMost(120)
-                    e.reason == "access_denied" -> { directory.clearChallenge(); directory.notice = "你已在浏览器拒绝授权。" }
-                    e.status in 500..599 -> directory.notice = "暂时无法查询授权状态，将自动重试。"
-                    else -> { directory.clearChallenge(); directory.notice = "授权已失效，请重新获取授权码。" }
-                }
-            } catch (e: Exception) { directory.notice = "暂时无法查询授权状态，将自动重试。" }
-        }
-    }
+
 }
 
 @Composable
 internal fun AccountPanel(directory: AccountDirectory, plan: NodePlan, onApply: (NodePlan) -> Unit) {
-    val context = LocalContext.current
-    val clip = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
-    var origin by rememberSaveable { mutableStateOf(directory.origin) }
-    var officialLogin by remember { mutableStateOf(false) }
     DeviceCard("账号") {
         if (directory.token.isNotEmpty()) {
             Text(directory.account)
             Text(directory.origin, style = MaterialTheme.typography.bodySmall)
             TextButton(enabled = !directory.busy, onClick = { scope.launch { directory.perform { directory.logout() } } }) { Text("退出账号") }
-        } else if (directory.deviceCode.isNotEmpty()) {
-            Text("在浏览器中输入授权码。网关开放注册时，可在同一页面创建账号。")
-            Text(directory.userCode, style = MaterialTheme.typography.headlineSmall)
-            Button(onClick = {
-                clip.setText(AnnotatedString(directory.userCode))
-                try { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(directory.browserUrl)).addCategory(Intent.CATEGORY_BROWSABLE)) }
-                catch (e: android.content.ActivityNotFoundException) { directory.notice = "没有可用的浏览器。" }
-            }) { Text("复制授权码并打开浏览器") }
-            TextButton(onClick = { directory.clearChallenge(); directory.notice = "" }) { Text("取消授权") }
-        } else if (officialLogin) {
-            OfficialEmailLogin(directory, onBack = { officialLogin = false })
         } else {
-            OutlinedTextField(origin, { origin = it }, Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text("自托管账号网关") }, placeholder = { Text("https://gateway.example.org") })
-            Button(enabled = !directory.busy, onClick = {
-                directory.notice = ""
-                officialLogin = true
-            }) { Text("官方 HTTPS · 邮件登录") }
-            Text("在网关浏览器页面授权后，可查看账号设备。新版授权支持手动同步节点配置，并查看和撤销登录会话。远程连接仍需设备授权。", style = MaterialTheme.typography.bodyMedium)
-            Button(enabled = !directory.busy && origin.isNotBlank(), onClick = {
-                if (runCatching { accountOrigin(origin) }.isFailure) directory.notice = "请输入有效的 HTTPS 网关地址。"
-                else scope.launch { directory.perform { directory.start(origin) } }
-            }) { Text("获取授权码") }
+            AccountEmailLogin(directory)
         }
         if (directory.notice.isNotEmpty()) Text(directory.notice)
     }
@@ -138,7 +84,7 @@ internal fun AccountDevices(directory: AccountDirectory, openAccount: () -> Unit
     DeviceCard("账号设备") {
         if (directory.token.isEmpty()) {
             Text("登录后可查看此账号的设备。")
-            TextButton(onClick = openAccount) { Text(if (directory.deviceCode.isEmpty()) "接入账号" else "继续授权") }
+            TextButton(onClick = openAccount) { Text("接入账号") }
         } else {
             Text(directory.account, style = MaterialTheme.typography.bodySmall)
             if (directory.notice.isNotEmpty()) Text(directory.notice)

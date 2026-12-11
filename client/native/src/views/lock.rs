@@ -105,7 +105,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                         let pw = egui::TextEdit::singleline(&mut st.lock_pwd)
                             .id(egui::Id::new("lock-pwd-input"))
                             .password(true)
-                            .hint_text(if setup_mode { "设置密码（至少 4 位）" } else { "输入密码" })
+                            .hint_text(if setup_mode { format!("至少 {} 个字符", crate::store::MIN_FIXED_PASSWORD_CHARS) } else { "输入密码".into() })
                             .desired_width(f32::INFINITY)
                             .margin(Margin::symmetric(12, 10));
                         let r1 = ui.add(pw);
@@ -181,16 +181,16 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
 
     // —— 引导态：保存密码，保存后仍保持锁定，用户再用它解锁 ——
     if do_setup {
-        let p = st.lock_pwd.trim().to_string();
-        let c = st.lock_confirm.trim().to_string();
-        if p.len() < 4 {
-            st.lock_err = "密码至少 4 位".into();
-            crate::app::log_line("锁定引导：密码少于 4 位被拒");
+        let p = st.lock_pwd.trim();
+        let c = st.lock_confirm.trim();
+        if p.chars().count() < crate::store::MIN_FIXED_PASSWORD_CHARS {
+            st.lock_err = format!("密码至少 {} 个字符", crate::store::MIN_FIXED_PASSWORD_CHARS);
         } else if p != c {
             st.lock_err = "两次输入的密码不一致".into();
             crate::app::log_line("锁定引导：两次密码不一致被拒");
+        } else if crate::store::set_fixed_pwd(p).is_err() {
+            st.lock_err = "固定密码保存失败，请检查本地数据目录的写入权限".into();
         } else {
-            crate::store::set_fixed_pwd(&p);
             st.fixed_pwd_set = true;
             st.lock_pwd.clear();
             st.lock_confirm.clear();
@@ -205,16 +205,23 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
 
     // —— 解锁 ——
     if do_unlock {
-        if crate::store::check_fixed_pwd(&st.lock_pwd) {
-            st.locked = false;
-            st.lock_by_remote = false;
-            st.lock_pwd.clear();
-            st.lock_confirm.clear();
-            st.lock_err.clear();
-            st.toast("已解锁");
-            crate::store::audit("解除安全锁定", "");
-        } else {
-            st.lock_err = "密码不正确，请重试".into();
+        use crate::store::UnlockResult;
+        match crate::store::unlock_fixed_pwd(&st.lock_pwd) {
+            Err(_) => st.lock_err = "无法读取固定密码记录，请检查本地数据目录".into(),
+            Ok(UnlockResult::Invalid) => st.lock_err = "密码不正确，请重试".into(),
+            Ok(result) => {
+                st.locked = false;
+                st.lock_by_remote = false;
+                st.lock_pwd.clear();
+                st.lock_confirm.clear();
+                st.lock_err.clear();
+                st.toast(if matches!(result, UnlockResult::LegacyUpgradeFailed) {
+                    "已解锁，固定密码记录升级失败，请检查本地数据目录的写入权限"
+                } else {
+                    "已解锁"
+                });
+                crate::store::audit("解除安全锁定", "");
+            }
         }
     }
 

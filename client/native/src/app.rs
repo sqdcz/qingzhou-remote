@@ -581,8 +581,7 @@ struct Desktop {
     pub last_query: Option<Instant>,
     /// 上次拉用的时间，60 秒一次
     pub last_usage: Option<Instant>,
-    /// 本次是 `--tray` 启动，等托盘就绪后要静默隐藏
-    pub start_hidden: bool,
+    was_hosting: bool,
     /// 延迟到这一刻再判断能否隐藏（托盘线程注册图标需要一点时间）
     pub hide_at: Option<Instant>,
 }
@@ -600,6 +599,10 @@ impl App {
             let Some(desktop) = weak.upgrade() else { break };
             let mut desktop = desktop.lock().unwrap();
             let Desktop { st, net, .. } = &mut *desktop;
+            #[cfg(windows)]
+            if crate::tray::window_in_background() {
+                views::session::release_input(&ctx, st, net);
+            }
             if net.needs_session_tick(st) { net.tick(st, &ctx, false); }
         }).expect("启动会话维护线程");
         Self(desktop)
@@ -629,19 +632,56 @@ impl eframe::App for App {
 }
 
 impl Desktop {
-    /// 把主窗口叫出来：先显示、再取消最小化、再置顶抢焦点。
-    ///
-    /// 「点了显示主界面没反应」的根因是只发了 `Visible(true)`：
-    /// 窗口如果处于**最小化**状态，Visible 是空操作，用户看不出任何变化。
-    /// 必须先 `Minimized(false)`，再加上 `Focus` 与 `Raise`。
+    /// 恢复托盘或任务栏里的主窗口。
     fn show_main_window(&mut self, ctx: &egui::Context, from: &str) {
         self.hide_at = None;
-        self.start_hidden = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         // 叫窗口出来的时候不自动解锁：锁定是用户主动设的保护，不能被绕过。
         log_line(&format!("显示主界面（来源：{from}）"));
+    }
+
+    #[cfg(windows)]
+    fn suspend_on_close(&mut self, ctx: &egui::Context, tray_ready: bool) -> bool {
+        let can_hide = self.st.minimize_to_tray && tray_ready;
+        let session_running = self.net.active.is_some()
+            || self.st.incoming.is_some()
+            || self.st.host_wait.is_some()
+            || matches!(self.st.phase, Some(ConnectPhase::Connecting { .. }));
+        if !can_hide && !session_running {
+            return false;
+        }
+
+        self.hide_at = None;
+        views::session::release_input(ctx, &self.st, &self.net);
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        ctx.send_viewport_cmd(if can_hide {
+            egui::ViewportCommand::Visible(false)
+        } else {
+            egui::ViewportCommand::Minimized(true)
+        });
+        true
+    }
+
+    fn update_hosting_window(&mut self, _ctx: &egui::Context, hosting: bool) {
+        if hosting && !self.was_hosting {
+            // 实际移走窗口，避免它在远端画面中不可见却仍挡住鼠标。
+            #[cfg(windows)]
+            _ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            if self.st.lock_on_remote && !self.st.locked && self.st.fixed_pwd_set {
+                self.st.locked = true;
+                self.st.lock_by_remote = true;
+                crate::store::audit("安全锁定", "远程协助期间自动锁定");
+            }
+        } else if !hosting && self.st.lock_by_remote {
+            self.st.lock_by_remote = false;
+            self.st.locked = false;
+            self.st.lock_pwd.clear();
+            self.st.lock_err.clear();
+            log_line("远程协助结束：自动解除锁定");
+        }
+        self.was_hosting = hosting;
     }
 
     /// 统一退出：落审计，然后结束进程。
@@ -699,7 +739,7 @@ impl Desktop {
             net,
             last_query: None,
             last_usage: None,
-            start_hidden: START_HIDDEN.load(std::sync::atomic::Ordering::Relaxed),
+            was_hosting: false,
             hide_at: if START_HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
                 Some(Instant::now() + std::time::Duration::from_millis(1500))
             } else {
@@ -721,22 +761,12 @@ impl Desktop {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 关闭按钮：默认真退出。
-        // 只有用户主动在设置里开了「关闭时最小化到托盘」，且托盘确实创建成功、
-        // 窗口也确实能被重新叫出来，才隐藏窗口。
-        // 托盘没就绪时一律真退出——绝不把用户困在看不见的后台进程里。
         if ctx.input(|i| i.viewport().close_requested()) {
-            let can_hide = cfg!(target_os = "windows")
-                && self.st.minimize_to_tray
-                && crate::tray::is_ready();
-            if can_hide {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                log_line("关闭窗口：已隐藏到托盘");
-            } else {
-                log_line("关闭窗口：真退出");
-                self.exit("关闭窗口");
+            #[cfg(windows)]
+            if self.suspend_on_close(ctx, crate::tray::is_ready()) {
+                return;
             }
+            self.exit("关闭窗口");
         }
 
         self.st.tailscale.poll(ctx);
@@ -801,7 +831,6 @@ impl Desktop {
         if let Some(at) = self.hide_at {
             if Instant::now() >= at {
                 self.hide_at = None;
-                self.start_hidden = false;
                 if crate::tray::is_ready() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     log_line("开机自启：已静默进入托盘");
@@ -871,23 +900,6 @@ impl Desktop {
             }
         }
 
-        // 远程协助期间自动锁定 / 协助结束自动解锁
-        if self.st.lock_on_remote {
-            let has_session = self.st.session.is_some();
-            if has_session && !self.st.locked && self.st.fixed_pwd_set {
-                self.st.locked = true;
-                self.st.lock_by_remote = true;
-                crate::store::audit("安全锁定", "远程协助期间自动锁定");
-            } else if !has_session && self.st.lock_by_remote {
-                self.st.lock_by_remote = false;
-                if self.st.locked {
-                    self.st.locked = false;
-                    self.st.lock_pwd.clear();
-                    self.st.lock_err.clear();
-                    log_line("远程协助结束：自动解除锁定");
-                }
-            }
-        }
         if !self.lock_start_checked && self.first_frame {
             self.lock_start_checked = true;
         }
@@ -980,6 +992,8 @@ impl Desktop {
 
         // 网络状态机：收事件、推进连接流程、刷新画面纹理
         self.net.tick(&mut self.st, ctx, true);
+        let hosting = matches!(self.net.active, Some(crate::net_task::Active::Hosting { .. }));
+        self.update_hosting_window(ctx, hosting);
         if self.st.status.online {
             self.st.status.rtt = self.net.signal_rtt();
         }
@@ -995,11 +1009,16 @@ impl Desktop {
         let st = &mut self.st;
 
         // 安全锁定时不渲染任何底层内容，杜绝交互穿透
-        if !st.is_locked() {
+        if st.is_locked() {
+            views::session::release_input(ctx, st, &self.net);
+        } else {
             if st.session.is_some() {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    titlebar(ui, st);
-                    views::session::show(ui, st, &mut self.net);
+                    if titlebar(ui, st) {
+                        views::session::release_input(ctx, st, &self.net);
+                    } else {
+                        views::session::show(ui, st, &mut self.net);
+                    }
                 });
             } else if st.phase.is_some() {
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.bg)).show(ctx, |ui| {
@@ -1076,6 +1095,51 @@ fn main_shell(ctx: &egui::Context, st: &mut State, pal: &Palette) {
         });
 }
 
+#[cfg(all(test, windows))]
+mod window_lifecycle_tests {
+    use super::*;
+    use egui::ViewportCommand;
+
+    fn window_commands(ctx: &egui::Context, mut operation: impl FnMut(&egui::Context)) -> Vec<ViewportCommand> {
+        let mut output = ctx.run(egui::RawInput::default(), |ctx| operation(ctx));
+        output.viewport_output.remove(&egui::ViewportId::ROOT).unwrap().commands
+    }
+
+    #[test]
+    fn closing_preserves_connection_with_or_without_a_tray() {
+        let ctx = egui::Context::default();
+        let mut desktop = Desktop::with_state(State::default(), None, crate::net_task::NetTask::new());
+        desktop.st.minimize_to_tray = false;
+        assert!(!desktop.suspend_on_close(&ctx, true));
+        desktop.st.phase = Some(ConnectPhase::Connecting {
+            peer: "隔离会话".into(), stage: "等待回环".into(), started: Instant::now(),
+        });
+        desktop.st.minimize_to_tray = true;
+        for (tray_ready, command) in [(false, ViewportCommand::Minimized(true)), (true, ViewportCommand::Visible(false))] {
+            let commands = window_commands(&ctx, |ctx| assert!(desktop.suspend_on_close(ctx, tray_ready)));
+            assert_eq!(commands, [ViewportCommand::CancelClose, command]);
+            assert!(matches!(desktop.st.phase, Some(ConnectPhase::Connecting { .. })));
+        }
+        let commands = window_commands(&ctx, |ctx| desktop.show_main_window(ctx, "隔离测试"));
+        assert_eq!(commands, [ViewportCommand::Visible(true), ViewportCommand::Minimized(false), ViewportCommand::Focus]);
+    }
+
+    #[test]
+    fn hosting_minimizes_once_and_does_not_lock_the_controller() {
+        let ctx = egui::Context::default();
+        let state = State { lock_on_remote: true, fixed_pwd_set: true, locked: false, ..State::default() };
+        let mut desktop = Desktop::with_state(state, None, crate::net_task::NetTask::new());
+        assert!(window_commands(&ctx, |ctx| desktop.update_hosting_window(ctx, false)).is_empty());
+        assert!(!desktop.st.locked);
+        assert_eq!(window_commands(&ctx, |ctx| desktop.update_hosting_window(ctx, true)), [ViewportCommand::Minimized(true)]);
+        assert!(desktop.st.lock_by_remote && desktop.st.locked);
+        window_commands(&ctx, |ctx| desktop.show_main_window(ctx, "隔离测试"));
+        assert!(window_commands(&ctx, |ctx| desktop.update_hosting_window(ctx, true)).is_empty());
+        window_commands(&ctx, |ctx| desktop.update_hosting_window(ctx, false));
+        assert!(!desktop.st.locked && !desktop.st.lock_by_remote);
+    }
+}
+
 #[cfg(test)]
 mod responsive_shell_tests {
     use super::*;
@@ -1131,7 +1195,7 @@ mod responsive_shell_tests {
     }
 }
 
-fn titlebar(ui: &mut Ui, st: &mut State) {
+fn titlebar(ui: &mut Ui, st: &mut State) -> bool {
     let pal = st.pal();
     let full_w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(full_w, TITLEBAR_H), Sense::click_and_drag());
@@ -1193,6 +1257,7 @@ fn titlebar(ui: &mut Ui, st: &mut State) {
     if hits[2] {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
     }
+    hits[0] || hits[2]
 }
 
 /// 标题栏上的一个方形按钮

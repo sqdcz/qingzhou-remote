@@ -2,8 +2,13 @@
 mod bundle;
 mod probe;
 
-use crate::{theme::Palette, widgets::card_ret};
-use egui::{Id, Margin, Ui};
+use crate::{
+    theme::Palette,
+    widgets::{button, card_ret, segmented_w, switch, BtnKind},
+};
+use egui::{vec2, Id, Margin, Ui};
+
+use super::link_button;
 use std::{
     path::{Component, Path, PathBuf, Prefix},
     sync::{Arc, OnceLock},
@@ -62,18 +67,12 @@ impl Panel {
         self.probe = Some(background(ui.ctx(), move || Ok(probe::inspect(&directory))));
     }
 
-    fn controls(&mut self, ui: &mut Ui, just_enabled: bool) {
-        let mut source_changed = false;
-        ui.add_enabled_ui(self.engine.is_none(), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                source_changed |= ui
-                    .selectable_value(&mut self.bundled, false, "使用已有安装")
-                    .changed();
-                source_changed |= ui
-                    .selectable_value(&mut self.bundled, true, "使用组合包引擎")
-                    .changed();
-            });
-        });
+    fn controls(&mut self, ui: &mut Ui, pal: &Palette, just_enabled: bool) {
+        let mut source = usize::from(self.bundled);
+        let source_changed = ui.add_enabled_ui(self.engine.is_none(), |ui| {
+            segmented_w(ui, pal, &["使用已有安装", "使用组合包引擎"], &mut source, 110.0)
+        }).inner;
+        self.bundled = source == 1;
         if source_changed {
             self.probe = None;
             self.refresh_until = None;
@@ -91,7 +90,10 @@ impl Panel {
             }
         } else {
             ui.label("Sunshine 安装目录");
-            if ui.text_edit_singleline(&mut self.directory).changed() {
+            let edit_width = (ui.available_width() - 20.0).max(0.0);
+            if ui.add(egui::TextEdit::singleline(&mut self.directory)
+                .desired_width(edit_width)
+                .margin(Margin::symmetric(10, 8))).changed() {
                 self.probe = None;
             }
             PathBuf::from(self.directory.trim())
@@ -101,20 +103,17 @@ impl Panel {
         }
         let busy = self.probe.as_ref().is_some_and(|job| job.get().is_none());
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    local_directory(&directory) && !busy,
-                    egui::Button::new("检测本机状态"),
-                )
-                .clicked()
-            {
+            let check = ui.add_enabled_ui(local_directory(&directory) && !busy, |ui| {
+                button(ui, pal, "检测本机状态", BtnKind::Primary, vec2(114.0, 32.0)).clicked()
+            });
+            if check.inner {
                 self.check(ui, &directory);
             }
-            ui.hyperlink_to("获取官方 Windows 安装包", RELEASES);
-            ui.hyperlink_to("安装与启动指南", GUIDE);
+            link_button(ui, pal, "获取官方 Windows 安装包", RELEASES, BtnKind::Ghost, 184.0);
+            link_button(ui, pal, "安装与启动指南", GUIDE, BtnKind::Ghost, 128.0);
         });
         if self.bundled {
-            self.engine_controls(ui, &directory);
+            self.engine_controls(ui, pal, &directory);
         }
         let Some(result) = &self.probe else {
             return;
@@ -153,14 +152,14 @@ impl Panel {
             }
             let base = format!("https://localhost:{}", port + 1);
             ui.horizontal_wrapped(|ui| {
-                ui.hyperlink_to("打开本机 Sunshine 配置", &base);
-                ui.hyperlink_to("输入 Moonlight 配对 PIN", format!("{base}/pin"));
+                link_button(ui, pal, "打开本机 Sunshine 配置", &base, BtnKind::Ghost, 172.0);
+                link_button(ui, pal, "输入 Moonlight 配对 PIN", format!("{base}/pin"), BtnKind::Ghost, 176.0);
             });
             ui.label("首次使用请在 Sunshine 设置管理员账号。确认对方设备后，再输入其 Moonlight 显示的 PIN。");
         }
     }
 
-    fn engine_controls(&mut self, ui: &mut Ui, directory: &Path) {
+    fn engine_controls(&mut self, ui: &mut Ui, pal: &Palette, directory: &Path) {
         let Some(job) = &self.engine else {
             let ready = self
                 .probe
@@ -173,10 +172,10 @@ impl Panel {
             ui.label(
                 "组合包以当前用户运行。配对、日志和配置保存在引擎目录，请解压到自己可写的位置。",
             );
-            if ui
-                .add_enabled(ready, egui::Button::new("启动组合包 Sunshine"))
-                .clicked()
-            {
+            let start = ui.add_enabled_ui(ready, |ui| {
+                button(ui, pal, "启动组合包 Sunshine", BtnKind::Primary, vec2(154.0, 32.0)).clicked()
+            });
+            if start.inner {
                 self.engine = Some(background(ui.ctx(), bundle::start));
                 self.refresh_until = Some(Instant::now() + Duration::from_secs(20));
             }
@@ -208,14 +207,8 @@ impl Panel {
                 }
             },
         };
-        if ui
-            .button(if running {
-                "停止本次启动的 Sunshine"
-            } else {
-                "返回引擎选择"
-            })
-            .clicked()
-        {
+        let label = if running { "停止本次启动的 Sunshine" } else { "返回引擎选择" };
+        if button(ui, pal, label, BtnKind::Ghost, vec2(180.0, 32.0)).clicked() {
             self.engine = None;
             self.refresh_until = None;
             self.probe = None;
@@ -248,9 +241,10 @@ pub(super) fn show(ui: &mut Ui, pal: &Palette) {
     let id = Id::new("sunshine-host-settings");
     let mut panel = ui.data(|d| d.get_temp::<Panel>(id)).unwrap_or_default();
     card_ret(ui, pal, Margin::same(16), |ui| {
-        let changed = ui
-            .checkbox(&mut panel.enabled, "本次启用 Sunshine 被控设置")
-            .changed();
+        let changed = ui.horizontal_wrapped(|ui| {
+            ui.label("本次启用 Sunshine 被控设置");
+            switch(ui, pal, &mut panel.enabled).changed()
+        }).inner;
         if changed {
             panel.engine = None;
             panel.probe = None;
@@ -259,7 +253,7 @@ pub(super) fn show(ui: &mut Ui, pal: &Palette) {
         }
         if panel.enabled {
             ui.label("Sunshine 独立管理配对和访问权限。关闭此入口会结束轻舟启动的组合包进程。系统安装由 Windows 服务管理。");
-            panel.controls(ui, changed);
+            panel.controls(ui, pal, changed);
         }
     });
     ui.data_mut(|d| d.insert_temp(id, panel));

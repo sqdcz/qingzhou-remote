@@ -24,6 +24,7 @@ use crate::net::session::{Host, Viewer};
 use crate::net::signal::SignalEvent;
 use crate::net::signal_pool::SignalClient;
 use crate::net::transport::{self, Conn};
+use crate::store::FixedPassword;
 
 pub const CONSENT_TIMEOUT: Duration = Duration::from_secs(180);
 // Leave time for the Answer before the signal service expires the route at 120s.
@@ -80,10 +81,16 @@ impl HostGrant {
     }
 }
 
+struct PendingSignalAuth {
+    session: SessionId,
+    result: std::sync::mpsc::Receiver<(Incoming, Option<FixedPassword>)>,
+}
+
 pub struct NetTask {
     lan_consent: Option<(Conn, u8)>,
     lan_attempts: AuthAttempts<IpAddr>,
     signal_auth_attempts: AuthAttempts<String>,
+    pending_signal_auth: Option<PendingSignalAuth>,
     lan_auth_started: Option<Arc<AtomicBool>>,
     lan_approved_at: Option<Instant>,
     paired_key: Option<[u8; 32]>,
@@ -256,6 +263,7 @@ impl NetTask {
             lan_consent: None,
             lan_attempts: AuthAttempts(VecDeque::new()),
             signal_auth_attempts: AuthAttempts(VecDeque::new()),
+            pending_signal_auth: None,
             lan_auth_started: None,
             lan_approved_at: None,
             paired_key: None,
@@ -533,6 +541,7 @@ impl NetTask {
                 st.status.err.clear();
                 st.status.checking_until = None;
                 self.fail_count = 0;
+                self.pending_signal_auth = None;
                 self.signal = Some(c);
             }
             Err(e) => {
@@ -557,6 +566,7 @@ impl NetTask {
             self.connection_failed(st, "节点配置已变更，请重新连接".into());
         }
         self.signal_attempt = None;
+        self.pending_signal_auth = None;
         if let Some(old) = self.signal.take() {
             old.close();
         }
@@ -733,6 +743,7 @@ impl NetTask {
                     st.status.online = false;
                     st.status.err = reason.clone();
                     self.signal = None;
+                    self.pending_signal_auth = None;
                     // 断线后必须排重试，否则界面会永远停在「未连接」，
                     // 用户只能手动点刷新——这正是「放着不动就再也不连了」的原因。
                     self.schedule_retry(st);
@@ -743,27 +754,76 @@ impl NetTask {
                 }
             }
         }
+        if let Some(answer) = self.finish_signal_auth(st, ctx) {
+            if let Some(sig) = &self.signal { sig.send(Msg::Answer(answer)); }
+        }
+    }
+
+    fn signal_offer_busy(&self, st: &State) -> bool {
+        self.active.is_some() || self.host_hs_rx.is_some() || st.incoming.is_some() || st.host_wait.is_some()
+            || matches!(st.phase, Some(ConnectPhase::Connecting { .. }))
+    }
+
+    fn signal_denied(session: SessionId, reason: &str) -> Answer {
+        Answer { session, accept: false, reason: reason.into(), pwd_ok: false }
     }
 
     fn receive_signal_offer(&mut self, st: &mut State, inc: Incoming, ctx: &egui::Context) -> Option<Answer> {
-        let busy = self.active.is_some() || self.host_hs_rx.is_some() || st.incoming.is_some() || st.host_wait.is_some()
-            || matches!(st.phase, Some(ConnectPhase::Connecting { .. }));
-        let denial = if busy {
-            Some("设备正在使用中")
-        } else if !self.signal_auth_attempts.allow(inc.from.clone(), Instant::now()) {
-            Some("密码尝试过多，请稍后重试")
-        } else if !pwd_matches(st, &inc.pwd) {
-            Some("密码不正确")
-        } else {
-            None
-        };
-        if let Some(reason) = denial {
-            return Some(Answer { session: inc.session, accept: false, reason: reason.into(), pwd_ok: false });
+        let session = inc.session;
+        if self.signal_offer_busy(st) {
+            return Some(Self::signal_denied(session, "设备正在使用中"));
+        }
+        if !self.signal_auth_attempts.allow(inc.from.clone(), Instant::now()) {
+            return Some(Self::signal_denied(session, "密码尝试过多，请稍后重试"));
+        }
+        if temporary_matches(st, &inc.pwd) {
+            rotate_temporary(st);
+            self.present_signal_offer(st, inc, ctx);
+            return None;
+        }
+        if !st.fixed_pwd_set || inc.pwd.trim().is_empty() {
+            return Some(Self::signal_denied(session, "密码不正确"));
+        }
+        if self.pending_signal_auth.is_some() {
+            return Some(Self::signal_denied(session, "密码正在校验，请稍后重试"));
         }
 
+        // The legacy signal has already delivered the plaintext. Verify a fixed password off the UI thread.
+        let (tx, result) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let worker = std::thread::Builder::new().name("qz-signal-auth".into()).spawn(move || {
+            let verified = FixedPassword::load().ok().flatten().filter(|record| record.matches(&inc.pwd));
+            let _ = tx.send((inc, verified));
+            ctx.request_repaint();
+        });
+        if worker.is_err() {
+            return Some(Self::signal_denied(session, "暂时无法校验密码，请稍后重试"));
+        }
+        self.pending_signal_auth = Some(PendingSignalAuth { session, result });
+        None
+    }
+
+    fn finish_signal_auth(&mut self, st: &mut State, ctx: &egui::Context) -> Option<Answer> {
+        let pending = self.pending_signal_auth.as_ref()?;
+        let result = pending.result.try_recv();
+        if matches!(&result, Err(std::sync::mpsc::TryRecvError::Empty)) { return None; }
+        let session = pending.session;
+        self.pending_signal_auth = None;
+        let Ok((inc, Some(record))) = result else { return Some(Self::signal_denied(session, "密码不正确")) };
+        if self.signal_offer_busy(st) {
+            return Some(Self::signal_denied(session, "设备正在使用中"));
+        }
+        // A local change or removal while PBKDF2 ran invalidates this result.
+        if FixedPassword::load().ok().flatten().as_ref() != Some(&record) {
+            return Some(Self::signal_denied(session, "密码不正确"));
+        }
+        self.present_signal_offer(st, inc, ctx);
+        None
+    }
+
+    fn present_signal_offer(&mut self, st: &mut State, inc: Incoming, ctx: &egui::Context) {
         crate::app::log_line(&format!("{} 请求连接本机", inc.from_name));
         crate::store::audit("收到连接请求", &format!("{} ({})", inc.from_name, inc.from));
-        if temporary_matches(st, &inc.pwd) { rotate_temporary(st); }
         st.host_grant = None;
         self.clear_host_offer();
         self.host_session = Some(inc.session);
@@ -788,7 +848,6 @@ impl NetTask {
         #[cfg(windows)]
         crate::tray::show_consent_request();
         ctx.request_repaint();
-        None
     }
 
     /* ---------------- 被控端：等直连 ---------------- */
@@ -974,9 +1033,6 @@ impl NetTask {
             if codec == qzoj_proto::CODEC_H264 { "H.264" } else { "JPEG" }
         ));
         crate::store::audit("开始共享屏幕", &format!("{} ({})", peer_name, peer_id));
-        // 共享期间必须把本程序窗口从采集里摘掉。界面这时会切成黑底的
-        // 「正在共享」面板，不摘掉的话主控端看到的就是这块黑面板（真机实测如此）。
-        crate::platform::exclude_self_from_capture(true);
         // 端到端加密已经在数据通道握手（session::handshake_host）里开好了：
         // 握手要通过密码摘要校验，密钥只能在那之后启用，这里不再重复设置。
         let host = Host::start(conn, 1, codec, stop.clone(), permissions);
@@ -1130,8 +1186,6 @@ impl NetTask {
         if let Some(msg) = end_reason {
             let was_hosting = matches!(self.active, Some(Active::Hosting { .. }));
             let lan_first_frame_failed = !was_hosting && self.connect_lan && st.session.as_ref().is_some_and(|s| s.frames == 0);
-            // 会话结束，恢复"自己能被抓"的状态（否则截图/录屏里永远少这个窗口）
-            crate::platform::exclude_self_from_capture(false);
             crate::file_transfer::clear_current_outbox();
             if let Some(Active::Hosting { host, .. }) = self.active.as_ref() { host.shutdown(); }
             self.active = None;
@@ -1194,7 +1248,11 @@ impl NetTask {
             self.connection_failed(st, reason);
             return;
         }
-        if profile.as_ref().ok() != self.registered_profile.as_ref() { self.signal = None; self.signal_attempt = None; }
+        if profile.as_ref().ok() != self.registered_profile.as_ref() {
+            self.signal = None;
+            self.signal_attempt = None;
+            self.pending_signal_auth = None;
+        }
         let route = self.signal.is_none();
         let session_id = new_session_id();
         st.phase = Some(ConnectPhase::Connecting {
@@ -1970,7 +2028,6 @@ impl NetTask {
                 // 断开要连会话标志一起停：stop() 本身只收终端与转发
                 host.shutdown();
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                crate::platform::exclude_self_from_capture(false);
             }
             None => {}
         }
@@ -2347,7 +2404,7 @@ mod permission_tests {
     fn loopback_lan_both_codes_require_approval_before_permissions_and_first_frame() {
         if !isolated_test("net_task::permission_tests::loopback_lan_both_codes_require_approval_before_permissions_and_first_frame") { return; }
         let ctx = egui::Context::default();
-        crate::store::set_fixed_pwd("fixed234");
+        crate::store::set_fixed_pwd("fixed234").unwrap();
         for short in [false, true] {
             let mut host = NetTask::new();
             let mut viewer = NetTask::new();
@@ -2410,7 +2467,7 @@ mod permission_tests {
     fn loopback_signal_fixed_then_one_time_use_the_normal_manual_gate() {
         if !isolated_test("net_task::permission_tests::loopback_signal_fixed_then_one_time_use_the_normal_manual_gate") { return; }
         let ctx = egui::Context::default();
-        crate::store::set_fixed_pwd("a custom fixed password");
+        crate::store::set_fixed_pwd("a custom fixed password").unwrap();
         let seed = [2; 32];
         let proof = qzoj_proto::crypto::sign_device_challenge(&seed, &[3; 32]);
         let pinned = qzoj_proto::crypto::verified_device_key(&[3; 32], proof).unwrap();
@@ -2426,9 +2483,19 @@ mod permission_tests {
             let original_pwd = st.pwd.clone();
             let incoming = |pwd| Incoming { session, from: from.into(), from_name: "loopback".into(),
                 from_platform: Platform::Windows, ask_confirm: false, peer_public: None, pwd };
-            assert_eq!(host.receive_signal_offer(&mut st, incoming("wrong".into()), &ctx).unwrap().reason, "密码不正确");
+            assert!(host.receive_signal_offer(&mut st, incoming("wrong".into()), &ctx).is_none());
+            let mut denial = None;
+            spin_until(|| {
+                denial = host.finish_signal_auth(&mut st, &ctx);
+                denial.is_some()
+            });
+            assert!(!denial.unwrap().pwd_ok);
             assert!(st.incoming.is_none());
             assert!(host.receive_signal_offer(&mut st, incoming(password.clone()), &ctx).is_none());
+            spin_until(|| {
+                assert!(host.finish_signal_auth(&mut st, &ctx).is_none());
+                st.incoming.is_some()
+            });
             assert!(st.incoming.is_some() && st.answer_now.is_none() && st.host_grant.is_none());
             assert_eq!(st.pwd == original_pwd, fixed);
             st.incoming_permissions.clipboard = true;
@@ -2589,18 +2656,6 @@ pub(crate) fn lan_code(offered: &str) -> Option<String> {
 fn temporary_matches(st: &State, offered: &str) -> bool {
     st.temporary_issued.elapsed() < TEMPORARY_TTL && !offered.trim().is_empty()
         && (offered.trim().eq_ignore_ascii_case(&st.pwd) || offered.trim().eq_ignore_ascii_case(&st.quick_code))
-}
-
-fn pwd_matches(st: &State, offered: &str) -> bool {
-    let o = offered.trim();
-    if o.is_empty() {
-        return false;
-    }
-    if temporary_matches(st, o) {
-        return true;
-    }
-    // 固定密码只存哈希在硬盘，校验时走 store，不把明文留在界面状态里
-    crate::store::check_fixed_pwd(o)
 }
 
 /// 界面上点了「接受 / 拒绝」。这里只记下意图，

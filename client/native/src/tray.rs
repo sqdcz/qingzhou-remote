@@ -65,6 +65,15 @@ pub fn attach_window(cc: &eframe::CreationContext<'_>) {
 }
 
 #[cfg(windows)]
+pub fn window_in_background() -> bool {
+    MAIN_WINDOW.get().is_some_and(|&handle| unsafe {
+        let hwnd = handle as win::HWND;
+        win::IsWindowVisible(hwnd) == 0 || win::IsIconic(hwnd) != 0
+            || win::GetForegroundWindow() != hwnd
+    })
+}
+
+#[cfg(windows)]
 pub fn show_consent_request() {
     ACTIVATE.store(true, Ordering::Release);
     wake();
@@ -279,6 +288,8 @@ mod win {
         ) -> i32;
         pub fn GetCursorPos(pt: *mut POINT) -> i32;
         pub fn SetForegroundWindow(hwnd: HWND) -> i32;
+        pub fn GetForegroundWindow() -> HWND;
+        pub fn IsWindowVisible(hwnd: HWND) -> i32;
         pub fn IsIconic(hwnd: HWND) -> i32;
         pub fn ShowWindowAsync(hwnd: HWND, command: i32) -> i32;
 
@@ -825,7 +836,6 @@ mod tests {
         use super::{win::*, *};
         use std::{ptr, time::{Duration, Instant}};
         extern "system" {
-            fn IsWindowVisible(hwnd: HWND) -> i32;
             fn PeekMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32, remove: u32) -> i32;
             fn ShowWindow(hwnd: HWND, command: i32) -> i32;
             fn FindWindowExW(parent: HWND, after: HWND, class: *const u16, title: *const u16) -> HWND;

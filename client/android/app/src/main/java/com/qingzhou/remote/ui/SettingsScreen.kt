@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -11,6 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -40,7 +42,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DragHandle
 
-private const val WEBSITE = "http://120.220.76.234:81/"
+private const val WEBSITE = "https://xn--eprp19h.xn--0iv.gay/"
 private fun openPage(context: Context, url: String) {
     runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
         .onFailure { Toast.makeText(context, "没有可用的浏览器", Toast.LENGTH_SHORT).show() }
@@ -49,13 +51,29 @@ private fun openPage(context: Context, url: String) {
 @Composable
 internal fun SettingsScreen(directory: AccountDirectory, prefs: Prefs, plan: NodePlan, activeServer: String, onClose: () -> Unit,
                             onApply: (NodePlan) -> Unit, invitation: String?, clearInvitation: () -> Unit) {
+    var showAbout by rememberSaveable { mutableStateOf(false) }
+    val pageState = rememberSaveableStateHolder()
+    BackHandler(enabled = showAbout) { showAbout = false }
+    if (showAbout) {
+        pageState.SaveableStateProvider("about") {
+            AboutScreen(onBack = { showAbout = false })
+        }
+    } else {
+        pageState.SaveableStateProvider("settings") {
+            SettingsHome(directory, prefs, plan, activeServer, onClose, onApply, invitation, clearInvitation,
+                onAbout = { showAbout = true })
+        }
+    }
+}
+
+@Composable
+private fun SettingsHome(directory: AccountDirectory, prefs: Prefs, plan: NodePlan, activeServer: String, onClose: () -> Unit,
+                         onApply: (NodePlan) -> Unit, invitation: String?, clearInvitation: () -> Unit, onAbout: () -> Unit) {
     val context = LocalContext.current
     var autostart by remember { mutableStateOf(prefs.autostart) }
     var methods by remember { mutableStateOf(prefs.methodOrder) }
     var expanded by remember { mutableStateOf(prefs.expandedMethods) }
     val drag = remember { OrderDrag() }
-    val version = remember { context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty() }
-    val debug = context.packageName.endsWith(".debug")
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -89,7 +107,7 @@ internal fun SettingsScreen(directory: AccountDirectory, prefs: Prefs, plan: Nod
                     "tailscale" -> TailnetPanel(prefs, plan)
                     "osmium", "crossdesk" -> {
                         val provider = if (method == "osmium") WebProvider.OSMIUM else WebProvider.CROSSDESK
-                        TextButton(onClick = { ProviderActivity.open(context, provider) }) { Text("选择节点并连接") }
+                        Button(onClick = { ProviderActivity.open(context, provider) }) { Text("选择节点并连接") }
                     }
                     else -> RustDeskPanel()
                 }
@@ -103,28 +121,53 @@ internal fun SettingsScreen(directory: AccountDirectory, prefs: Prefs, plan: Nod
                 autostart = enabled
             })
         } }
-        Card { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("关于轻舟远程", style = MaterialTheme.typography.titleMedium)
-            Text("版本 $version" + if (debug) " · 调试版" else "", style = MaterialTheme.typography.bodyMedium)
-            TextButton(onClick = { openPage(context, WEBSITE + "?installed=" + Uri.encode(version) + "#updates") }) {
-                Text(if (debug) "查看官方正式版" else "检查软件更新")
+        OutlinedButton(onClick = onAbout, modifier = Modifier.fillMaxWidth()) {
+            Text("关于轻舟远程")
+        }
+    }
+}
+
+@Composable
+private fun AboutScreen(onBack: () -> Unit) {
+    val context = LocalContext.current
+    val version = remember { context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty() }
+    val debug = context.packageName.endsWith(".debug")
+    var showDonation by rememberSaveable { mutableStateOf(false) }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        TextButton(onClick = onBack) { Text("返回设置") }
+        Text("关于轻舟远程", style = MaterialTheme.typography.headlineSmall)
+        Card {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("当前版本 $version" + if (debug) " · 调试版" else "", style = MaterialTheme.typography.bodyMedium)
+                Button(
+                    onClick = { openPage(context, WEBSITE + "?installed=" + Uri.encode(version) + "#updates") },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("检查软件更新") }
+                OutlinedButton(onClick = { openPage(context, WEBSITE) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("访问官网")
+                }
+                OutlinedButton(
+                    onClick = { openPage(context, "https://github.com/sqdcz/qingzhou-remote") },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("GitHub 仓库") }
+                OutlinedButton(
+                    onClick = { openPage(context, "https://space.bilibili.com/1219488529") },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("哔哩哔哩") }
+                OutlinedButton(onClick = { showDonation = !showDonation }, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (showDonation) "收起捐赠二维码" else "自愿捐赠")
+                }
+                if (showDonation) {
+                    Text("你可以自愿扫码支持轻舟的开发与维护。")
+                    Image(
+                        painter = painterResource(R.drawable.donation),
+                        contentDescription = "自愿捐赠收款二维码",
+                        modifier = Modifier.align(Alignment.CenterHorizontally).sizeIn(maxWidth = 300.dp, maxHeight = 300.dp)
+                    )
+                }
             }
-            var showDonation by rememberSaveable { mutableStateOf(false) }
-            TextButton(onClick = { showDonation = !showDonation }) {
-                Text(if (showDonation) "收起捐赠二维码" else "自愿捐赠")
-            }
-            if (showDonation) {
-                Text("你可以自愿扫码支持轻舟的开发与维护。")
-                Image(
-                    painter = painterResource(R.drawable.donation),
-                    contentDescription = "自愿捐赠收款二维码",
-                    modifier = Modifier.align(Alignment.CenterHorizontally).sizeIn(maxWidth = 300.dp, maxHeight = 300.dp)
-                )
-            }
-            TextButton(onClick = { openPage(context, WEBSITE) }) { Text("轻舟官网 ↗") }
-            TextButton(onClick = { openPage(context, "https://github.com/sqdcz/qingzhou-remote") }) { Text("GitHub 源码 ↗") }
-            TextButton(onClick = { openPage(context, "https://space.bilibili.com/1219488529") }) { Text("B 站主页 ↗") }
-        } }
+        }
     }
 }
 
@@ -220,7 +263,7 @@ private fun NodeEditor(plan: NodePlan, activeServer: String, onApply: (NodePlan)
     val endpoint = serverEndpoint(address)
     val drag = remember { OrderDrag() }
     Text(if (activeServer.isBlank()) "尚未连上节点" else "已连接 · $activeServer", style = MaterialTheme.typography.bodySmall)
-    TextButton(onClick = { onApply(Prefs.officialPlan()) }) { Text("恢复官方服务器") }
+    OutlinedButton(onClick = { onApply(Prefs.officialPlan()) }) { Text("恢复官方服务器") }
     val canSelectMore = plan.selected.size < 16
     if (!canSelectMore) Text("已勾选最多 16 个节点", style = MaterialTheme.typography.bodySmall)
     plan.nodes.forEach { node -> key(node.address) {
@@ -244,7 +287,7 @@ private fun NodeEditor(plan: NodePlan, activeServer: String, onApply: (NodePlan)
     } }
     OutlinedTextField(value = address, onValueChange = { address = it }, label = { Text("可信轻舟服务器 · 主机:端口") },
         singleLine = true, isError = address.isNotBlank() && endpoint == null, modifier = Modifier.fillMaxWidth())
-    TextButton(enabled = canSelectMore && endpoint != null && plan.nodes.none { it.address.equals(endpoint, ignoreCase = true) }, onClick = {
+    Button(enabled = canSelectMore && endpoint != null && plan.nodes.none { it.address.equals(endpoint, ignoreCase = true) }, onClick = {
         endpoint?.let { onApply(plan.copy(nodes = plan.nodes + ServerNode(it, true))); address = "" }
     }) { Text("添加并勾选节点") }
     if (plan.selected.isNotEmpty()) {
@@ -252,7 +295,7 @@ private fun NodeEditor(plan: NodePlan, activeServer: String, onApply: (NodePlan)
         val relayEndpoint = serverEndpoint(relay, requirePort = true)
         OutlinedTextField(value = relay, onValueChange = { relay = it }, label = { Text("中继地址 · 主机:端口") },
             singleLine = true, modifier = Modifier.fillMaxWidth())
-        TextButton(enabled = plan.relays.size < 32 && relayEndpoint != null && relayEndpoint !in plan.relays, onClick = {
+        Button(enabled = plan.relays.size < 32 && relayEndpoint != null && relayEndpoint !in plan.relays, onClick = {
             relayEndpoint?.let { onApply(plan.copy(relays = plan.relays + it)); relay = "" }
         }) { Text("添加中继") }
         Text("线路选择", style = MaterialTheme.typography.titleSmall)
@@ -284,11 +327,11 @@ private fun TailnetPanel(prefs: Prefs, plan: NodePlan) {
     plan.nodes.filter { it.address != Prefs.OFFICIAL_SERVER }.forEach { node ->
         TextButton(onClick = { address = node.address }) { Text(node.address) }
     }
-    TextButton(enabled = endpoint != null, onClick = {
+    Button(enabled = endpoint != null, onClick = {
         if (launchOfficial(context, "com.tailscale.ipn", "Tailscale")) prefs.pendingTailnet = endpoint
     }) { Text("打开 Tailscale 并在返回后连接") }
-    TextButton(onClick = { launchOfficial(context, "com.tailscale.ipn", "Tailscale") }) { Text("管理 Tailscale 登录和 VPN") }
-    TextButton(onClick = { openPage(context, "https://tailscale.com/download/android") }) { Text("下载官方 Tailscale ↗") }
+    OutlinedButton(onClick = { launchOfficial(context, "com.tailscale.ipn", "Tailscale") }) { Text("管理 Tailscale 登录和 VPN") }
+    OutlinedButton(onClick = { openPage(context, "https://tailscale.com/download/android") }) { Text("下载官方 Tailscale ↗") }
 }
 
 @Composable
@@ -298,11 +341,11 @@ private fun RustDeskPanel() {
     OutlinedTextField(value = peer, onValueChange = { value ->
         if (value.length <= 24 && value.all { it in '0'..'9' || it == ' ' }) peer = value
     }, label = { Text("RustDesk 数字设备 ID（可选）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-    TextButton(onClick = {
+    Button(onClick = {
         val id = peer.replace(" ", "")
         if (id.isEmpty()) launchOfficial(context, "com.carriez.flutter_hbb", "RustDesk")
         else runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("rustdesk://" + id)).setPackage("com.carriez.flutter_hbb")) }
             .onFailure { Toast.makeText(context, "无法打开 RustDesk，请检查官方客户端", Toast.LENGTH_SHORT).show() }
     }) { Text(if (peer.isBlank()) "打开本机 RustDesk" else "通过 RustDesk 连接") }
-    TextButton(onClick = { openPage(context, "https://rustdesk.com/") }) { Text("RustDesk 官网 ↗") }
+    OutlinedButton(onClick = { openPage(context, "https://rustdesk.com/") }) { Text("RustDesk 官网 ↗") }
 }

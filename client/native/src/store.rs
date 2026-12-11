@@ -347,60 +347,135 @@ fn chrono_like_now() -> String {
 }
 
 /* ==========================================================================
-   安全：固定密码（加盐 SHA256）、设备白名单、审计日志
+   安全：固定密码、设备白名单、审计日志
    ========================================================================== */
 
+use ring::pbkdf2;
 use sha2::{Digest, Sha256};
+use std::io;
+use std::num::NonZeroU32;
+use subtle::ConstantTimeEq;
 
-/// 固定密码存硬盘的格式：salt(hex) + hash(hex)，中间一个 \x1f
+pub const MIN_FIXED_PASSWORD_CHARS: usize = 8;
+
+const FIXED_PASSWORD_FORMAT: &str = "pbkdf2-sha256-v1";
+// The version fixes the work factor, so input on disk does not select the cost.
+const FIXED_PASSWORD_ROUNDS: NonZeroU32 = match NonZeroU32::new(600_000) {
+    Some(rounds) => rounds,
+    None => unreachable!(),
+};
+static FIXED_PASSWORD_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn security_path() -> PathBuf { data_dir().join("security.txt") }
 
-/// 用盐和明文算 SHA256
-fn hash_pwd(salt_hex: &str, pwd: &str) -> String {
-    let salt = hex::decode(salt_hex).unwrap_or_default();
-    let mut h = Sha256::new();
-    h.update(&salt);
-    h.update(pwd.as_bytes());
-    hex::encode(&h.finalize())
+#[derive(PartialEq, Eq)]
+pub(crate) struct FixedPassword {
+    legacy: bool,
+    salt: [u8; 16],
+    hash: [u8; 32],
 }
 
-/// 生成随机盐（用系统时间 + 进程 ID 派生，够本地用）
-fn new_salt() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let seed = SystemTime::now().duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64).unwrap_or(1)
-        ^ (std::process::id() as u64).wrapping_mul(0x9E3779B9);
-    let mut h = Sha256::new();
-    h.update(seed.to_be_bytes());
-    hex::encode(&h.finalize()[..16])
-}
-
-/// 设置固定密码：存盐和哈希，不存明文。传空串表示清除。
-pub fn set_fixed_pwd(pwd: &str) {
-    let path = security_path();
-    if pwd.is_empty() {
-        let _ = std::fs::remove_file(&path);
-        return;
+impl FixedPassword {
+    pub(crate) fn load() -> io::Result<Option<Self>> {
+        Self::load_from(&security_path())
     }
-    let salt = new_salt();
-    let hash = hash_pwd(&salt, pwd.trim());
-    let _ = std::fs::create_dir_all(data_dir());
-    let _ = std::fs::write(&path, format!("{salt}\x1f{hash}\n"));
+
+    fn load_from(path: &std::path::Path) -> io::Result<Option<Self>> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid fixed password record");
+        let mut fields = text.trim_end_matches(['\r', '\n']).split(SEP);
+        let first = fields.next().ok_or_else(invalid)?;
+        let legacy = first != FIXED_PASSWORD_FORMAT;
+        let salt_hex = if legacy { first } else { fields.next().ok_or_else(invalid)? };
+        let hash_hex = fields.next().ok_or_else(invalid)?;
+        if fields.next().is_some() {
+            return Err(invalid());
+        }
+        let mut salt = [0; 16];
+        let mut hash = [0; 32];
+        hex::decode_to_slice(salt_hex, &mut salt).map_err(|_| invalid())?;
+        hex::decode_to_slice(hash_hex, &mut hash).map_err(|_| invalid())?;
+        Ok(Some(Self { legacy, salt, hash }))
+    }
+
+    pub(crate) fn matches(&self, pwd: &str) -> bool {
+        let password = pwd.trim().as_bytes();
+        if password.is_empty() {
+            return false;
+        }
+        if self.legacy {
+            let mut hash = Sha256::new();
+            hash.update(self.salt);
+            hash.update(password);
+            let candidate: [u8; 32] = hash.finalize().into();
+            return bool::from(candidate.ct_eq(&self.hash));
+        }
+        pbkdf2::verify(pbkdf2::PBKDF2_HMAC_SHA256, FIXED_PASSWORD_ROUNDS, &self.salt, password, &self.hash).is_ok()
+    }
+
+    fn write_to(path: &std::path::Path, password: &str) -> io::Result<()> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut salt = [0; 16];
+        SystemRandom::new().fill(&mut salt).map_err(|_| io::Error::other("password salt generation failed"))?;
+        let mut hash = [0; 32];
+        pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, FIXED_PASSWORD_ROUNDS, &salt, password.as_bytes(), &mut hash);
+        let text = format!("{FIXED_PASSWORD_FORMAT}{SEP}{}{SEP}{}\n", hex::encode(salt), hex::encode(hash));
+        write_atomic(path, text.as_bytes())
+    }
 }
 
-/// 校验固定密码
-pub fn check_fixed_pwd(pwd: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(security_path()) else { return false };
-    let line = text.lines().next().unwrap_or("");
-    let mut it = line.split('\x1f');
-    let (Some(salt), Some(hash)) = (it.next(), it.next()) else { return false };
-    hash_pwd(salt, pwd.trim()) == hash
+/// Write a new verifier or remove it when the caller explicitly clears the password.
+pub fn set_fixed_pwd(pwd: &str) -> io::Result<()> {
+    set_fixed_pwd_at(&security_path(), pwd)
 }
 
-/// 是否设了固定密码
+fn set_fixed_pwd_at(path: &std::path::Path, pwd: &str) -> io::Result<()> {
+    let _guard = FIXED_PASSWORD_WRITE.lock().unwrap();
+    if pwd.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    }
+    let password = pwd.trim();
+    if password.chars().count() < MIN_FIXED_PASSWORD_CHARS {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    FixedPassword::write_to(path, password)
+}
+
+pub enum UnlockResult {
+    Invalid,
+    Unlocked,
+    LegacyUpgradeFailed,
+}
+
+/// Upgrade only after a successful local unlock, including passwords set under the old policy.
+pub fn unlock_fixed_pwd(pwd: &str) -> io::Result<UnlockResult> {
+    unlock_fixed_pwd_at(&security_path(), pwd)
+}
+
+fn unlock_fixed_pwd_at(path: &std::path::Path, pwd: &str) -> io::Result<UnlockResult> {
+    let _guard = FIXED_PASSWORD_WRITE.lock().unwrap();
+    let Some(record) = FixedPassword::load_from(path)? else { return Ok(UnlockResult::Invalid) };
+    if !record.matches(pwd) {
+        return Ok(UnlockResult::Invalid);
+    }
+    if record.legacy && FixedPassword::write_to(path, pwd.trim()).is_err() {
+        return Ok(UnlockResult::LegacyUpgradeFailed);
+    }
+    Ok(UnlockResult::Unlocked)
+}
+
+/// Preserve the lock state if a stored verifier exists but cannot be read.
 pub fn has_fixed_pwd() -> bool {
     std::fs::metadata(security_path()).is_ok()
 }
+
 
 /// 读取一个布尔型锁定开关（如 lock_on_start）。缺省时用 `default`。
 pub fn load_lock_flag(name: &str, default: bool) -> bool {
@@ -469,6 +544,59 @@ fn write_trust(id: &str, permissions: Option<TrustRecord>) -> std::io::Result<()
         text.push_str(&format!("{}\t{}\n", id, serde_json::to_string(&p)?));
     }
     write_atomic(&whitelist_path(), text.as_bytes())
+}
+
+#[cfg(test)]
+mod fixed_password_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_password_legacy_upgrades_only_after_local_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("security.txt");
+        let salt = [0xa5; 16];
+        let mut hash = Sha256::new();
+        hash.update(salt);
+        hash.update(b"old4");
+        let legacy = format!("{}{SEP}{}\n", hex::encode(salt), hex::encode(hash.finalize()));
+        std::fs::write(&path, &legacy).unwrap();
+
+        let record = FixedPassword::load_from(&path).unwrap().unwrap();
+        assert!(record.matches("old4"));
+        assert!(matches!(unlock_fixed_pwd_at(&path, "wrong").unwrap(), UnlockResult::Invalid));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+
+        assert!(matches!(unlock_fixed_pwd_at(&path, " old4 ").unwrap(), UnlockResult::Unlocked));
+        let updated = FixedPassword::load_from(&path).unwrap().unwrap();
+        assert!(!updated.legacy);
+        assert!(updated.matches("old4"));
+        assert!(!updated.matches("wrong"));
+        assert_ne!(updated.salt, record.salt);
+    }
+
+    #[test]
+    fn fixed_password_save_replace_clear_and_report_io_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("security.txt");
+        let password = "new fixed password";
+        set_fixed_pwd_at(&path, password).unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+        assert!(original.starts_with(FIXED_PASSWORD_FORMAT));
+        assert!(!original.contains(password));
+        assert!(FixedPassword::load_from(&path).unwrap().unwrap().matches(password));
+        assert!(set_fixed_pwd_at(&path, "short").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        set_fixed_pwd_at(&path, "another password").unwrap();
+        let replacement = FixedPassword::load_from(&path).unwrap().unwrap();
+        assert!(replacement.matches("another password"));
+        assert!(!replacement.matches(password));
+        assert!(set_fixed_pwd_at(&path.join("file-instead-of-dir"), password).is_err());
+        assert!(set_fixed_pwd_at(dir.path(), "").is_err());
+        set_fixed_pwd_at(&path, "").unwrap();
+        set_fixed_pwd_at(&path, "").unwrap();
+        assert!(FixedPassword::load_from(&path).unwrap().is_none());
+    }
 }
 
 #[cfg(test)]

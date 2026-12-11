@@ -31,13 +31,13 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
         if direct {
             ui.label("请输入对方当前的一次性密码或协助短码，请对方在本机批准连接。");
         } else {
-            ui.label("信令节点可读取连接密码，建议使用对方当前的一次性密码。");
+            ui.label("旧信令以明文传输连接密码。固定密码仅适合由双方信任的私有节点及网络，其他情况请用一次性密码或协助短码。");
         }
         ui.add_space(6.0);
         let password = ui.add(egui::TextEdit::singleline(&mut dialog.pwd)
             .id(password_id)
             .password(true)
-            .hint_text(if direct { "一次性密码或协助短码" } else { "一次性密码或固定密码" })
+            .hint_text(if direct { "一次性密码或协助短码" } else { "一次性密码、协助短码或固定密码" })
             .desired_width(f32::INFINITY));
         if focus_password {
             password.request_focus();

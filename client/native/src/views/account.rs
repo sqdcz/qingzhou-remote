@@ -1,8 +1,5 @@
 //! Windows 账号页。网络和系统凭据操作均在工作线程执行。
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc, Arc,
-};
+use std::sync::mpsc;
 
 use qzoj_proto::profile::{NodeProfile, SelectionPolicy};
 
@@ -15,15 +12,20 @@ use crate::widgets::{button, card_ret, BtnKind};
 
 enum Request {
     Restore,
-    BrowserLogin { sync: bool },
     SelectOfficial,
     RequestEmail(String),
-    VerifyEmail { challenge: EmailChallenge, code: String },
+    VerifyEmail {
+        challenge: EmailChallenge,
+        code: String,
+    },
     Refresh,
     Logout,
     Tailscale,
     ReadProfile,
-    SaveProfile { revision: u64, profile: NodeProfile },
+    SaveProfile {
+        revision: u64,
+        profile: NodeProfile,
+    },
     Sessions,
     Revoke(String),
 }
@@ -33,7 +35,6 @@ enum ProfileConfirmation {
     Restore(NodeProfile),
 }
 enum Event {
-    Code(String, String),
     EmailChallenge(EmailChallenge),
     HasToken(bool),
     Devices(DeviceList),
@@ -49,7 +50,6 @@ pub struct AccountPanel {
     origin: String,
     restore: bool,
     signed_in: bool,
-    request_sync: bool,
     list: Option<DeviceList>,
     tailscale: Option<TailscaleList>,
     profile: Option<SyncedProfile>,
@@ -57,8 +57,6 @@ pub struct AccountPanel {
     sessions: Option<Vec<AccountSession>>,
     notice: &'static str,
     pending: Option<mpsc::Receiver<Event>>,
-    cancel: Arc<AtomicBool>,
-    code: Option<(String, String)>,
     email: String,
     email_challenge: Option<EmailChallenge>,
     email_code: String,
@@ -77,9 +75,12 @@ impl AccountPanel {
     pub(crate) fn from_origin(origin: String) -> Self {
         Self {
             restore: !origin.is_empty(),
-            origin,
+            origin: if origin.trim().is_empty() {
+                OFFICIAL_ORIGIN.into()
+            } else {
+                origin
+            },
             signed_in: false,
-            request_sync: true,
             list: None,
             tailscale: None,
             profile: None,
@@ -87,8 +88,6 @@ impl AccountPanel {
             sessions: None,
             notice: "",
             pending: None,
-            cancel: Default::default(),
-            code: None,
             email: String::new(),
             email_challenge: None,
             email_code: String::new(),
@@ -105,8 +104,6 @@ impl AccountPanel {
         let origin = self.origin.trim().to_owned();
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
-        self.cancel = Arc::new(AtomicBool::new(false));
-        let cancel = self.cancel.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let emit = |event| {
@@ -122,18 +119,6 @@ impl AccountPanel {
                     .map_err(|e| format!("保存账号服务地址失败：{e}"))
                 };
                 let result = (|| match request {
-                    Request::BrowserLogin { sync } => {
-                        save_origin()?;
-                        let challenge = client.start(sync)?;
-                        emit(Event::Code(
-                            challenge.user_code.clone(),
-                            challenge.verification_url.clone(),
-                        ));
-                        client.wait(&challenge, &cancel)?;
-                        emit(Event::HasToken(true));
-                        emit(Event::Devices(client.devices()?));
-                        Ok(())
-                    }
                     Request::RequestEmail(email) => {
                         emit(Event::EmailChallenge(client.request_email(&email)?));
                         Ok(())
@@ -217,7 +202,6 @@ impl AccountPanel {
         }
         while let Some(rx) = self.pending.as_ref() {
             match rx.try_recv() {
-                Ok(Event::Code(code, url)) => self.code = Some((code, url)),
                 Ok(Event::EmailChallenge(challenge)) => {
                     self.email_challenge = Some(challenge);
                     self.email_code.clear();
@@ -249,14 +233,12 @@ impl AccountPanel {
                 Ok(Event::Notice(notice)) => self.notice = notice,
                 Ok(Event::Finished(result)) => {
                     self.error = result.err().unwrap_or_default();
-                    self.code = None;
                     self.pending = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.error = "账号请求意外结束，请重试".into();
                     self.pending = None;
-                    self.code = None;
                 }
             }
         }
@@ -347,41 +329,8 @@ fn login_form(ui: &mut egui::Ui, account: &mut AccountPanel) {
             account.start(ui.ctx(), Request::SelectOfficial);
         }
     });
-    if let Some((code, url)) = &account.code {
-        ui.label("在授权页中核对并输入以下设备码。");
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            ui.monospace(code);
-            if ui.button("复制设备码").clicked() {
-                ui.ctx().copy_text(code.clone());
-            }
-            ui.hyperlink_to("打开授权页", url);
-            if ui.button("取消登录").clicked() {
-                account.cancel.store(true, Ordering::Release);
-            }
-        });
-        return;
-    }
     ui.add_enabled_ui(account.pending.is_none(), |ui| {
-        if is_official_origin(&account.origin) {
-            email_login_form(ui, account);
-            ui.separator();
-        }
-        ui.checkbox(&mut account.request_sync, "浏览器授权包含节点同步和会话管理");
-        if ui
-            .add_enabled(
-                !account.origin.trim().is_empty(),
-                egui::Button::new("浏览器登录（兼容）"),
-            )
-            .clicked()
-        {
-            account.start(
-                ui.ctx(),
-                Request::BrowserLogin {
-                    sync: account.request_sync,
-                },
-            );
-        }
+        email_login_form(ui, account)
     });
 }
 
@@ -412,7 +361,10 @@ fn email_login_form(ui: &mut egui::Ui, account: &mut AccountPanel) {
         "发送邮件验证码"
     };
     if ui
-        .add_enabled(!account.email.trim().is_empty(), egui::Button::new(send_label))
+        .add_enabled(
+            !account.email.trim().is_empty(),
+            egui::Button::new(send_label),
+        )
         .clicked()
     {
         account.start(ui.ctx(), Request::RequestEmail(account.email.clone()));
@@ -448,11 +400,7 @@ fn request_status(ui: &mut egui::Ui, account: &AccountPanel) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.spinner();
-            ui.weak(if account.code.is_some() {
-                "正在等待浏览器授权…"
-            } else {
-                "正在等待账号服务…"
-            });
+            ui.weak("正在等待账号服务…");
         });
     }
     if !account.error.is_empty() {
@@ -468,10 +416,10 @@ mod account_ui_tests {
     use crate::account_client::Device;
 
     #[test]
-    fn official_gateway_offers_email_and_keeps_browser_compatibility() {
+    fn official_and_self_hosted_gateways_offer_email_login() {
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx);
-        for (origin, offers_email) in [(OFFICIAL_ORIGIN, true), ("https://private.example.org", false)] {
+        for origin in [OFFICIAL_ORIGIN, "https://private.example.org"] {
             let mut account = AccountPanel::from_origin(origin.into());
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 400.0));
             let frame = ctx.run(
@@ -491,8 +439,8 @@ mod account_ui_tests {
                 })
             };
             assert!(visible("官方 HTTPS"));
-            assert!(visible("浏览器登录（兼容）"));
-            assert_eq!(visible("发送邮件验证码"), offers_email);
+            assert!(visible("发送邮件验证码"));
+            assert!(!visible("浏览器登录（兼容）"));
         }
     }
 

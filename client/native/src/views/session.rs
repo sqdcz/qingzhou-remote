@@ -46,6 +46,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
     ctx.request_repaint_after(std::time::Duration::from_millis(16));
 
     let drawer_id = ui.id().with(("session-tools", sess.started));
+    let pointer_id = pointer_id(&sess);
     let mut tools_open = ctx.data(|d| d.get_temp::<bool>(drawer_id)).unwrap_or(false);
     egui::Frame::new().fill(pal.card).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -184,7 +185,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
             p.image(t.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             let local_dialog = st.term_open || st.dialog.is_some() || st.incoming.is_some() || st.lock_guide;
             let interactive = !local_dialog && !dragging_files && !ctx.memory(|m| m.any_popup_open());
-            let local = capture_input(ui, img, size, drawer_id.with("pointer"), interactive && !st.sec_picking, net);
+            let local = capture_input(ui, img, size, pointer_id, interactive && !st.sec_picking, net);
             if let Some(Active::Viewing { viewer, uploaded, .. }) = net.active.as_ref() {
                 viewer.with_canvas(|canvas| {
                     let cursor = &canvas.cursor;
@@ -257,6 +258,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
     }
 
     if close {
+        release_input(&ctx, st, net);
         net.disconnect(st);
         st.toast("已断开连接");
     }
@@ -374,6 +376,17 @@ fn image_pixel(img: Rect, size: Vec2, pos: egui::Pos2) -> (i32, i32) {
     (pixel.x.floor().clamp(0.0, size.x - 1.0) as i32, pixel.y.floor().clamp(0.0, size.y - 1.0) as i32)
 }
 
+fn pointer_id(session: &crate::app::Session) -> egui::Id {
+    egui::Id::new(("session-pointer", session.started))
+}
+
+pub(crate) fn release_input(ctx: &egui::Context, st: &State, net: &crate::net_task::NetTask) {
+    let (Some(session), Some(Active::Viewing { viewer, .. })) = (&st.session, &net.active) else { return };
+    let id = pointer_id(session);
+    let mut pointer = ctx.data_mut(|data| data.remove_temp::<StagePointer>(id)).unwrap_or_default();
+    pointer.cancel(&mut |event| viewer.input(event));
+}
+
 fn capture_input(ui: &egui::Ui, img: Rect, size: Vec2, id: egui::Id, enabled: bool, net: &crate::net_task::NetTask) -> Option<egui::Pos2> {
     let Some(Active::Viewing { viewer, .. }) = net.active.as_ref() else { return None };
     let mut local = None;
@@ -383,12 +396,15 @@ fn capture_input(ui: &egui::Ui, img: Rect, size: Vec2, id: egui::Id, enabled: bo
     if enabled && img.is_positive() && size.x >= 1.0 && size.y >= 1.0 && ctx.input(|i| i.focused) {
         let response = ui.interact(img, id.with("stage"), Sense::click_and_drag());
         let over_stage = response.contains_pointer();
-        let stage_keyboard = ctx.memory(|m| m.focused().map_or(true, |focus| focus == response.id));
+        if response.clicked() || response.drag_started() {
+            response.request_focus();
+        }
+        let stage_keyboard = response.has_focus() || (over_stage && ctx.memory(|m| m.focused().is_none()));
         if over_stage { local = ctx.input(|i| i.pointer.hover_pos()); }
         ctx.input(|i| {
             for event in &i.events {
                 state.event(event, img, size, &mut emit);
-                if over_stage && stage_keyboard {
+                if stage_keyboard {
                     if let egui::Event::Text(text) = event {
                         if !text.is_empty() { emit(qzoj_proto::InputKind::Text(text.clone())); }
                     }

@@ -1,7 +1,6 @@
 //! 本机身份：ID、一次性密码、协助短码。
 //!
-//! 和 `client/shell/src/kernel.rs` 用同一套规则：首次运行生成，
-//! 存进用户数据目录，之后永久不变。这样"把 ID 发给对方"才有意义。
+//! 设备 ID 存在用户数据目录。随机密码和协助短码只在运行期间保留。
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,8 +48,8 @@ fn derive_id(mut x: u64) -> String {
     n.to_string()
 }
 
-const LOWER: &[u8] = b"abcdefghijkmnpqrstuvwxyz";
-const DIGITS: &[u8] = b"23456789";
+const PASSWORD_ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
+const PASSWORD_LENGTH: usize = 8;
 
 /// 返回 (ID, 一次性密码, 协助短码)
 pub fn load_or_create() -> (String, String, String) {
@@ -115,7 +114,17 @@ pub fn sign_challenge(challenge: &[u8; 32]) -> std::io::Result<qzoj_proto::Contr
 }
 
 pub fn random_pwd() -> String {
-    let alphabet = [LOWER, DIGITS].concat();
-    qzoj_proto::crypto::random_secret().iter().take(8)
-        .map(|b| alphabet[usize::from(*b) % alphabet.len()] as char).collect()
+    let limit = 256 - (256 % PASSWORD_ALPHABET.len());
+    let mut password = String::with_capacity(PASSWORD_LENGTH);
+    loop {
+        for byte in qzoj_proto::crypto::random_secret() {
+            let index = usize::from(byte);
+            if index < limit {
+                password.push(PASSWORD_ALPHABET[index % PASSWORD_ALPHABET.len()] as char);
+                if password.len() == PASSWORD_LENGTH {
+                    return password;
+                }
+            }
+        }
+    }
 }

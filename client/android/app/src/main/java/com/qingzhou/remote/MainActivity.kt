@@ -15,7 +15,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.qingzhou.remote.ui.QingzhouApp
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private var invitation by androidx.compose.runtime.mutableStateOf<String?>(null)
@@ -33,6 +37,13 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) receiveLink(intent)
         enableEdgeToEdge()
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                Engine.instance.inSession.collect { connected ->
+                    if (connected) KeepAliveService.keepSession(this@MainActivity)
+                }
+            }
+        }
         // 不再在这里统一加 systemBarsPadding：那会把会话页也顶下去一条，
         // 刘海区域永远是黑的。内边距交给各页面自己处理（首页走 Scaffold，
         // 会话页直接铺满并收起系统栏）。

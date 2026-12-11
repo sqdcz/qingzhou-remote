@@ -1,6 +1,6 @@
 [package]
 name = "qingzhou-native"
-version = "1.0.1-beta.18"
+version = "1.0.1-beta.19"
 edition = "2021"
 rust-version = "1.80"
 # 把图标 + 版本信息嵌进 Windows exe（见 build.rs），否则资源管理器里是白纸图标
@@ -13,6 +13,8 @@ eframe = { version = "0.31", default-features = false, features = ["glow", "defa
 egui = "0.31"
 qzoj-proto = { path = "../../shared", features = ["directory-fetch"] }
 sha2 = "0.10"
+ring = "0.17"
+subtle = "2"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

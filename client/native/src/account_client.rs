@@ -5,8 +5,6 @@ use serde_json::{json, Value};
 use std::{
     io::Read,
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
-    thread,
     time::{Duration, Instant},
 };
 use url::{Host, Url};
@@ -74,16 +72,6 @@ pub struct AccountSession {
 }
 
 #[derive(Clone)]
-pub struct Challenge {
-    pub user_code: String,
-    pub verification_url: String,
-    device_code: String,
-    deadline: Instant,
-    interval: Duration,
-    requests_sync: bool,
-    origin: String,
-}
-#[derive(Clone)]
 pub struct EmailChallenge {
     challenge: String,
     deadline: Instant,
@@ -143,7 +131,7 @@ fn http_error(err: ureq::Error) -> String {
 fn email_login_error(err: ureq::Error) -> String {
     match err {
         ureq::Error::Status(404 | 405 | 501, _) => {
-            "此网关未提供客户端邮箱登录。可使用浏览器登录（兼容）。".into()
+            "此网关未提供客户端邮箱登录，请联系管理员升级。".into()
         }
         ureq::Error::Status(400, resp) => {
             if response::<Value>(resp).is_ok_and(|body| body["error"] == "invalid_email") {
@@ -153,7 +141,7 @@ fn email_login_error(err: ureq::Error) -> String {
             }
         }
         ureq::Error::Status(429, _) => "邮件登录请求过于频繁，请稍后再试".into(),
-        ureq::Error::Status(503, _) => "邮件服务暂不可用。可稍后重试或使用浏览器登录（兼容）。".into(),
+        ureq::Error::Status(503, _) => "邮件服务暂不可用，请稍后重试。".into(),
         err => http_error(err),
     }
 }
@@ -217,8 +205,12 @@ impl AccountClient {
             return Err("请输入有效的邮箱地址".into());
         }
         let start: Start = response(
-            self.post("/account/login/email/request", json!({"email": email}), None)
-                .map_err(email_login_error)?,
+            self.post(
+                "/account/login/email/request",
+                json!({"email": email}),
+                None,
+            )
+            .map_err(email_login_error)?,
         )?;
         if start.challenge.trim().is_empty() || start.expires_in == 0 {
             return Err("网关返回的邮件登录请求无效".into());
@@ -269,118 +261,6 @@ impl AccountClient {
         result
     }
 
-    fn challenge(&self, scope: &str) -> Result<Challenge, String> {
-        #[derive(Deserialize)]
-        struct Start {
-            user_code: String,
-            device_code: String,
-            verification_uri: String,
-            interval: u64,
-            expires_in: u64,
-        }
-        let body = if scope == "devices:read" {
-            json!({})
-        } else {
-            json!({"scope": scope})
-        };
-        let r: Start = response(
-            self.post("/account/device/start", body, None)
-                .map_err(http_error)?,
-        )?;
-        let url = Url::parse(&self.origin)
-            .unwrap()
-            .join(&r.verification_uri)
-            .map_err(|_| "无效的浏览器授权地址")?;
-        if url.origin().ascii_serialization() != self.origin
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.path() != "/account/activate"
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err("网关返回了无效的授权页面".into());
-        }
-        let deadline = Instant::now()
-            .checked_add(Duration::from_secs(r.expires_in))
-            .ok_or("授权期限无效")?;
-        Ok(Challenge {
-            user_code: r.user_code,
-            device_code: r.device_code,
-            verification_url: url.into(),
-            origin: self.origin.clone(),
-            requests_sync: scope == SYNC_SCOPE,
-            interval: Duration::from_secs(r.interval.max(1)),
-            deadline,
-        })
-    }
-    pub fn start(&self, sync: bool) -> Result<Challenge, String> {
-        let scope = if sync { SYNC_SCOPE } else { "devices:read" };
-        let c = self.challenge(scope)?;
-        webbrowser::open(&c.verification_url).map_err(|_| "无法打开系统默认浏览器")?;
-        Ok(c)
-    }
-    pub fn wait(&self, c: &Challenge, cancel: &AtomicBool) -> Result<(), String> {
-        if c.origin != self.origin {
-            return Err("账号网关已改变".into());
-        }
-        let mut interval = c.interval;
-        loop {
-            let until = Instant::now()
-                .checked_add(interval)
-                .unwrap_or(c.deadline)
-                .min(c.deadline);
-            while Instant::now() < until && !cancel.load(Ordering::Acquire) {
-                thread::sleep((until - Instant::now()).min(Duration::from_millis(100)));
-            }
-            if cancel.load(Ordering::Acquire) {
-                return Err("已取消授权".into());
-            }
-            if Instant::now() >= c.deadline {
-                return Err("授权码已到期".into());
-            }
-            match self.post(
-                "/account/device/token",
-                json!({"device_code":c.device_code}),
-                None,
-            ) {
-                Ok(resp) => {
-                    let grant: Grant = response(resp)?;
-                    if !grant.valid_bearer()
-                        || !(grant.scope == "devices:read"
-                            || (c.requests_sync && grant.scope == SYNC_SCOPE))
-                    {
-                        return Err("网关授权响应无效".into());
-                    }
-                    let result = if cancel.load(Ordering::Acquire) {
-                        Err("已取消授权".into())
-                    } else if Instant::now() >= c.deadline {
-                        Err("授权码已到期".into())
-                    } else {
-                        self.save(&grant.access_token)
-                    };
-                    if result.is_err() {
-                        let _ = self.post("/account/logout", json!({}), Some(&grant.access_token));
-                    }
-                    return result;
-                }
-                Err(ureq::Error::Status(400, resp)) => {
-                    let error: Value = response(resp)?;
-                    match error["error"].as_str() {
-                        Some("authorization_pending") => (),
-                        Some("slow_down") => {
-                            interval = interval.saturating_add(Duration::from_secs(5))
-                        }
-                        Some("access_denied") => return Err("浏览器已拒绝授权".into()),
-                        Some("invalid_grant" | "expired_token") => {
-                            return Err("授权码已到期或失效".into())
-                        }
-                        _ => return Err("网关未接受授权请求".into()),
-                    }
-                }
-                Err(err) => return Err(http_error(err)),
-            }
-        }
-    }
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
         let token = self.token()?.ok_or("请先登录轻舟账号")?;
         let result = self
@@ -573,6 +453,7 @@ fn valid_token(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
 
     #[test]
     fn gateway_origin_policy() {
@@ -778,9 +659,7 @@ mod tests {
             }
         }
         let _cleanup = TestCredential(&client);
-        let grant = |access_token, scope| {
-            json!({"access_token":access_token,"token_type":"Bearer","expires_in":3600,"scope":scope})
-        };
+        let grant = |access_token, scope| json!({"access_token":access_token,"token_type":"Bearer","expires_in":3600,"scope":scope});
         let requests = [
             (
                 "/account/login/email/request",
@@ -835,7 +714,9 @@ mod tests {
         let host = thread::spawn(move || {
             for (path, body, token, status, reply) in requests {
                 let (mut stream, _) = listener.accept().unwrap();
-                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
@@ -873,12 +754,23 @@ mod tests {
         assert!(!challenge.remaining().is_zero());
         let other_gateway = AccountClient::new(OFFICIAL_ORIGIN).unwrap();
         assert_eq!(
-            other_gateway.verify_email(&challenge, "001234").unwrap_err(),
+            other_gateway
+                .verify_email(&challenge, "001234")
+                .unwrap_err(),
             "账号网关已改变"
         );
-        let expired = EmailChallenge { deadline: Instant::now(), ..challenge.clone() };
-        assert!(client.verify_email(&expired, "001234").unwrap_err().contains("已过期"));
-        assert!(client.verify_email(&challenge, "001000").unwrap_err().contains("验证码不正确"));
+        let expired = EmailChallenge {
+            deadline: Instant::now(),
+            ..challenge.clone()
+        };
+        assert!(client
+            .verify_email(&expired, "001234")
+            .unwrap_err()
+            .contains("已过期"));
+        assert!(client
+            .verify_email(&challenge, "001000")
+            .unwrap_err()
+            .contains("验证码不正确"));
         assert!(client.verify_email(&challenge, "001234").is_err());
         assert!(!client.has_token().unwrap());
 
@@ -889,81 +781,5 @@ mod tests {
         restored.logout().unwrap();
         assert!(!client.has_token().unwrap());
         host.join().unwrap();
-    }
-
-    // This test requires an isolated gateway and a browser operator. The operator
-    // approves, denies, expires a pending grant, then approves and expires a read session.
-    #[test]
-    #[ignore = "requires a running self-hosted loopback gateway and browser decisions"]
-    fn live_loopback_authorization() {
-        let origin = std::env::var("QZ_TEST_ACCOUNT_ORIGIN").unwrap();
-        let account = std::env::var("QZ_TEST_ACCOUNT_NAME").unwrap();
-        let c = AccountClient::new(&origin).unwrap();
-        assert!(c.origin.starts_with("http://127.0.0.1:"));
-        assert!(!c.has_token().unwrap(), "test needs a fresh gateway origin");
-        let cancel = AtomicBool::new(false);
-        for decision in ["approve", "deny", "expire", "session_expiry"] {
-            let challenge = if decision == "approve" {
-                c.start(false).unwrap()
-            } else {
-                c.challenge("devices:read").unwrap()
-            };
-            println!(
-                "LIVE {decision} {} {}",
-                challenge.user_code, challenge.verification_url
-            );
-            let result = c.wait(&challenge, &cancel);
-            match decision {
-                "approve" => {
-                    result.unwrap();
-                    let restored = AccountClient::new(&origin).unwrap();
-                    let token = restored.token().unwrap().unwrap();
-                    let list = restored.devices().unwrap();
-                    assert_eq!(list.account, account);
-                    if let Ok(id) = std::env::var("QZ_TEST_ACCOUNT_DEVICE") {
-                        assert_eq!(list.devices.len(), 1);
-                        assert_eq!(list.devices[0].id, id);
-                    }
-                    if std::env::var_os("QZ_TEST_UNCONFIGURED_TAILSCALE").is_some() {
-                        let source = restored.tailscale_devices().unwrap();
-                        assert!(!source.configured);
-                        assert!(source.devices.is_empty());
-                    }
-                    restored.logout().unwrap();
-                    assert!(!c.has_token().unwrap());
-                    assert!(matches!(
-                        c.http
-                            .get(&format!("{origin}/account/devices"))
-                            .set("Authorization", &format!("Bearer {token}"))
-                            .call(),
-                        Err(ureq::Error::Status(401, _))
-                    ));
-                }
-                "session_expiry" => {
-                    result.unwrap();
-                    println!("LIVE expire_session");
-                    let limit = Instant::now() + Duration::from_secs(20);
-                    loop {
-                        match c.devices() {
-                            Ok(_) if Instant::now() < limit => {
-                                thread::sleep(Duration::from_millis(200))
-                            }
-                            Err(message) => {
-                                assert_eq!(message, "授权已失效，请重新登录");
-                                break;
-                            }
-                            Ok(_) => panic!("operator did not expire the read session"),
-                        }
-                    }
-                    assert!(!c.has_token().unwrap());
-                }
-                "deny" => assert_eq!(result.unwrap_err(), "浏览器已拒绝授权"),
-                _ => assert_eq!(result.unwrap_err(), "授权码已到期或失效"),
-            }
-        }
-        let pending = c.challenge("devices:read").unwrap();
-        cancel.store(true, Ordering::Release);
-        assert_eq!(c.wait(&pending, &cancel).unwrap_err(), "已取消授权");
-        assert!(!c.has_token().unwrap());
     }
 }

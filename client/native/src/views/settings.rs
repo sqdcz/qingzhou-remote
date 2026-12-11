@@ -1,4 +1,4 @@
-//! 设置：外观、画面、安全三组。
+//! 本机设置与关于页。
 
 #[cfg(windows)]
 mod sunshine;
@@ -10,12 +10,30 @@ use crate::theme::{self, Palette, Theme};
 use crate::views::page_head;
 use crate::widgets::{self, button, card_ret, segmented, slider, switch, text, BtnKind};
 
-pub(crate) const UPDATES_URL: &str = concat!("http://120.220.76.234:81/?installed=", env!("CARGO_PKG_VERSION"), "#updates");
+const WEBSITE: &str = "https://xn--eprp19h.xn--0iv.gay/";
+pub(crate) const UPDATES_URL: &str = concat!(
+    "https://xn--eprp19h.xn--0iv.gay/?installed=",
+    env!("CARGO_PKG_VERSION"),
+    "#updates"
+);
 
 pub fn show(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
+    let about_id = ui.make_persistent_id("settings-about");
+    if ui.data(|data| data.get_temp::<bool>(about_id).unwrap_or_default()) {
+        if about(ui, &pal) {
+            ui.data_mut(|data| data.insert_temp(about_id, false));
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
+
     page_head(ui, &pal, "设置", "本机偏好与安全选项");
-    ui.add_space(2.0);
+    if button(ui, &pal, "关于轻舟远程", BtnKind::Ghost, vec2(124.0, 32.0)).clicked() {
+        ui.data_mut(|data| data.insert_temp(about_id, true));
+        ui.ctx().request_repaint();
+    }
+    ui.add_space(12.0);
 
     #[cfg(windows)]
     {
@@ -41,10 +59,14 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     #[cfg(windows)]
     ui.collapsing("Moonlight 主控", |ui| { let (hosts, mode) = st.profiles.streaming(); crate::moonlight::settings(ui, hosts, mode, st.video_settings); });
     ui.collapsing("连接诊断", |ui| {
-        if ui.button("读取当前诊断").clicked() { st.route_report_requested = true; }
+        if button(ui, &pal, "读取当前诊断", BtnKind::Ghost, vec2(114.0, 32.0)).clicked() {
+            st.route_report_requested = true;
+        }
         if !st.route_report.is_empty() {
             ui.monospace(&st.route_report);
-            if ui.button("复制诊断").clicked() { ui.ctx().copy_text(st.route_report.clone()); }
+            if button(ui, &pal, "复制诊断", BtnKind::Ghost, vec2(86.0, 32.0)).clicked() {
+                ui.ctx().copy_text(st.route_report.clone());
+            }
         }
     });
     ui.add_space(14.0);
@@ -63,18 +85,30 @@ pub fn show(ui: &mut Ui, st: &mut State) {
 
     section_title(ui, &pal, "安全");
     security(ui, st);
-    ui.add_space(14.0);
+}
 
-    section_title(ui, &pal, "关于轻舟远程");
-    card_ret(ui, &pal, Margin::same(16), |ui| {
-        ui.label(format!("当前版本 {}", env!("CARGO_PKG_VERSION")));
-        ui.hyperlink_to("查看官方软件更新", UPDATES_URL);
+fn about(ui: &mut Ui, pal: &Palette) -> bool {
+    let back = button(ui, pal, "返回设置", BtnKind::Ghost, vec2(92.0, 32.0)).clicked();
+    ui.add_space(8.0);
+    page_head(ui, pal, "关于轻舟远程", &format!("当前版本 {}", env!("CARGO_PKG_VERSION")));
+    card_ret(ui, pal, Margin::same(16), |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.hyperlink_to("官方网站", "http://120.220.76.234:81/");
-            ui.hyperlink_to("GitHub 仓库", "https://github.com/sqdcz/qingzhou-remote");
-            ui.hyperlink_to("哔哩哔哩", "https://space.bilibili.com/1219488529");
+            link_button(ui, pal, "检查软件更新", UPDATES_URL, BtnKind::Primary, 114.0);
+            link_button(ui, pal, "访问官网", WEBSITE, BtnKind::Ghost, 90.0);
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            link_button(ui, pal, "GitHub 仓库", "https://github.com/sqdcz/qingzhou-remote", BtnKind::Ghost, 108.0);
+            link_button(ui, pal, "哔哩哔哩", "https://space.bilibili.com/1219488529", BtnKind::Ghost, 90.0);
         });
     });
+    back
+}
+
+fn link_button(ui: &mut Ui, pal: &Palette, label: &str, url: impl Into<String>, kind: BtnKind, width: f32) {
+    if button(ui, pal, label, kind, vec2(width, 32.0)).clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+    }
 }
 
 fn section_title(ui: &mut Ui, pal: &Palette, s: &str) {
@@ -179,7 +213,7 @@ fn sub_switch(
     }
 }
 
-/// 安全密码内联编辑器：新密码 + 确认密码，两次一致且至少 4 位才保存。
+/// 固定密码内联编辑器：校验确认输入，持久化成功后更新设置状态。
 fn pwd_editor(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     ui.add_space(2.0);
@@ -203,9 +237,9 @@ fn pwd_editor(ui: &mut Ui, st: &mut State) {
             egui::TextEdit::singleline(&mut st.fixed_pwd)
                 .id(egui::Id::new("lock-pwd-new"))
                 .password(true)
-                .hint_text("设置密码（至少 4 位）")
+                .hint_text(format!("至少 {} 个字符", crate::store::MIN_FIXED_PASSWORD_CHARS))
                 .desired_width(row_w * 0.42)
-                .margin(Margin::symmetric(8, 6)),
+                .margin(Margin::symmetric(10, 8)),
         );
         ui.add(
             egui::TextEdit::singleline(&mut st.pwd_new)
@@ -213,42 +247,45 @@ fn pwd_editor(ui: &mut Ui, st: &mut State) {
                 .password(true)
                 .hint_text("确认密码")
                 .desired_width(row_w * 0.42)
-                .margin(Margin::symmetric(8, 6)),
+                .margin(Margin::symmetric(10, 8)),
         );
     });
     c.add_space(6.0);
     c.horizontal(|ui| {
-        let p = st.fixed_pwd.trim().to_string();
-        let q = st.pwd_new.trim().to_string();
         let save = button(ui, &pal, "保存", BtnKind::Primary, vec2(66.0, 28.0)).clicked();
         let cancel = button(ui, &pal, "取消", BtnKind::Ghost, vec2(66.0, 28.0)).clicked();
 
         if save {
-            if p.len() < 4 {
-                crate::app::log_line("设置页：密码少于 4 位被拒");
-                st.toast("密码至少 4 位");
+            let p = st.fixed_pwd.trim();
+            let q = st.pwd_new.trim();
+            if p.chars().count() < crate::store::MIN_FIXED_PASSWORD_CHARS {
+                st.toast(format!("密码至少 {} 个字符", crate::store::MIN_FIXED_PASSWORD_CHARS));
             } else if p != q {
                 crate::app::log_line("设置页：两次密码不一致被拒");
                 st.toast("两次输入的密码不一致");
+            } else if crate::store::set_fixed_pwd(p).is_err() {
+                st.toast("固定密码保存失败，请检查本地数据目录的写入权限");
             } else {
-                crate::store::set_fixed_pwd(&p);
                 st.fixed_pwd_set = true;
                 st.fixed_pwd.clear();
                 st.pwd_new.clear();
                 st.editing_fixed_pwd = false;
-                st.toast("安全密码已保存");
+                st.toast("固定密码已保存");
                 crate::store::audit("设置固定密码", "设置页");
             }
         }
         if st.fixed_pwd_set {
             if button(ui, &pal, "清除", BtnKind::Ghost, vec2(66.0, 28.0)).clicked() {
-                crate::store::set_fixed_pwd("");
+                if crate::store::set_fixed_pwd("").is_err() {
+                    st.toast("固定密码清除失败，请检查本地数据目录的写入权限");
+                    return;
+                }
                 st.fixed_pwd_set = false;
                 st.locked = false;
                 st.fixed_pwd.clear();
                 st.pwd_new.clear();
                 st.editing_fixed_pwd = false;
-                st.toast("已清除安全密码，客户端锁定已随之关闭");
+                st.toast("已清除固定密码，客户端锁定已关闭");
                 crate::store::audit("清除固定密码", "设置页");
                 // 没密码就不能再维持锁定态，否则一开总开关就锁死
                 if st.lock_on {
@@ -314,13 +351,18 @@ pub(super) fn rustdesk(ui: &mut Ui, st: &mut State) {
     card_ret(ui, &pal, Margin::same(16), |ui| {
         ui.label("在独立的 RustDesk 客户端中使用已获授权的服务器和设备 ID。");
         ui.add(egui::TextEdit::singleline(&mut st.rustdesk_peer_edit)
-            .hint_text("RustDesk 数字设备 ID（可选）").char_limit(24));
+            .hint_text("RustDesk 数字设备 ID（可选）")
+            .char_limit(24)
+            .margin(Margin::symmetric(10, 8)));
         let id = st.rustdesk_peer_edit.split_whitespace().collect::<String>();
         let valid = id.is_empty() || id.bytes().all(|b| b.is_ascii_digit());
         if !valid { ui.label("请输入数字设备 ID，或留空打开客户端。"); }
         ui.horizontal_wrapped(|ui| {
             let label = if id.is_empty() { "打开本机 RustDesk" } else { "通过 RustDesk 连接" };
-            if ui.add_enabled(valid && st.rustdesk_launch.is_none(), egui::Button::new(label)).clicked() {
+            let launch = ui.add_enabled_ui(valid && st.rustdesk_launch.is_none(), |ui| {
+                button(ui, &pal, label, BtnKind::Primary, vec2(156.0, 32.0)).clicked()
+            });
+            if launch.inner {
                 let (sender, receiver) = std::sync::mpsc::channel();
                 let ctx = ui.ctx().clone();
                 match std::thread::Builder::new().name("rustdesk-launch".into()).spawn(move || {
@@ -332,7 +374,7 @@ pub(super) fn rustdesk(ui: &mut Ui, st: &mut State) {
                     Err(error) => st.toast(format!("无法启动 RustDesk：{error}")),
                 }
             }
-            ui.hyperlink_to("RustDesk 官网", "https://rustdesk.com/");
+            link_button(ui, &pal, "RustDesk 官网", "https://rustdesk.com/", BtnKind::Ghost, 114.0);
         });
     });
 }
@@ -587,8 +629,24 @@ fn picture(ui: &mut Ui, st: &mut State) {
 fn security(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
 
-    /* —— 客户端锁定：与 UU 远程对齐的「总开关 + 子项」结构 —— */
     card_ret(ui, &pal, Margin { left: 16, right: 12, top: 8, bottom: 8 }, |ui| {
+        row(ui, &pal, "固定密码", "用于本机解锁和设备 ID 连接", |ui| {
+            if st.fixed_pwd_set {
+                badge(ui, &pal, "已设置");
+            }
+            let label = if st.fixed_pwd_set { "修改" } else { "设置" };
+            if button(ui, &pal, label, BtnKind::Ghost, vec2(66.0, 30.0)).clicked() {
+                st.editing_fixed_pwd = !st.editing_fixed_pwd;
+                st.fixed_pwd.clear();
+                st.pwd_new.clear();
+            }
+        });
+        ui.small("旧信令以明文传输连接密码。固定密码仅适合双方信任的私有节点及网络。一次性密码和协助短码仍可用于连接，局域网直连使用这两种临时凭据。");
+        if st.editing_fixed_pwd {
+            pwd_editor(ui, st);
+        }
+        hr(ui, &pal);
+
         row(ui, &pal, "客户端锁定", "防止客户端设置被修改，保障数据与使用安全", |ui| {
             let mut v = st.lock_on;
             if switch(ui, &pal, &mut v).changed() {
@@ -604,36 +662,6 @@ fn security(ui: &mut Ui, st: &mut State) {
                 }
             }
         });
-        hr(ui, &pal);
-
-        // 安全密码：已设置显示「✓ 已设置」徽标 + 「修改」按钮
-        row(
-            ui,
-            &pal,
-            "安全密码",
-            if st.fixed_pwd_set {
-                "用于本机解锁和设备 ID 连接。局域网直连请用一次性码"
-            } else {
-                "尚未设置，开启锁定前必须先设一个"
-            },
-            |ui| {
-                if st.fixed_pwd_set {
-                    badge(ui, &pal, "已设置");
-                }
-                let label = if st.fixed_pwd_set { "修改" } else { "设置" };
-                if button(ui, &pal, label, BtnKind::Ghost, vec2(66.0, 30.0)).clicked() {
-                    st.editing_fixed_pwd = !st.editing_fixed_pwd;
-                    st.fixed_pwd.clear();
-                    st.pwd_new.clear();
-                }
-            },
-        );
-
-        // 内联编辑：新密码 + 确认密码（两次一致才能保存）
-        if st.editing_fixed_pwd {
-            pwd_editor(ui, st);
-        }
-
         hr(ui, &pal);
 
         // 三个自动锁定子项：总开关关着时置灰且不可点
@@ -656,7 +684,7 @@ fn security(ui: &mut Ui, st: &mut State) {
         hr(ui, &pal);
 
         // 立即锁定：不等自动触发，随手锁一下
-        row(ui, &pal, "立即锁定", if en { "马上锁住界面，需安全密码解锁" } else { "需先开启「客户端锁定」" }, |ui| {
+        row(ui, &pal, "立即锁定", if en { "马上锁住界面，需固定密码解锁" } else { "需先开启「客户端锁定」" }, |ui| {
             ui.add_enabled_ui(en, |ui| {
                 if button(ui, &pal, "锁定", BtnKind::Primary, vec2(76.0, 30.0)).clicked() {
                     st.lock_now = true;
@@ -760,7 +788,53 @@ use widgets::Icon as _Icon;
 
 #[cfg(test)]
 mod layout_tests {
-    use super::fwd_row_widths;
+    use super::{fwd_row_widths, show, State, UPDATES_URL, WEBSITE};
+
+    #[test]
+    fn about_page_opens_official_links_and_returns_to_settings() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let mut state = State::default();
+        let mut frame = |events| {
+            ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| show(ui, &mut state));
+            })
+        };
+        let find = |frame: &egui::FullOutput, label: &str| {
+            frame.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Text(shape) if shape.galley.job.text == label => {
+                    Some(item.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+        let mut click = |pos| {
+            frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE,
+            }]);
+            let released = frame(vec![egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE,
+            }]);
+            (released, frame(Vec::new()))
+        };
+
+        let (root, _) = click(egui::pos2(0.0, 0.0));
+        assert!(find(&root, "检查软件更新").is_none());
+        let (_, mut about) = click(find(&root, "关于轻舟远程").unwrap());
+        assert!(find(&about, "GitHub 仓库").is_some());
+        assert!(find(&about, &format!("当前版本 {}", env!("CARGO_PKG_VERSION"))).is_some());
+        assert_eq!(UPDATES_URL, format!("{WEBSITE}?installed={}#updates", env!("CARGO_PKG_VERSION")));
+        for (label, url) in [("访问官网", WEBSITE), ("检查软件更新", UPDATES_URL)] {
+            let (released, next) = click(find(&about, label).unwrap());
+            assert!(released.platform_output.commands.iter().any(|command| {
+                matches!(command, egui::OutputCommand::OpenUrl(open) if open.url == url)
+            }));
+            about = next;
+        }
+        let (_, root) = click(find(&about, "返回设置").unwrap());
+        assert!(find(&root, "设置").is_some());
+        assert!(find(&root, "检查软件更新").is_none());
+    }
 
     /// 端口转发行三个控件的实际占宽（含 TextEdit 内边距）不得超过可用宽度。
     ///
