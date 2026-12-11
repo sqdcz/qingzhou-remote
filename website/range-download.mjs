@@ -14,7 +14,7 @@ export function packageFilename(url, origin) {
   return packagePath.exec(url.pathname)?.[1] ?? null;
 }
 
-async function readBytes(response, limit) {
+async function readBytes(response, limit, onData) {
   if (!response.body) throw new Error('Missing response body');
   const bytes = new Uint8Array(limit);
   const reader = response.body.getReader();
@@ -26,6 +26,7 @@ async function readBytes(response, limit) {
       if (value.byteLength > limit - length) throw new Error('Response exceeded length limit');
       bytes.set(value, length);
       length += value.byteLength;
+      onData?.(value.byteLength);
     }
   } catch (error) {
     await reader.cancel().catch(() => {});
@@ -48,7 +49,7 @@ export async function readManifest(url) {
   return new TextDecoder('utf-8', { fatal: true }).decode(await readBytes(response, maxManifestSize));
 }
 
-async function readRange(url, start, end, expectedSize, expectedETag, signal) {
+async function readRange(url, start, end, expectedSize, expectedETag, signal, onData) {
   const headers = { Range: 'bytes=' + start + '-' + end };
   if (expectedETag) headers['If-Range'] = expectedETag;
   const response = await localFetch(url, { headers, signal });
@@ -70,7 +71,7 @@ async function readRange(url, start, end, expectedSize, expectedETag, signal) {
     if (providedLength !== null && (!/^\d+$/.test(providedLength) || Number(providedLength) !== length)) {
       throw new Error('Invalid Content-Length');
     }
-    const bytes = await readBytes(response, length);
+    const bytes = await readBytes(response, length, onData);
     if (bytes.byteLength !== length) throw new Error('Incomplete range');
     return { bytes, size, etag };
   } catch (error) {
@@ -91,21 +92,25 @@ export async function saveRanges(entry, handle, signal, onProgress) {
     writable = await handle.createWritable();
     const sha256 = new Sha256();
     let written = 0;
-    onProgress(written, size);
+    let downloaded = 0;
+    const received = count => {
+      downloaded += count;
+      onProgress(downloaded, size);
+    };
+    onProgress(downloaded, size);
 
     // One batch caps the buffered payload at 8 MiB even if the first Range is slow.
     while (written < size) {
       const ranges = [];
       for (let start = written; ranges.length < parallelRequests && start < size; start += chunkSize) {
         const end = start + Math.min(chunkSize, size - start) - 1;
-        ranges.push(readRange(entry.url, start, end, size, etag, controller.signal));
+        ranges.push(readRange(entry.url, start, end, size, etag, controller.signal, received));
       }
       for (const { bytes } of await Promise.all(ranges)) {
         signal.throwIfAborted();
         sha256.update(bytes);
         await writable.write(bytes);
         written += bytes.byteLength;
-        onProgress(written, size);
       }
     }
     if (sha256.hex() !== entry.sha256) throw new Error('Package SHA-256 mismatch');

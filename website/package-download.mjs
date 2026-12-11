@@ -91,12 +91,11 @@ function enableDownloads() {
       picking = false;
       status.textContent = '正在检查服务器的分段下载支持。';
       cancel.hidden = false;
-      await saveRanges(entry, handle, controller.signal, (written, size) => {
-        if (written === size) {
-          cancel.hidden = true;
+      await saveRanges(entry, handle, controller.signal, (received, size) => {
+        if (received === size) {
           status.textContent = '正在校验并保存文件。';
         } else {
-          status.textContent = '正在并行下载 ' + Math.floor(written / size * 100) + '%';
+          status.textContent = '正在并行下载 ' + Math.floor(received / size * 100) + '%';
         }
       });
       status.textContent = '文件已校验并保存。';
