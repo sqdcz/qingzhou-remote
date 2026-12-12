@@ -66,6 +66,9 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut crate::net_task::NetTas
                 ui.small(st.video_settings.summary());
                 ui.small(format!("{} fps", st.video_settings.limits().2));
                 ui.separator();
+                if viewer.host_permissions().is_some_and(|permissions| !permissions.input) {
+                    ui.colored_label(pal.warning, "仅观看 · 对端未授予键鼠");
+                }
                 if sess.has_image {
                     ui.small(format!("实际 {} × {} · {:.2} Mbps", source_size.0, source_size.1,
                         viewer.video_bitrate_kbps() as f64 / 1000.0));

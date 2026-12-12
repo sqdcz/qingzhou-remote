@@ -142,7 +142,8 @@ pub fn send_file(out: Outbox, pm: ProgressMap, path: PathBuf, id: u64) -> Result
 
     let ack = Arc::new(SendAck::default());
     ack_map().lock().unwrap().insert(id, ack.clone());
-    if let Err(error) = out.send(&Msg::FileOffer(FileOffer { id, name: name.clone(), size })) {
+    let offer = qzoj_proto::serialize(&FileOffer { id, name: name.clone(), size });
+    if let Err(error) = out.try_send_raw(qzoj_proto::Kind::FileOffer, &offer) {
         ack_map().lock().unwrap().remove(&id);
         update(&pm, id, false, 0, true, true);
         return Err(error);

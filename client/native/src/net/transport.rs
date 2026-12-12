@@ -100,28 +100,29 @@ pub struct Outbox {
 }
 
 #[derive(Clone, Copy)]
-enum SendClass { Bulk, Control, Input, Sunshine }
+enum SendClass { Bulk, Control, Input, Sunshine, Session }
 
 // Include packets still being written to TCP in these limits. A saturated file
 // or video producer waits before taking send_order, leaving room for input.
-const SEND_LIMITS: [usize; 4] = [8, 16, 32, 64];
-const OUTBOX_CAP: usize = SEND_LIMITS[0] + SEND_LIMITS[1] + SEND_LIMITS[2] + SEND_LIMITS[3];
+const SEND_LIMITS: [usize; 5] = [8, 16, 32, 64, 32];
+const OUTBOX_CAP: usize = SEND_LIMITS[0] + SEND_LIMITS[1] + SEND_LIMITS[2] + SEND_LIMITS[3] + SEND_LIMITS[4];
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl SendClass {
     fn for_kind(kind: Kind) -> Self {
         match kind {
             Kind::Input => Self::Input,
-            Kind::Control | Kind::FileAck | Kind::Bye => Self::Control,
+            Kind::Control | Kind::FileOffer | Kind::FileAck | Kind::Bye => Self::Control,
             Kind::SunshineStream => Self::Sunshine,
-            _ => Self::Bulk,
+            Kind::Video | Kind::FileChunk => Self::Bulk,
+            _ => Self::Session,
         }
     }
 }
 
 #[derive(Default)]
 struct OutboundFlow {
-    pending: Mutex<[usize; 4]>,
+    pending: Mutex<[usize; SEND_LIMITS.len()]>,
     available: std::sync::Condvar,
 }
 
@@ -199,12 +200,21 @@ impl Outbox {
     }
 
     pub fn send_raw(&self, kind: Kind, payload: &[u8]) -> Result<(), String> {
+        self.send_raw_with_capacity(kind, payload, kind != Kind::Bye)
+    }
+
+    /// Submit a packet from the UI without waiting for send capacity.
+    pub fn try_send_raw(&self, kind: Kind, payload: &[u8]) -> Result<(), String> {
+        self.send_raw_with_capacity(kind, payload, false)
+    }
+
+    fn send_raw_with_capacity(&self, kind: Kind, payload: &[u8], wait: bool) -> Result<(), String> {
         if kind == Kind::SunshineStream { return self.send_sunshine(payload); }
-        let permit = self.reserve(SendClass::for_kind(kind), kind != Kind::Bye)?;
+        let permit = self.reserve(SendClass::for_kind(kind), wait)?;
         let _order = self.send_order.lock().unwrap();
         let bytes = {
-            let mut guard = self.cipher.lock().unwrap();
-            match guard.as_mut().filter(|_| needs_e2ee(kind)) {
+            let mut cipher = self.cipher.lock().unwrap();
+            match cipher.as_mut().filter(|_| needs_e2ee(kind)) {
                 Some(cipher) => encode(kind, &cipher.encrypt(payload)),
                 None => encode(kind, payload),
             }
@@ -281,6 +291,7 @@ impl Conn {
                                                     match c.decrypt(&payload) {
                                                         Ok(p) => payload = p,
                                                         Err(e) => {
+                                                            drop(guard);
                                                             crate::app::log_line(&format!("解密失败：{e}"));
                                                             continue;
                                                         }
@@ -672,6 +683,8 @@ mod listener_tests {
         let (input_done, input_result) = mpsc::channel();
         let input_sender = thread::spawn(move || {
             input_done.send((|| {
+                out.try_send_raw(Kind::FileOffer, b"offer")?;
+                out.try_send_raw(Kind::Terminal, b"open")?;
                 out.send_raw(Kind::Input, b"down")?;
                 out.send_raw(Kind::Input, b"up")
             })()).unwrap();
