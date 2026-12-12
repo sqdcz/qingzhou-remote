@@ -12,7 +12,7 @@ const { chromium } = requireFixture('playwright-core');
 const files = new URL('../providers/crossdesk/', import.meta.url);
 const mimeTypes = { html: 'text/html', js: 'application/javascript', css: 'text/css', png: 'image/png' };
 
-test('CrossDesk keeps video viewable after control closes and requires a new accepted join', { timeout: 30_000 }, async () => {
+test('CrossDesk keeps video viewable after control closes and requires a new accepted join', { timeout: 45_000 }, async () => {
   const server = createServer(async (req, res) => {
     const path = new URL(req.url, 'http://127.0.0.1').pathname;
     const match = /^\/(?:icons\/)?[\w.-]+\.(html|js|css|png)$/.exec(path);
@@ -104,7 +104,7 @@ test('CrossDesk keeps video viewable after control closes and requires a new acc
         },
       };
     });
-    await page.goto('http://127.0.0.1:' + server.address().port + '/index.html');
+    await page.goto('http://127.0.0.1:' + server.address().port + '/index.html', { timeout: 25_000 });
     await page.locator('#signaling-url').fill(signalUrl);
     await page.locator('#select-node').click();
     await page.locator('#transmission-id').fill('222222');

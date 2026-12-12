@@ -666,11 +666,20 @@ mod handshake_tests {
         let conn = Conn::adopt(TcpStream::connect(addr).unwrap(), Path::Lan);
         let (mut peer, _) = listener.accept().unwrap();
 
-        // Keep the peer open and send downstream traffic without reading. The
-        // oversized write fills the TCP window regardless of outbox occupancy.
-        conn.out.tx.send(vec![0; 32 * 1024 * 1024]).unwrap();
+        // Keep the peer open and send downstream traffic without reading.
+        // Multiple batches build up backpressure even on Windows loopback,
+        // where the first write can fit despite its size.
+        let out = conn.out.clone();
+        let writer = thread::spawn(move || {
+            for _ in 0..1024 {
+                if out.tx.send(vec![0; 64 * 1024]).is_err() {
+                    break;
+                }
+            }
+        });
         peer.write_all(&encode(Kind::Video, b"still receiving")).unwrap();
         assert_eq!(conn.recv_timeout(TIMEOUT).unwrap(), (Kind::Video, b"still receiving".to_vec()));
+        writer.join().unwrap();
         let deadline = std::time::Instant::now() + WRITE_TIMEOUT * 3;
         while conn.alive() {
             assert!(std::time::Instant::now() < deadline, "blocked writer kept the connection alive");
