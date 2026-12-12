@@ -594,6 +594,21 @@ video {
   pointer-events: none;
 }
 .connected-overlay [hidden] { display: none !important; }
+#control-unavailable {
+  position: fixed;
+  bottom: calc(var(--safe-bottom) + 16px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - var(--safe-left) - var(--safe-right) - 24px);
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: #22252eef;
+  color: #fff;
+  text-align: center;
+}
+#control-unavailable p { margin: 0 0 6px; }
+#reconnect-control { pointer-events: auto; }
 #session-menu-shield {
   position: fixed;
   inset: 0;

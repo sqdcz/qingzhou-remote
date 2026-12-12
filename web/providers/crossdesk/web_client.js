@@ -25,6 +25,8 @@ const elements = {
   connectionStatusIndicator: document.getElementById("connection-status-indicator"),
   connectedStatusLed: document.getElementById("connected-status-led"),
   disconnectConnected: document.getElementById("disconnect-connected"),
+  controlUnavailable: document.getElementById("control-unavailable"),
+  reconnectControl: document.getElementById("reconnect-control"),
 };
 
 for (const label of [elements.clientVersion, elements.connectedClientVersion]) {
@@ -1559,7 +1561,9 @@ function bindDataChannel(channel, peer) {
   peer.crossdeskFiles?.browser?.bind(channel);
   let advertised = false;
   const opened = () => {
-    if (peer !== pc || control.dataChannel !== channel) return;
+    if (peer !== pc || control.dataChannel !== channel || channel.readyState !== "open") return;
+    connectionSession.controlLost = false;
+    updateControlAvailability();
     enableDataChannelUi(true);
     peer.crossdeskQos.start();
     // File support is determined by the registered channels, independently of QoS.
@@ -1578,11 +1582,15 @@ function bindDataChannel(channel, peer) {
   channel.addEventListener("open", opened);
   if (channel.readyState === "open") opened();
 
-  channel.addEventListener("close", () => {
+  const closed = () => {
     if (peer !== pc || control.dataChannel !== channel) return;
-    enableDataChannelUi(false);
     control.setDataChannel(null);
-  });
+    enableDataChannelUi(false);
+    connectionSession.controlLost = true;
+    updateControlAvailability();
+  };
+  channel.addEventListener("close", closed);
+  if (channel.readyState === "closed") closed();
 
 }
 
@@ -1737,6 +1745,7 @@ function disconnect() {
   }
   teardownPeerConnection();
   connectionSession = null;
+  updateControlAvailability();
   enableDataChannelUi(false);
   // Reset track index and clear display select options
   trackIndex = 0;
@@ -1755,18 +1764,21 @@ function hideConnectingOverlayOnFirstFrame() {
   
   const session = connectionSession;
   const firstFrame = () => {
-    if (!session || session !== connectionSession || !isConnectionSessionActive || session.firstFrame) return;
+    if (!session || session !== connectionSession || !isConnectionSessionActive) return false;
+    if (session.firstFrame) return true;
     session.firstFrame = true;
+    updateControlAvailability();
     if (joinDeliveryEnabled) sendSignaling({ type: "join_first_frame",
       transmission_id: session.transmissionId, request_id: String(session.id),
       elapsed_ms: Math.max(0, Math.round(signalingClock() - session.submittedAt)) },
       { label: "join_first_frame", suppressWarning: true });
+    return true;
   };
   // Use requestVideoFrameCallback if available (most accurate)
   if (elements.video.requestVideoFrameCallback) {
     let frameCallbackId = null;
     const callback = () => {
-      firstFrame();
+      if (!firstFrame()) return;
       if (elements.connectingOverlay) {
         elements.connectingOverlay.style.display = "none";
       }
@@ -1781,13 +1793,13 @@ function hideConnectingOverlayOnFirstFrame() {
   
   // Fallback: use loadeddata event (first frame decoded)
   const onFirstFrame = () => {
-    firstFrame();
+    elements.video.removeEventListener("loadeddata", onFirstFrame);
+    elements.video.removeEventListener("canplay", onFirstFrame);
+    if (!firstFrame()) return;
     window.CrossDeskSessionControls?.setVideoReady();
     if (elements.connectingOverlay) {
       elements.connectingOverlay.style.display = "none";
     }
-    elements.video.removeEventListener("loadeddata", onFirstFrame);
-    elements.video.removeEventListener("canplay", onFirstFrame);
   };
   
   // Try loadeddata first (more accurate - first frame decoded)
@@ -1855,6 +1867,12 @@ function updateStatusLed(ledElement, isConnected, showIndicator = true) {
 function enableConnectButton(enabled) {
   if (!elements.connectBtn) return;
   elements.connectBtn.disabled = !enabled;
+}
+
+function updateControlAvailability() {
+  if (elements.controlUnavailable) {
+    elements.controlUnavailable.hidden = !(connectionSession?.firstFrame && connectionSession.controlLost);
+  }
 }
 
 function enableDataChannelUi(enabled) {
@@ -1934,6 +1952,14 @@ if (elements.transmissionIdInput && elements.transmissionPwdInput) {
     setConnectionFeedback("请输入 6 位密码", "error");
   });
 }
+
+elements.reconnectControl?.addEventListener("click", () => {
+  if (!connectionSession?.controlLost || !connectionSession.firstFrame) return;
+  const sameDevice = getNormalizedTransmissionId() === connectionSession.transmissionId;
+  disconnect();
+  if (sameDevice) connect();
+  if (!isConnectionSessionActive) elements.connectBtn?.focus();
+});
 
 if (elements.disconnectBtn) {
   elements.disconnectBtn.addEventListener("click", disconnect);

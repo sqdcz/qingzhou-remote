@@ -117,6 +117,10 @@
 
           <!-- Shared Android/iOS interaction: independent orb, dismissible menu. -->
           <div id="connected-overlay" class="connected-overlay" style="display: none">
+            <div id="control-unavailable" hidden>
+              <p role="status">控制通道已断开，当前仅观看画面。</p>
+              <button id="reconnect-control" type="button">重新连接设备</button>
+            </div>
             <div id="cursor-locator" aria-hidden="true" hidden></div>
             <button id="session-menu-shield" type="button" aria-label="关闭控制菜单" hidden></button>
             <div id="virtual-mouse" role="group" aria-label="虚拟鼠标" style="display: none">
