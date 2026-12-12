@@ -41,7 +41,7 @@ fn sunshine_encrypted_session_gate_and_revocation() {
                 },
                 &worker_stop,
                 &geometry,
-                &inputs,
+                |event| inputs.send(event).is_ok(),
                 &others,
             );
         });
