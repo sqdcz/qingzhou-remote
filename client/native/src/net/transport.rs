@@ -190,7 +190,9 @@ impl Outbox {
     }
 
     pub fn capture_backpressured(&self) -> bool {
-        self.flow.pending.lock().unwrap().iter().sum::<usize>() >= 2
+        // Only media and file data can create a sustained backlog of large packets.
+        // Small control and input messages should not suppress capture.
+        self.flow.pending.lock().unwrap()[SendClass::Bulk as usize] >= 2
     }
 
     fn enqueue(&self, bytes: Vec<u8>, permit: SendPermit) -> Result<(), String> {
@@ -664,6 +666,22 @@ impl Drop for Listener {
 #[cfg(test)]
 mod listener_tests {
     use super::*;
+
+    #[test]
+    fn capture_backpressure_ignores_small_interactive_packets() {
+        let (tx, rx) = mpsc::sync_channel(OUTBOX_CAP);
+        let out = Outbox::new(tx, Arc::default(), Arc::default());
+        out.send_raw(Kind::Control, b"control").unwrap();
+        out.send_raw(Kind::Input, b"input").unwrap();
+        assert!(!out.capture_backpressured());
+
+        out.send_raw(Kind::Video, b"video").unwrap();
+        assert!(!out.capture_backpressured());
+        out.send_raw(Kind::FileChunk, b"file").unwrap();
+        assert!(out.capture_backpressured());
+        for _ in 0..3 { rx.recv().unwrap(); }
+        assert!(!out.capture_backpressured());
+    }
 
     #[test]
     fn stalled_bulk_does_not_own_the_input_send_lock() {

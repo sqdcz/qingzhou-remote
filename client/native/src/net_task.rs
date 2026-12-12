@@ -121,8 +121,7 @@ pub struct NetTask {
     pub fail_count: u32,
     diagnostics: route_diagnostics::RouteDiagnostics,
     forced_relay: Option<String>,
-    preferred_relay: Option<String>,
-    preferred_answer: Option<AnswerBack>,
+    trying_preferred_relay: bool,
     resume_until: Option<Instant>,
     resume_used: bool,
     deferred_resume: Option<(Instant, RelayGrant)>,
@@ -261,8 +260,7 @@ impl NetTask {
             fail_count: 0,
             diagnostics,
             forced_relay: None,
-            preferred_relay: None,
-            preferred_answer: None,
+            trying_preferred_relay: false,
             resume_until: None,
             resume_used: false,
             deferred_resume: None,
@@ -1375,8 +1373,7 @@ impl NetTask {
     fn clear_dial(&mut self, st: &mut State) {
         st.pending_pwd.clear();
         st.last_pwd.clear();
-        self.preferred_relay = None;
-        self.preferred_answer = None;
+        self.trying_preferred_relay = false;
         self.resume_until = None;
         self.resume_used = false;
         if let Some(signal) = &self.signal { signal.cancel_pending(st.pending_session); }
@@ -1407,19 +1404,6 @@ impl NetTask {
             crate::app::log_line(&format!("连接未建立：{reason}"));
             self.connection_failed(st, reason);
             return;
-        }
-        if self.preferred_relay.is_none() && self.registered_profile.as_ref().is_some_and(|p| matches!(p.policy, profile::SelectionPolicy::Automatic)) {
-            if let Some((signal, relay)) = self.diagnostics.preferred(&st.pending_peer.0) {
-                if signal == self.diagnostics.signal && !relay.is_empty() {
-                    self.preferred_relay = Some(relay.clone());
-                    self.diagnostics.relay = relay.clone();
-                    self.diagnostics.stage = "上次成功中继配对";
-                    self.expected_reply = Some((ab.session, Kind::RelayGrant));
-                    if let Some(sig) = &self.signal { sig.send(Msg::PreferredRelayRequest(PinnedRelayRequest { session:ab.session, target:st.pending_peer.0.clone(), relay })); }
-                    self.preferred_answer = Some(ab);
-                    return;
-                }
-            }
         }
         if let Some(relay) = &self.forced_relay {
             self.diagnostics.stage = "指定中继分配";
@@ -1538,21 +1522,9 @@ impl NetTask {
                     "{}：{e}",
                     if was_direct { "直连不通" } else { "中继不通" }
                 ));
-                if !was_direct && self.retry_auto_direct(st) { return; }
+                if !was_direct && self.retry_default_relay(st) { return; }
                 if was_direct && !self.connect_lan {
-                    self.diagnostics.stage = "中继分配";
-                    if let Some(s) = st.phase.as_mut() {
-                        if let ConnectPhase::Connecting { stage, .. } = s {
-                            *stage = "直连不通，切换到中继".to_string();
-                        }
-                    }
-                    if let Some(sig) = self.signal.as_ref() {
-                        self.expected_reply = Some((st.pending_session, Kind::RelayGrant));
-                        sig.send(Msg::RelayRequest(RelayRequest {
-                            session: st.pending_session,
-                            target: st.pending_peer.0.clone(),
-                        }));
-                    }
+                    self.request_fallback_relay(st, true);
                 } else {
                     if !self.connect_lan { self.diagnostics.stage = if e.starts_with("认证阶段：") { "中继身份认证" } else { "中继拨号与配对" }; }
                     let msg = if self.connect_lan {
@@ -1567,12 +1539,37 @@ impl NetTask {
     }
 
 
-    fn retry_auto_direct(&mut self, st: &mut State) -> bool {
-        let Some(answer) = self.preferred_answer.take() else { return false };
+    fn request_fallback_relay(&mut self, st: &mut State, use_remembered: bool) {
+        let Some(signal) = &self.signal else { return };
+        let session = st.pending_session;
+        let target = st.pending_peer.0.clone();
+        // A relay that worked on a previous network is useful only after direct dialing fails.
+        let preferred = self.diagnostics.preferred(&target).filter(|(address, relay)| {
+            use_remembered && address == &self.diagnostics.signal && !relay.is_empty()
+                && self.registered_profile.as_ref().is_some_and(|p| matches!(p.policy, profile::SelectionPolicy::Automatic))
+        });
+        self.trying_preferred_relay = preferred.is_some();
+        self.expected_reply = Some((session, Kind::RelayGrant));
+        let request = if let Some((_, relay)) = preferred {
+            self.diagnostics.relay = relay.clone();
+            self.diagnostics.stage = "上次成功中继配对";
+            Msg::PreferredRelayRequest(PinnedRelayRequest { session, target, relay })
+        } else {
+            self.diagnostics.relay.clear();
+            self.diagnostics.stage = "中继分配";
+            Msg::RelayRequest(RelayRequest { session, target })
+        };
+        if let Some(ConnectPhase::Connecting { stage, started, .. }) = &mut st.phase {
+            *stage = "直连不通，切换到中继".into();
+            *started = Instant::now();
+        }
+        signal.send(request);
+    }
+
+    fn retry_default_relay(&mut self, st: &mut State) -> bool {
+        if !self.trying_preferred_relay || self.signal.is_none() { return false; }
         self.connect_rx = None;
-        self.diagnostics.relay.clear();
-        self.expected_reply = Some((answer.session, Kind::AnswerBack));
-        self.on_answer_back(st, answer);
+        self.request_fallback_relay(st, false);
         true
     }
 
@@ -1589,7 +1586,7 @@ impl NetTask {
         }
         self.expected_reply = None;
         if !g.ok {
-            if self.retry_auto_direct(st) { return; }
+            if self.retry_default_relay(st) { return; }
             self.connection_failed(st, format!("中继不可用：{}", g.reason));
             return;
         }
@@ -1741,7 +1738,7 @@ impl NetTask {
         // 端到端加密也已经在握手（session::handshake_viewer）里启用了，
         // 必须在发 Auth 之前就装好，否则对方回的第一批加密帧会被当成解密失败丢掉。
         let stop = Arc::new(AtomicBool::new(false));
-        self.preferred_answer = None;
+        self.trying_preferred_relay = false;
         self.resume_until = None;
         self.diagnostics.stage = if self.connect_lan { "局域网等待批准" } else { "接收首帧" };
         let viewer = Viewer::start_for_peer(conn, screen, codec, stop.clone(), st.pending_peer.0.clone(), st.pending_session);
@@ -1819,7 +1816,7 @@ impl NetTask {
             let awaiting_approval = self.expected_reply == Some((st.pending_session, Kind::AnswerBack));
             let timeout = if awaiting_approval { SIGNAL_CONSENT_TIMEOUT + Duration::from_secs(10) } else { Duration::from_secs(18) };
             if started.elapsed() > timeout {
-                if self.retry_auto_direct(st) { return; }
+                if self.retry_default_relay(st) { return; }
                 self.clear_dial(st);
                 self.connection_failed(st, if awaiting_approval { "等待对方批准超时" } else { "连接超时，请确认对方在线" }.into());
                 return;
@@ -2309,6 +2306,109 @@ mod registration_tests {
         assert!(matches!(state.phase, Some(ConnectPhase::Failed(_))));
         assert!(task.connect_rx.is_none());
         assert!(!task.route_diagnostics().contains("test-token"));
+    }
+
+    #[test]
+    fn remembered_relay_waits_for_the_id_direct_attempt() {
+        const SESSION: SessionId = 71;
+        const PEER: &str = "222222222";
+        const PASSWORD: &str = "fixture password";
+        const RELAY: &str = "127.0.0.1:21117";
+        let timeout = Duration::from_secs(3);
+        for reachable in [true, false] {
+            let signal_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = signal_listener.local_addr().unwrap().to_string();
+            let registration = std::thread::spawn(move || {
+                let mut signal = Conn::adopt(signal_listener.accept().unwrap().0, transport::Path::Unknown);
+                assert_eq!(signal.recv_timeout(timeout).unwrap().0, Kind::Hello);
+                signal.send(&Msg::HelloAck(HelloAck { ok: true, reason: String::new(), server_time: 0, observed: None })).unwrap();
+                signal
+            });
+            let ctx = egui::Context::default();
+            let mut task = NetTask::new();
+            task.signal = Some(SignalClient::connect(&nodes::NodeConfig::single(address.clone()),
+                Hello { id: "111111111".into(), name: "fixture".into(), platform: Platform::Windows, version: "fixture".into() },
+                ctx.clone(), &AtomicBool::new(false), false, false).unwrap());
+            let mut signal = registration.join().unwrap();
+            let recv_signal = |signal: &mut Conn| {
+                let deadline = Instant::now() + timeout;
+                loop {
+                    let frame = signal.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+                    if frame.0 != Kind::Heartbeat { return frame; }
+                }
+            };
+            task.registered_profile = Some(crate::store::official_profile());
+            task.diagnostics.relay = RELAY.into();
+            task.diagnostics.success(PEER, &address, "中继");
+            task.diagnostics.relay.clear();
+            let mut state = State::default();
+            state.pending_session = SESSION;
+            state.pending_peer = (PEER.into(), "host".into());
+            state.pending_pwd = PASSWORD.into();
+            state.phase = Some(ConnectPhase::Connecting { peer: "host".into(), stage: String::new(), started: Instant::now() });
+            task.request_peer(&mut state);
+            assert_eq!(recv_signal(&mut signal).0, Kind::Connect);
+            // Exercise the real SignalClient route, with an approval from the fixture signaling server.
+            signal.send(&Msg::AnswerBack(AnswerBack {
+                session: SESSION, accept: true, reason: String::new(), peer_name: "host".into(),
+                peer_platform: Platform::Windows, candidates: Vec::new(),
+            })).unwrap();
+            let deadline = Instant::now() + timeout;
+            while task.expected_reply == Some((SESSION, Kind::AnswerBack)) {
+                task.pump_signal(&mut state, &ctx);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (kind, payload) = recv_signal(&mut signal);
+            assert_eq!(kind, Kind::DataPortQuery);
+            assert_eq!(decode::<DataPortQuery>(&payload).unwrap().id, PEER);
+            assert!(!task.trying_preferred_relay);
+            let listener = reachable.then(|| TcpListener::bind("127.0.0.1:0").unwrap());
+            let addr = listener.as_ref().map(|listener| listener.local_addr().unwrap().to_string()).unwrap_or_default();
+            signal.send(&Msg::DataPortAck(DataPortAck { id: "111111111".into(), addr })).unwrap();
+            let deadline = Instant::now() + timeout;
+            while task.peer_data_addr.is_none() {
+                task.pump_signal(&mut state, &ctx);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            task.pump_candidate_wait(&state);
+            if let Some(listener) = listener {
+                listener.set_nonblocking(true).unwrap();
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("direct TCP connection did not reach the host: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut host = Conn::adopt(stream, transport::Path::Lan);
+                crate::net::session::handshake_host(&mut host, Some(SESSION), PASSWORD, (96, 64), timeout).unwrap();
+                let (viewer, _, _) = task.connect_rx.as_ref().unwrap().recv_timeout(timeout).unwrap().unwrap();
+                assert_eq!(viewer.path, transport::Path::Lan);
+                assert_eq!(task.expected_reply, None);
+            } else {
+                let deadline = Instant::now() + timeout;
+                while !task.trying_preferred_relay {
+                    task.pump_connect_attempt(&mut state);
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let (kind, payload) = recv_signal(&mut signal);
+                assert_eq!(kind, Kind::RelayRequest);
+                let request = decode::<PinnedRelayRequest>(&payload).unwrap();
+                assert_eq!((request.session, request.target.as_str(), request.relay.as_str()), (SESSION, PEER, RELAY));
+                task.on_relay_grant(&mut state, RelayGrant { session: SESSION, ok: false, reason: "unavailable".into(),
+                    relay: String::new(), token: String::new(), as_host: false });
+                let (kind, payload) = recv_signal(&mut signal);
+                assert_eq!(kind, Kind::RelayRequest);
+                assert!(decode::<PinnedRelayRequest>(&payload).is_err());
+                assert_eq!(decode::<RelayRequest>(&payload).unwrap().target, PEER);
+            }
+        }
     }
 
     #[test]
