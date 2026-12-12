@@ -134,8 +134,24 @@ fn valid_name(name: &str) -> bool {
 }
 
 pub(crate) fn provision(db: &Db, args: &[String]) -> Result<String, String> {
-    let usage =
-        "用法：qzoj-server account create <账号> | bind <账号> <设备ID> | unbind <账号> <设备ID>";
+    let usage = "用法：qzoj-server account create <账号> | lookup-email <已验证邮箱> | bind <账号> <设备ID> | unbind <账号> <设备ID>";
+    if let [command, address] = args {
+        if command == "lookup-email" {
+            let address = email::normalize_email(address).map_err(|_| "邮箱格式无效")?;
+            let conn = db.lock().map_err(|_| "数据库不可用")?;
+            let owner: String = conn
+                .query_row(
+                    "SELECT owner FROM qz_verified_emails WHERE email=?1",
+                    [&address],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|err| err.to_string())?
+                .ok_or("没有找到该已验证邮箱的账号")?;
+            let devices = owned_devices(&conn, &owner).map_err(|err| err.to_string())?;
+            return Ok(json!({"account":owner,"email":address,"devices":devices}).to_string());
+        }
+    }
     let name = args.get(1).ok_or(usage)?;
     if !valid_name(name) {
         return Err("账号须为 1–64 位 ASCII 字母、数字、点、下划线或连字符".into());
@@ -174,6 +190,21 @@ pub(crate) fn provision(db: &Db, args: &[String]) -> Result<String, String> {
         }
         _ => Err(usage.into()),
     }
+}
+
+fn owned_devices(conn: &Connection, owner: &str) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT d.id,d.name,d.platform,d.online,d.last_seen FROM devices d
+         JOIN qz_owned_devices o ON o.device=d.id WHERE o.owner=?1 ORDER BY d.id",
+    )?;
+    let rows = stmt.query_map([owner], |row| {
+        Ok(json!({
+            "id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?,
+            "platform": row.get::<_, String>(2)?, "online": row.get::<_, bool>(3)?,
+            "last_seen": row.get::<_, i64>(4)?,
+        }))
+    })?;
+    rows.collect()
 }
 
 type Reply = (u16, Value);
@@ -407,23 +438,7 @@ pub(crate) fn route(
             }
             ("GET", "/account/devices") => {
                 let owner = authenticated(&conn, auth)?.owner;
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT d.id,d.name,d.platform,d.online,d.last_seen FROM devices d
-                     JOIN qz_owned_devices o ON o.device=d.id WHERE o.owner=?1 ORDER BY d.id",
-                    )
-                    .map_err(internal)?;
-                let devices = stmt
-                    .query_map([&owner], |r| {
-                        Ok(json!({
-                            "id": r.get::<_,String>(0)?, "name": r.get::<_,String>(1)?,
-                            "platform": r.get::<_,String>(2)?, "online": r.get::<_,bool>(3)?,
-                            "last_seen": r.get::<_,i64>(4)?,
-                        }))
-                    })
-                    .map_err(internal)?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(internal)?;
+                let devices = owned_devices(&conn, &owner).map_err(internal)?;
                 Ok((200, json!({"account":owner,"devices":devices})))
             }
             ("GET", "/account/sessions") => {

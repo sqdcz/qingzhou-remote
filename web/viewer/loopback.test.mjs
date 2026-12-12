@@ -499,6 +499,22 @@ try {
   assert(input.some(event => event.join(',') === '1,65,true'));
   assert(input.some(event => event.join(',') === '1,65,false'));
   assert.equal(await page.locator('#disconnect').evaluate(element => document.activeElement === element), true);
+
+  // Refocusing the canvas with a key still held must not re-arm that key.
+  const afterEscape = input.length;
+  await page.locator('#screen').focus();
+  await page.keyboard.down('b');
+  await page.locator('#disconnect').focus();
+  await page.locator('#screen').focus();
+  await page.keyboard.down('b'); // Trusted auto-repeat because the key was never lifted.
+  await page.keyboard.up('b');
+  await page.keyboard.press('b');
+  await page.keyboard.press('c'); // A reliable marker after the focus transitions.
+  await waitUntil(() => input.slice(afterEscape).some(event => event.join(',') === '1,67,false'), 'key input after refocusing');
+  assert.deepEqual(input.slice(afterEscape).filter(event => event[0] === 1 && event[1] === 66),
+    [[1, 66, true], [1, 66, false], [1, 66, true], [1, 66, false]]);
+  await page.locator('#disconnect').focus();
+
   feedback(5, 2, 3, true, 0, false);
   await pointer.waitFor();
   // Enlarge the desktop to one CSS pixel per source pixel, at an integral raster origin.
@@ -545,6 +561,10 @@ try {
   await page.locator('#screen').focus();
   assert.notEqual(await page.locator('#screen').evaluate(el => getComputedStyle(el).cursor), 'none');
   assert.equal(await page.locator('#remote-pointer').isVisible(), false);
+  const afterReconnect = input.length;
+  await page.keyboard.press('d');
+  await waitUntil(() => input.slice(afterReconnect).some(event => event.join(',') === '1,68,false'), 'key input after reconnect');
+  assert.deepEqual(input.slice(afterReconnect), [[1, 68, true], [1, 68, false]]);
   tamper();
   await page.getByText('画面数据未通过加密验证').waitFor();
   assert.equal(await page.locator('#screen').isVisible(), false);

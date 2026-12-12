@@ -256,11 +256,12 @@ impl Capturer for WinCapturer {
 
 pub struct WinInjector {
     held: Vec<MouseButton>,
+    held_keys: Vec<u16>,
 }
 
 impl WinInjector {
     pub fn new() -> Result<Self, String> {
-        Ok(Self { held: Vec::new() })
+        Ok(Self { held: Vec::new(), held_keys: Vec::new() })
     }
 
     fn button(&mut self, button: MouseButton, down: bool, deliver: impl FnOnce(Input) -> Result<(), String>) -> Result<(), String> {
@@ -272,7 +273,12 @@ impl WinInjector {
 
     fn mouse_at(&mut self, x: i32, y: i32, action: &MouseKind,
         position: impl FnOnce(i32, i32) -> Result<(), String>, deliver: impl FnOnce(Input) -> Result<(), String>) -> Result<(), String> {
-        position(x, y)?;
+        if let Err(error) = position(x, y) {
+            if let MouseKind::Up(button) = action {
+                if self.held.contains(button) { self.button(*button, false, deliver)?; }
+            }
+            return Err(error);
+        }
         match action {
             MouseKind::Move => Ok(()),
             MouseKind::Down(b) | MouseKind::Up(b) => self.button(*b, matches!(action, MouseKind::Down(_)), deliver),
@@ -283,8 +289,16 @@ impl WinInjector {
         }
     }
 
-    fn release_buttons(&mut self, mut deliver: impl FnMut(Input) -> Result<(), String>) {
+    fn key(&mut self, key: u16, down: bool, deliver: impl FnOnce(Input) -> Result<(), String>) -> Result<(), String> {
+        deliver(key_input(key, down))?;
+        self.held_keys.retain(|held| *held != key);
+        if down { self.held_keys.push(key); }
+        Ok(())
+    }
+
+    fn release_held_input(&mut self, mut deliver: impl FnMut(Input) -> Result<(), String>) {
         for button in self.held.drain(..) { let _ = deliver(button_input(button, false)); }
+        for key in self.held_keys.drain(..).rev() { let _ = deliver(key_input(key, false)); }
     }
 }
 
@@ -300,9 +314,16 @@ fn button_input(button: MouseButton, down: bool) -> Input {
     Input { kind: INPUT_MOUSE, u: InputUnion { mouse: MouseInput { flags, ..Default::default() } } }
 }
 
+fn key_input(vk: u16, down: bool) -> Input {
+    Input {
+        kind: INPUT_KEYBOARD,
+        u: InputUnion { key: KeyInput { vk, scan: 0, flags: if down { 0 } else { KEYEVENTF_KEYUP }, time: 0, extra: 0 } },
+    }
+}
+
 impl Drop for WinInjector {
     fn drop(&mut self) {
-        self.release_buttons(send);
+        self.release_held_input(send);
     }
 }
 
@@ -332,10 +353,7 @@ impl Injector for WinInjector {
                     }, send)?;
                 }
                 InputKind::Key { code, down } => {
-                    send(Input {
-                        kind: INPUT_KEYBOARD,
-                        u: InputUnion { key: KeyInput { vk: *code as u16, scan: 0, flags: if *down { 0 } else { KEYEVENTF_KEYUP }, time: 0, extra: 0 } },
-                    })?;
+                    self.key(*code as u16, *down, send)?;
                 }
                 InputKind::Text(s) => {
                     // Unicode 方式发送，中文也能进
@@ -396,9 +414,39 @@ mod pointer_tests {
             }
             injector.button(MouseButton::Left, false, |_| Ok(())).unwrap();
             let mut flags = Vec::new();
-            injector.release_buttons(|input| { flags.push(unsafe { input.u.mouse.flags }); Ok(()) });
+            injector.release_held_input(|input| { flags.push(unsafe { input.u.mouse.flags }); Ok(()) });
             assert_eq!(flags, [MOUSEEVENTF_RIGHTUP]);
         }
+    }
+
+    #[test]
+    fn losing_cursor_access_still_releases_a_held_button() {
+        let mut injector = WinInjector::new().unwrap();
+        injector.button(MouseButton::Left, true, |_| Ok(())).unwrap();
+        let mut flags = Vec::new();
+        injector.mouse_at(0, 0, &MouseKind::Up(MouseButton::Left),
+            |_, _| Err("desktop unavailable".into()),
+            |input| { flags.push(unsafe { input.u.mouse.flags }); Ok(()) }).unwrap_err();
+        assert_eq!(flags, [MOUSEEVENTF_LEFTUP]);
+        assert!(injector.held.is_empty());
+    }
+
+    #[test]
+    fn disconnect_releases_keys_in_reverse_order() {
+        let mut injector = WinInjector::new().unwrap();
+        injector.key(0x12, true, |_| Err("denied".into())).unwrap_err();
+        for key in [0x10, 0x11, 0x43, 0x43] {
+            injector.key(key, true, |_| Ok(())).unwrap();
+        }
+        injector.key(0x11, false, |_| Ok(())).unwrap();
+        let mut released = Vec::new();
+        injector.release_held_input(|input| {
+            let key = unsafe { input.u.key };
+            assert_eq!(key.flags, KEYEVENTF_KEYUP);
+            released.push(key.vk);
+            Ok(())
+        });
+        assert_eq!(released, [0x43, 0x10]);
     }
 
     // A one-pixel cursor with a nonzero hotspot detects offset and DPI rescaling.

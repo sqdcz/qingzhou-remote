@@ -743,8 +743,12 @@ pub fn devices(ui: &mut egui::Ui, st: &mut State) {
             });
             if let Some(list) = &account.list {
                 if list.devices.is_empty() {
-                    ui.strong("此账号暂无设备");
-                    ui.label("请管理员将设备绑定到此账号，完成后点击刷新设备。");
+                    ui.strong("已登录。此账号还没有管理员分配的设备。");
+                    ui.label("需要核对分配记录时，可向管理员提供本机设备 ID。");
+                    if ui.button("复制本机设备 ID").clicked() {
+                        ui.ctx().copy_text(st.id.clone());
+                        account.notice = "已复制本机设备 ID";
+                    }
                 }
                 for d in &list.devices {
                     egui::Frame::new()

@@ -215,7 +215,7 @@ internal fun HomeScreen(
                         }
                     }
                     pageState.SaveableStateProvider(HomePage.Devices.name) {
-                        AccountDevices(directory, { onPageChange(HomePage.Account) }) { fillTarget(it) }
+                        AccountDevices(directory, deviceId, { onPageChange(HomePage.Account) }) { fillTarget(it) }
                     }
                 }
                 HomePage.Account -> {

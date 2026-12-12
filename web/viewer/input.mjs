@@ -153,6 +153,8 @@ export function installInput(canvas, session, getScreen, leaveControl, localPoin
     const code = KEYS.get(event.code)?.[platform === 2 ? 1 : 0];
     if (code === undefined) return;
     event.preventDefault();
+    // Focus loss releases held keys. Only a fresh press can re-arm one.
+    if (event.repeat && !keys.has(event.code)) return;
     if (session.input(keyPayload(code, true))) keys.set(event.code, code);
   });
   listen(canvas, 'keyup', event => {

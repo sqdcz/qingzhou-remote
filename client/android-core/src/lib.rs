@@ -739,7 +739,10 @@ impl Core {
         self.direct_rx = None;
         self.direct_wait_until = None;
         self.pending_cands.clear();
-        if let Some(v) = self.viewer.take() { let _ = v.outbox().send_raw(Kind::Bye, &[]); v.stop(); }
+        if let Some(v) = self.viewer.take() {
+            v.outbox().try_send_bye();
+            v.stop();
+        }
         self.announced_connected = false;
         self.first_frame_deadline = None;
     }

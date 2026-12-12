@@ -89,10 +89,9 @@ pub struct Outbox {
     cipher: Arc<Mutex<Option<Cipher>>>,
 }
 
-/// 发件箱通道容量。用有界通道会把 UI 线程卡死：
-/// `send()` 在写线程跟不上时会阻塞，整个界面就冻住了。
-/// 上限给得足够大，正常远控用不到，真满了说明对端已经不可达。
+/// 发送队列满时，普通发送会等待写线程。会话关闭使用非阻塞的 Bye。
 const OUTBOX_CAP: usize = 8192;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Outbox {
     /// Bound GameStream latency and memory independently of the session writer.
@@ -131,6 +130,11 @@ impl Outbox {
             }
         };
         self.tx.send(bytes).map_err(|_| "连接已关闭".to_string())
+    }
+
+    pub fn try_send_bye(&self) {
+        // Bye is unencrypted. A reset must not wait on encryption or a full write queue.
+        let _ = self.tx.try_send(encode(Kind::Bye, &[]));
     }
 
     pub fn send_raw(&self, kind: Kind, payload: &[u8]) -> Result<(), String> {
@@ -177,6 +181,7 @@ impl Conn {
     /// 返回的第二个值是"发送端"，可以克隆给别的线程用。
     pub fn adopt(stream: TcpStream, path: Path) -> Self {
         stream.set_nodelay(true).ok();
+        let write_timeout = stream.set_write_timeout(Some(WRITE_TIMEOUT));
         let peer = stream
             .peer_addr()
             .map(|a| a.to_string())
@@ -198,6 +203,10 @@ impl Conn {
         let mut wr = stream;
         if rd.is_none() {
             crate::warn("TCP 句柄复制失败（fd 可能耗尽），会话立即标记为断开");
+            closer.store(true, Ordering::Relaxed);
+        }
+        if let Err(error) = write_timeout {
+            crate::warn(&format!("无法设置 TCP 写入超时：{error}"));
             closer.store(true, Ordering::Relaxed);
         }
 
@@ -285,7 +294,8 @@ impl Conn {
                             stream_packets += usize::from(bytes.get(4) == Some(&(Kind::SunshineStream as u8)));
                             batch.extend_from_slice(&bytes);
                         }
-                        if wr.write_all(&batch).is_err() {
+                        if let Err(error) = wr.write_all(&batch) {
+                            crate::warn(&format!("TCP 写入失败，会话已断开：{error}"));
                             break 'outer;
                         }
                         stream_pending.fetch_sub(stream_packets, Ordering::AcqRel);
@@ -647,6 +657,56 @@ mod handshake_tests {
             socket.shutdown(Shutdown::Write).unwrap();
         });
         (Conn::adopt(stream, Path::Relay), peer)
+    }
+
+    #[test]
+    fn stalled_writer_closes_connection_and_allows_a_fresh_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conn = Conn::adopt(TcpStream::connect(addr).unwrap(), Path::Lan);
+        let (mut peer, _) = listener.accept().unwrap();
+
+        // Keep the peer open and send downstream traffic without reading. The
+        // oversized write fills the TCP window regardless of outbox occupancy.
+        conn.out.tx.send(vec![0; 32 * 1024 * 1024]).unwrap();
+        peer.write_all(&encode(Kind::Video, b"still receiving")).unwrap();
+        assert_eq!(conn.recv_timeout(TIMEOUT).unwrap(), (Kind::Video, b"still receiving".to_vec()));
+        let deadline = std::time::Instant::now() + WRITE_TIMEOUT * 3;
+        while conn.alive() {
+            assert!(std::time::Instant::now() < deadline, "blocked writer kept the connection alive");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let retry = Conn::adopt(TcpStream::connect(addr).unwrap(), Path::Lan);
+        let (peer, _) = listener.accept().unwrap();
+        let peer = Conn::adopt(peer, Path::Lan);
+        retry.send_raw(Kind::Input, b"new session input").unwrap();
+        assert_eq!(peer.recv_timeout(TIMEOUT).unwrap(), (Kind::Input, b"new session input".to_vec()));
+    }
+
+    #[test]
+    fn disconnect_does_not_wait_for_a_busy_outbox() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let out = Outbox {
+            stream_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            send_order: Arc::new(Mutex::new(())),
+            cipher: Arc::new(Mutex::new(None)),
+            tx,
+        };
+        out.tx.send(vec![1]).unwrap();
+        let order = out.send_order.lock().unwrap();
+        let bye = out.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let cleanup = thread::spawn(move || {
+            bye.try_send_bye();
+            done_tx.send(()).unwrap();
+        });
+        done_rx.recv_timeout(TIMEOUT).unwrap();
+        cleanup.join().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), vec![1]);
+        out.try_send_bye();
+        assert_eq!(rx.try_recv().unwrap(), encode(Kind::Bye, &[]));
+        drop(order);
     }
 
     #[test]

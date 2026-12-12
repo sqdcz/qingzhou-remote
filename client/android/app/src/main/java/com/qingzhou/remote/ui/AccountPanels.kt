@@ -7,7 +7,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.qingzhou.remote.NodePlan
 import com.qingzhou.remote.Prefs
@@ -85,8 +87,9 @@ internal fun AccountPanel(directory: AccountDirectory, plan: NodePlan, onApply: 
 }
 
 @Composable
-internal fun AccountDevices(directory: AccountDirectory, openAccount: () -> Unit, fill: (String) -> Unit) {
+internal fun AccountDevices(directory: AccountDirectory, deviceId: String, openAccount: () -> Unit, fill: (String) -> Unit) {
     val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
     var visibleDevices by rememberSaveable(directory.account) { mutableIntStateOf(12) }
     var visibleTailDevices by rememberSaveable(directory.account) { mutableIntStateOf(12) }
     DeviceCard("账号设备") {
@@ -95,9 +98,19 @@ internal fun AccountDevices(directory: AccountDirectory, openAccount: () -> Unit
             TextButton(onClick = openAccount) { Text("接入账号") }
         } else {
             Text(directory.account, style = MaterialTheme.typography.bodySmall)
-            if (directory.notice.isNotEmpty()) Text(directory.notice)
-            else if (directory.devices.isEmpty()) Text(if (directory.busy) "正在加载设备…" else "暂无账号设备。")
-            directory.devices.take(visibleDevices).forEach { device ->
+            val devices = directory.devices
+            when {
+                directory.notice.isNotEmpty() -> Text(directory.notice)
+                devices == null -> Text("正在加载设备…")
+                devices.isEmpty() -> {
+                    Text("已登录。此账号还没有管理员分配的设备。", style = MaterialTheme.typography.titleSmall)
+                    Text("需要核对分配记录时，可向管理员提供本机设备 ID。")
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(deviceId)) }) {
+                        Text("复制本机设备 ID")
+                    }
+                }
+            }
+            devices.orEmpty().take(visibleDevices).forEach { device ->
                 HorizontalDivider()
                 Text(device.name.ifBlank { device.id })
                 Text(listOf(device.id, device.platform, if (device.online) "在线" else "离线").filter(String::isNotBlank).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
@@ -107,7 +120,7 @@ internal fun AccountDevices(directory: AccountDirectory, openAccount: () -> Unit
                 }
                 TextButton(onClick = { fill(device.id) }) { Text("填入设备 ID") }
             }
-            if (visibleDevices < directory.devices.size) {
+            if (visibleDevices < devices.orEmpty().size) {
                 TextButton(onClick = { visibleDevices += 12 }) { Text("显示更多账号设备") }
             }
             if (directory.tailStatus.isNotEmpty() || directory.tailDevices.isNotEmpty()) {

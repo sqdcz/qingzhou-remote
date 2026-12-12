@@ -282,6 +282,54 @@ fn direct_email_login_reuses_verified_owner_and_isolates_profiles() {
 }
 
 #[test]
+fn operator_email_lookup_reports_only_allocations_for_the_verified_account() {
+    let db = crate::db::open(Path::new(":memory:"), false).unwrap();
+    let operator = |args: &[&str]| {
+        provision(&db, &args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+    };
+    let alice = login_request(&db, "alice@example.test");
+    let bob = login_request(&db, "bob@example.test");
+    assert!(operator(&["lookup-email", &alice.email]).is_err());
+    assert!(operator(&["lookup-email", "invalid-address"]).is_err());
+
+    let alice_token = verify_login(&db, &login_verification(&alice)).unwrap().1;
+    let bob_token = verify_login(&db, &login_verification(&bob)).unwrap().1;
+    let directory = |token: &Value| {
+        let auth = format!("Bearer {}", token["access_token"].as_str().unwrap());
+        let (status, list) = call(&db, "GET", "/account/devices", &auth, Value::Null);
+        assert_eq!(status, 200);
+        list
+    };
+    let lookup = || -> Value {
+        serde_json::from_str(&operator(&["lookup-email", " alice@EXAMPLE.TEST "]).unwrap()).unwrap()
+    };
+    let alice_owner = alice_token["account"].as_str().unwrap();
+    let bob_owner = bob_token["account"].as_str().unwrap();
+    assert_eq!(lookup(), json!({"account":alice_owner,"email":alice.email,"devices":[]}));
+    assert_eq!(directory(&alice_token)["devices"], json!([]));
+
+    let id = "123456789";
+    crate::db::upsert_device(
+        &db,
+        &crate::model::DeviceHello {
+            id: id.to_owned(),
+            name: "Isolated fixture".to_owned(),
+            platform: "test".to_owned(),
+            version: "1".to_owned(),
+        },
+    )
+    .unwrap();
+    assert_eq!(directory(&alice_token)["devices"], json!([]));
+    operator(&["bind", alice_owner, id]).unwrap();
+    assert!(operator(&["bind", bob_owner, id]).is_err());
+    let devices = directory(&alice_token)["devices"].clone();
+    assert_eq!(devices.as_array().unwrap().len(), 1);
+    assert_eq!(devices[0]["id"], id);
+    assert_eq!(lookup()["devices"], devices);
+    assert_eq!(directory(&bob_token)["devices"], json!([]));
+}
+
+#[test]
 fn direct_email_login_bounds_attempts_resends_expiry_and_failed_delivery() {
     let db = crate::db::open(Path::new(":memory:"), false).unwrap();
     let email = "alice@example.test";

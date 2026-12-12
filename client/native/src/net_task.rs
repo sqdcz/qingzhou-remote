@@ -1181,7 +1181,7 @@ impl NetTask {
                     end_reason = Some(if self.connect_lan && stats.frames == 0 {
                         if self.lan_approved_at.is_some() { "对方已批准，数据通道在收到首帧前断开" }
                         else { "等待批准时连接已关闭，请确认对方是否拒绝或取消" }
-                    } else { "数据通道已断开" });
+                    } else if viewer.input_failed() { "键鼠发送中断，远程会话已结束" } else { "数据通道已断开" });
                     switch_relay = !self.resume_used && !viewer.peer_closed.load(Ordering::Acquire);
                 } else if stats.frames == 0 && self.connect_lan {
                     if self.lan_approved_at.is_some_and(|at| at.elapsed() >= FIRST_FRAME_TIMEOUT) {
@@ -1211,6 +1211,11 @@ impl NetTask {
                 }
             }
             Active::Hosting { host, stop } => {
+                if let Some(error) = host.take_input_error() {
+                    let message = format!("远程输入失败：{error}");
+                    crate::app::log_line(&message);
+                    st.toast(message);
+                }
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
                     keep_host = !self.resume_used && !host.peer_closed.load(Ordering::Acquire)
                         && st.host_grant.as_ref().is_some_and(|g| !g.revoked.load(Ordering::Acquire))

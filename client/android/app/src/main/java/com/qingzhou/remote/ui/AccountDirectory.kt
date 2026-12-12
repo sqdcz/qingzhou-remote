@@ -84,7 +84,7 @@ internal class AccountDirectory(context: Context, private val onOfficialLogin: (
     val hasSyncGrant get() = hasSyncScope(scope)
     var sessions by mutableStateOf<List<AccountSession>?>(null)
         private set
-    var devices by mutableStateOf(emptyList<DirectoryDevice>())
+    var devices by mutableStateOf<List<DirectoryDevice>?>(null)
         private set
     var tailDevices by mutableStateOf(emptyList<TailDevice>())
         private set
@@ -249,7 +249,7 @@ internal class AccountDirectory(context: Context, private val onOfficialLogin: (
         account = ""
         scope = DIRECTORY_SCOPE
         sessions = null
-        devices = emptyList()
+        devices = null
         tailDevices = emptyList()
         tailStatus = ""
         persist()

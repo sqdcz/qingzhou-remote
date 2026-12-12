@@ -91,108 +91,125 @@ impl AtomicCounter {
 /// 只负责写的半条连接。可以随便克隆给多个线程。
 #[derive(Clone)]
 pub struct Outbox {
-    stream_pending: Arc<std::sync::atomic::AtomicUsize>,
-    // Keep nonce allocation and enqueue in one order across producers.
+    // Allocate the encrypted sequence number and enqueue in the same order.
     send_order: Arc<Mutex<()>>,
-    tx: mpsc::SyncSender<Vec<u8>>,
-    outstanding: Arc<std::sync::atomic::AtomicUsize>,
-    /// 端到端加密器（None = 不加密，信令通道就是 None）
+    tx: mpsc::SyncSender<OutboundPacket>,
+    flow: Arc<OutboundFlow>,
+    closer: Arc<AtomicBool>,
     cipher: Arc<Mutex<Option<Cipher>>>,
 }
 
-/// 发件箱通道容量。用有界通道会把 UI 线程卡死：
-/// `send()` 在写线程跟不上时会阻塞，整个界面就冻住了。
-/// 上限给得足够大，正常远控用不到，真满了说明对端已经不可达。
-const OUTBOX_CAP: usize = 8192;
+#[derive(Clone, Copy)]
+enum SendClass { Bulk, Control, Input, Sunshine }
+
+// Include packets still being written to TCP in these limits. A saturated file
+// or video producer waits before taking send_order, leaving room for input.
+const SEND_LIMITS: [usize; 4] = [8, 16, 32, 64];
+const OUTBOX_CAP: usize = SEND_LIMITS[0] + SEND_LIMITS[1] + SEND_LIMITS[2] + SEND_LIMITS[3];
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl SendClass {
+    fn for_kind(kind: Kind) -> Self {
+        match kind {
+            Kind::Input => Self::Input,
+            Kind::Control | Kind::FileAck | Kind::Bye => Self::Control,
+            Kind::SunshineStream => Self::Sunshine,
+            _ => Self::Bulk,
+        }
+    }
+}
+
+#[derive(Default)]
+struct OutboundFlow {
+    pending: Mutex<[usize; 4]>,
+    available: std::sync::Condvar,
+}
+
+struct SendPermit {
+    flow: Arc<OutboundFlow>,
+    class: usize,
+}
+
+impl Drop for SendPermit {
+    fn drop(&mut self) {
+        self.flow.pending.lock().unwrap()[self.class] -= 1;
+        self.flow.available.notify_all();
+    }
+}
+
+struct OutboundPacket {
+    bytes: Vec<u8>,
+    permit: SendPermit,
+}
 
 impl Outbox {
-    /// Bound GameStream latency and memory independently of the session writer.
-    pub fn send_sunshine(&self, payload: &[u8]) -> Result<(),String> {
-        let until = std::time::Instant::now() + Duration::from_millis(15);
-        let _order = loop {
-            if let Ok(order) = self.send_order.try_lock() { break order; }
-            if std::time::Instant::now() >= until { return Err("串流发送繁忙".into()); }
-            std::thread::sleep(Duration::from_micros(200));
-        };
-        if self.stream_pending.load(Ordering::Acquire) >= 64 { return Err("串流发送队列已满".into()); }
-        let mut guard = self.cipher.lock().unwrap();
-        let c = guard.as_mut().ok_or("串流需要已加密认证的会话")?;
-        let bytes = encode(Kind::SunshineStream, &c.encrypt(payload));
-        self.stream_pending.fetch_add(1, Ordering::AcqRel);
-        self.outstanding.fetch_add(1, Ordering::Relaxed);
-        self.tx.try_send(bytes).map_err(|_| {
-            self.stream_pending.fetch_sub(1, Ordering::AcqRel);
-            self.outstanding.fetch_sub(1, Ordering::Relaxed);
-            "串流发送队列不可用".into()
-        })
+    fn new(tx: mpsc::SyncSender<OutboundPacket>, cipher: Arc<Mutex<Option<Cipher>>>, closer: Arc<AtomicBool>) -> Self {
+        Self { send_order: Arc::new(Mutex::new(())), tx, flow: Arc::new(OutboundFlow::default()), closer, cipher }
     }
 
-    /// 一个"什么都发不出去"的发件箱，专给测试用。
-    ///
-    /// 直接构造一个真的需要整条 Conn（带 socket、读线程），测试里只关心
-    /// "能不能建出对象"时没必要背那套开销。
-    pub fn detached() -> Outbox {
-        // SyncSender 用 sync_channel 建；容量 1 且接收端立刻丢弃，
-        // 之后所有 send 都会失败——正好就是"对端已断"的语义
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
-        drop(rx);
-        Outbox {
-            stream_pending: Arc::default(),
-            send_order: Arc::new(Mutex::new(())),
-            tx,
-            outstanding: Arc::default(),
-            cipher: Arc::new(Mutex::new(None)),
+    fn reserve(&self, class: SendClass, wait: bool) -> Result<SendPermit, String> {
+        let class = class as usize;
+        let mut pending = self.flow.pending.lock().unwrap();
+        loop {
+            if self.closer.load(Ordering::Acquire) { return Err("连接已关闭".into()); }
+            if pending[class] < SEND_LIMITS[class] {
+                pending[class] += 1;
+                return Ok(SendPermit { flow: self.flow.clone(), class });
+            }
+            if !wait { return Err("发送队列繁忙".into()); }
+            pending = self.flow.available.wait_timeout(pending, Duration::from_millis(200)).unwrap().0;
         }
     }
 
-    pub fn send(&self, msg: &Msg) -> Result<(), String> {
-        let _order = self.send_order.lock().unwrap();
-        let kind = msg.kind();
-        let bytes = {
-            let mut guard = self.cipher.lock().unwrap();
-            if needs_e2ee(kind) {
-                if let Some(c) = guard.as_mut() {
-                    let enc = c.encrypt(&msg.serialize_payload()?);
-                    encode(kind, &enc)
-                } else {
-                    msg.encode()?
-                }
-            } else {
-                msg.encode()?
-            }
+    /// Bound GameStream latency and memory independently of the session writer.
+    pub fn send_sunshine(&self, payload: &[u8]) -> Result<(), String> {
+        let permit = self.reserve(SendClass::Sunshine, false)?;
+        let until = Instant::now() + Duration::from_millis(15);
+        let _order = loop {
+            if let Ok(order) = self.send_order.try_lock() { break order; }
+            if Instant::now() >= until { return Err("串流发送繁忙".into()); }
+            thread::sleep(Duration::from_micros(200));
         };
-        self.enqueue(bytes)
+        let mut guard = self.cipher.lock().unwrap();
+        let c = guard.as_mut().ok_or("串流需要已加密认证的会话")?;
+        self.enqueue(encode(Kind::SunshineStream, &c.encrypt(payload)), permit)
+    }
+
+    /// 一个"什么都发不出去"的发件箱，专给测试用。
+    pub fn detached() -> Outbox {
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        Self::new(tx, Arc::default(), Arc::default())
+    }
+
+    pub fn send(&self, msg: &Msg) -> Result<(), String> {
+        let kind = msg.kind();
+        let payload = msg.serialize_payload()?;
+        self.send_raw(kind, &payload)
     }
 
     pub fn capture_backpressured(&self) -> bool {
-        self.outstanding.load(Ordering::Relaxed) >= 2
+        self.flow.pending.lock().unwrap().iter().sum::<usize>() >= 2
     }
 
-    fn enqueue(&self, bytes: Vec<u8>) -> Result<(), String> {
-        self.outstanding.fetch_add(1, Ordering::Relaxed);
-        self.tx.send(bytes).map_err(|_| {
-            self.outstanding.fetch_sub(1, Ordering::Relaxed);
-            "连接已关闭".to_string()
-        })
+    fn enqueue(&self, bytes: Vec<u8>, permit: SendPermit) -> Result<(), String> {
+        if self.closer.load(Ordering::Acquire) { return Err("连接已关闭".into()); }
+        // The sum of the class limits fits in the channel, including this permit.
+        self.tx.try_send(OutboundPacket { bytes, permit }).map_err(|e| e.to_string())
     }
 
     pub fn send_raw(&self, kind: Kind, payload: &[u8]) -> Result<(), String> {
         if kind == Kind::SunshineStream { return self.send_sunshine(payload); }
+        let permit = self.reserve(SendClass::for_kind(kind), kind != Kind::Bye)?;
         let _order = self.send_order.lock().unwrap();
         let bytes = {
             let mut guard = self.cipher.lock().unwrap();
-            if needs_e2ee(kind) {
-                if let Some(c) = guard.as_mut() {
-                    let enc = c.encrypt(payload);
-                    encode(kind, &enc)
-                } else {
-                    encode(kind, payload)
-                }
-            } else {
-                encode(kind, payload)
+            match guard.as_mut().filter(|_| needs_e2ee(kind)) {
+                Some(cipher) => encode(kind, &cipher.encrypt(payload)),
+                None => encode(kind, payload),
             }
         };
-        self.enqueue(bytes)
+        self.enqueue(bytes, permit)
     }
 }
 
@@ -220,7 +237,7 @@ impl Conn {
             .peer_addr()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| "未知".into());
-        let (out_tx, out_rx) = mpsc::sync_channel::<Vec<u8>>(OUTBOX_CAP);
+        let (out_tx, out_rx) = mpsc::sync_channel(OUTBOX_CAP);
         let (in_tx, in_rx) = mpsc::sync_channel::<(Kind, Vec<u8>)>(32);
         let closer = Arc::new(AtomicBool::new(false));
         let sent = AtomicCounter::new();
@@ -297,49 +314,39 @@ impl Conn {
                 .ok();
         }
 
-        let outstanding = Arc::<std::sync::atomic::AtomicUsize>::default();
-        let stream_pending = Arc::<std::sync::atomic::AtomicUsize>::default();
-        // 写线程
+        // The read half stays responsive while writes are backpressured. A
+        // fully stalled socket eventually closes and releases waiting producers.
         {
             let closer = closer.clone();
             let sent = sent.clone();
-            let stream_pending = stream_pending.clone();
-            let outstanding = outstanding.clone();
             thread::Builder::new()
                 .name("qz-send".into())
                 .spawn(move || {
-                    'outer: while !closer.load(Ordering::Relaxed) {
-                        // 先等一条，然后把队列里已有的都取出来合成一次写，
-                        // 小包场景下能省掉大量 write 系统调用
-                        let first = match out_rx.recv_timeout(Duration::from_millis(200)) {
-                            Ok(b) => b,
+                    wr.set_write_timeout(Some(WRITE_TIMEOUT)).ok();
+                    while !closer.load(Ordering::Acquire) {
+                        let first: OutboundPacket = match out_rx.recv_timeout(Duration::from_millis(200)) {
+                            Ok(packet) => packet,
                             Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(_) => break,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         };
-                        let mut stream_packets = usize::from(first.get(4) == Some(&(Kind::SunshineStream as u8)));
-                        let mut batch = first;
-                        let mut packets = 1;
+                        let mut batch = first.bytes;
+                        let mut permits = vec![first.permit];
                         while batch.len() < 64 * 1024 {
-                            let Ok(bytes) = out_rx.try_recv() else { break };
-                            stream_packets += usize::from(bytes.get(4) == Some(&(Kind::SunshineStream as u8)));
-                            batch.extend_from_slice(&bytes);
-                            packets += 1;
+                            let Ok(packet) = out_rx.try_recv() else { break };
+                            batch.extend_from_slice(&packet.bytes);
+                            permits.push(packet.permit);
                         }
-                        if wr.write_all(&batch).is_err() {
-                            break 'outer;
-                        }
-                        outstanding.fetch_sub(packets, Ordering::Relaxed);
-                        stream_pending.fetch_sub(stream_packets, Ordering::AcqRel);
+                        if wr.write_all(&batch).is_err() { break; }
                         sent.add(batch.len() as u64);
                     }
-                    closer.store(true, Ordering::Relaxed);
+                    closer.store(true, Ordering::Release);
                     let _ = wr.shutdown(std::net::Shutdown::Both);
                 })
                 .ok();
         }
 
         Self {
-            out: Outbox { stream_pending, send_order: Arc::new(Mutex::new(())), tx: out_tx, outstanding, cipher: cipher.clone() },
+            out: Outbox::new(out_tx, cipher.clone(), closer.clone()),
             cipher,
             rx: in_rx,
             closer,
@@ -646,6 +653,45 @@ impl Drop for Listener {
 #[cfg(test)]
 mod listener_tests {
     use super::*;
+
+    #[test]
+    fn stalled_bulk_does_not_own_the_input_send_lock() {
+        let (tx, rx) = mpsc::sync_channel(OUTBOX_CAP);
+        let key = [23; 32];
+        let closer = Arc::new(AtomicBool::new(false));
+        let out = Outbox::new(tx, Arc::new(Mutex::new(Some(Cipher::new(&key, true)))), closer.clone());
+        for _ in 0..SEND_LIMITS[SendClass::Bulk as usize] {
+            out.send_raw(Kind::FileChunk, b"bulk").unwrap();
+        }
+        let bulk_out = out.clone();
+        let (bulk_done, bulk_result) = mpsc::channel();
+        let bulk_sender = thread::spawn(move || {
+            bulk_done.send(bulk_out.send_raw(Kind::FileChunk, b"more bulk")).unwrap();
+        });
+        assert!(bulk_result.recv_timeout(Duration::from_millis(50)).is_err());
+        let (input_done, input_result) = mpsc::channel();
+        let input_sender = thread::spawn(move || {
+            input_done.send((|| {
+                out.send_raw(Kind::Input, b"down")?;
+                out.send_raw(Kind::Input, b"up")
+            })()).unwrap();
+        });
+        let result = input_result.recv_timeout(Duration::from_secs(2));
+        // Shut down waiting producers before checking assertions.
+        closer.store(true, Ordering::Release);
+        bulk_sender.join().unwrap();
+        input_sender.join().unwrap();
+        assert!(bulk_result.recv().unwrap().is_err());
+        result.unwrap().unwrap();
+        let mut cipher = Cipher::new(&key, false);
+        let mut inputs = Vec::new();
+        for packet in rx.try_iter() {
+            let (kind, payload, _) = take_frame(&packet.bytes).unwrap().unwrap();
+            let plain = cipher.decrypt(payload).unwrap();
+            if kind == Kind::Input { inputs.push(plain); }
+        }
+        assert_eq!(inputs, [b"down".to_vec(), b"up".to_vec()]);
+    }
 
     #[test]
     fn reader_preserves_order_and_reassembles_the_unread_suffix() {

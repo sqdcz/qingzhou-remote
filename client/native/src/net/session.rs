@@ -7,9 +7,10 @@
 //! UI 线程只做两件事：每帧取一张最新的画布（`Viewer::take_image`）、
 //! 把鼠标键盘事件塞进队列（`Viewer::input`）。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,7 @@ use qzoj_proto::*;
 use super::codec::Encoder;
 use super::jpegdec;
 use super::transport::Conn;
-use crate::platform::{self, Capturer};
+use crate::platform::{self, Capturer, Injector};
 
 mod cursor;
 pub use cursor::RemoteCursor;
@@ -45,6 +46,68 @@ pub struct Canvas {
 
 use qzoj_proto::permissions::HostPermissions;
 
+const INPUT_QUEUE_LIMIT: usize = 256;
+
+#[derive(Default)]
+struct InputQueue {
+    pending: Mutex<VecDeque<(Instant, InputKind)>>,
+    ready: Condvar,
+}
+
+fn pointer_move(event: &InputKind) -> bool {
+    matches!(event, InputKind::Mouse { action: MouseKind::Move, .. })
+}
+
+impl InputQueue {
+    fn push(&self, event: InputKind) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        if pointer_move(&event) {
+            // Collapse stale motion without crossing a click or key boundary.
+            if let Some((_, last)) = pending.back_mut().filter(|(_, e)| pointer_move(e)) {
+                *last = event;
+                return true;
+            }
+            if pending.len() == INPUT_QUEUE_LIMIT { return true; }
+        }
+        if pending.len() == INPUT_QUEUE_LIMIT {
+            let Some(index) = pending.iter().position(|(_, e)| pointer_move(e)) else { return false; };
+            pending.remove(index);
+        }
+        pending.push_back((Instant::now(), event));
+        self.ready.notify_one();
+        true
+    }
+
+    fn pop(&self, stop: &AtomicBool) -> Option<(Instant, InputKind)> {
+        let mut pending = self.pending.lock().unwrap();
+        while !stop.load(Ordering::Acquire) {
+            if let Some(input) = pending.pop_front() { return Some(input); }
+            pending = self.ready.wait_timeout(pending, Duration::from_millis(120)).unwrap().0;
+        }
+        None
+    }
+}
+
+fn run_input_injector(
+    injector: &mut dyn Injector,
+    inputs: &InputQueue,
+    stop: &AtomicBool,
+    report_error: impl Fn(String),
+) {
+    let mut reported = false;
+    while let Some((_, input)) = inputs.pop(stop) {
+        if stop.load(Ordering::Acquire) { break; }
+        match injector.inject(&input) {
+            Ok(()) => reported = false,
+            Err(e) if !reported => {
+                report_error(e);
+                reported = true;
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 pub struct Host {
     pub(crate) peer_closed: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -52,6 +115,7 @@ pub struct Host {
     outbox: super::transport::Outbox,
     /// 让 UI 知道被控端有没有崩
     status: Arc<Mutex<String>>,
+    input_error: Arc<Mutex<Option<String>>>,
     pub screen: (u32, u32),
     pub backend: (String, String),
     /// 远程终端的开关与实例
@@ -90,32 +154,24 @@ impl Host {
         let screen = cap0.size();
         let backend = (cap0.backend().to_string(), platform::injector().backend().to_string());
         let status = Arc::new(Mutex::new(String::new()));
-        let (in_tx, in_rx) = mpsc::channel::<InputKind>();
+        let input_error = Arc::new(Mutex::new(None));
+        let inputs = Arc::new(InputQueue::default());
         let geometry = Arc::new(Mutex::new(FrameGeometry { origin: (0, 0), source: screen, encoded: screen }));
 
-        // ---- 注入线程 ----
-        let status_inj = status.clone();
-        {
-            let stop = stop.clone();
-            let status = status_inj.clone();
-            thread::Builder::new()
-                .name("qz-inject".into())
-                .spawn(move || {
-                    let mut inj = platform::injector();
-                    while !stop.load(Ordering::Relaxed) {
-                        match in_rx.recv_timeout(Duration::from_millis(120)) {
-                            Ok(ev) => {
-                                if stop.load(Ordering::Relaxed) { break; }
-                                if let Err(e) = inj.inject(&ev) {
-                                    *status.lock().unwrap() = e;
-                                }
-                            }
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(_) => break,
-                        }
-                    }
-                })
-                .ok();
+        if permissions.input {
+            let inject_stop = stop.clone();
+            let inject_inputs = inputs.clone();
+            let inject_error = input_error.clone();
+            let worker = thread::Builder::new().name("qz-inject".into()).spawn(move || {
+                let mut injector = platform::injector();
+                run_input_injector(&mut *injector, &inject_inputs, &inject_stop, |error| {
+                    *inject_error.lock().unwrap() = Some(error);
+                });
+            });
+            if let Err(error) = worker {
+                *input_error.lock().unwrap() = Some(format!("输入注入线程启动失败：{error}"));
+                stop.store(true, Ordering::Release);
+            }
         }
 
         // 接收线程持有连接，其余线程各自保留发送端。
@@ -137,10 +193,15 @@ impl Host {
         {
             let recv_stop = stop.clone();
             let geometry = geometry.clone();
-            let inputs = in_tx.clone();
+            let input_error = input_error.clone();
             let closed = peer_closed.clone();
             let receiver = thread::Builder::new().name("qz-host-recv".into()).spawn(move || {
-                if route_host_packets(conn, permissions, &recv_stop, &geometry, &inputs, &other_tx) { closed.store(true, Ordering::Release); }
+                let deliver = |event| {
+                    if inputs.push(event) { return true; }
+                    *input_error.lock().unwrap() = Some("键鼠积压，已结束会话以释放按键".into());
+                    false
+                };
+                if route_host_packets(conn, permissions, &recv_stop, &geometry, deliver, &other_tx) { closed.store(true, Ordering::Release); }
                 recv_stop.store(true, Ordering::Relaxed);
             });
             if let Err(e) = receiver {
@@ -300,6 +361,7 @@ impl Host {
             stop,
             outbox,
             status,
+            input_error,
             screen,
             backend,
             term: term_slot,
@@ -312,6 +374,10 @@ impl Host {
         self.outbox.clone()
     }
 
+
+    pub fn take_input_error(&self) -> Option<String> {
+        self.input_error.lock().unwrap().take()
+    }
 
     pub fn last_error(&self) -> String {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
@@ -352,19 +418,19 @@ fn route_host_packets(
     permissions: HostPermissions,
     stop: &Arc<AtomicBool>,
     geometry: &Mutex<FrameGeometry>,
-    inputs: &Sender<InputKind>,
+    mut deliver_input: impl FnMut(InputKind) -> bool,
     others: &Sender<(Kind, Vec<u8>)>,
 ) -> bool {
     let mut peer_closed = false;
     let stream_out = conn.outbox();
     let sunshine = permissions.sunshine_stream.then(|| sunshine_stream::Endpoint::new(true, stop.clone(), move |p| stream_out.send_sunshine(p)));
-    // A blocked TCP writer must not delay input delivery or a remote disconnect.
-    let deny_out = conn.outbox();
-    let (pings, pending) = mpsc::sync_channel::<u64>(1);
+    // The input reader cannot wait for outbound TCP space, including when it
+    // answers a disallowed file offer. Dropping a congested reply grants nothing.
+    let (replies, pending) = mpsc::sync_channel(16);
     let out = conn.outbox();
     thread::spawn(move || {
-        while let Ok(timestamp) = pending.recv() {
-            if out.send_raw(Kind::Control, &serialize(&Control::Pong(timestamp))).is_err() { break; }
+        while let Ok(reply) = pending.recv() {
+            if out.send(&reply).is_err() { break; }
         }
     });
     while !stop.load(Ordering::Relaxed) && conn.alive() {
@@ -372,7 +438,7 @@ fn route_host_packets(
             Ok(_) if stop.load(Ordering::Acquire) => break,
             Ok((Kind::FileOffer, payload)) if !permissions.files => {
                 if let Ok(offer) = decode::<FileOffer>(&payload) {
-                    let _ = deny_out.send(&Msg::FileAck(FileAck { id: offer.id, received: 0, accept: false }));
+                    let _ = replies.try_send(Msg::FileAck(FileAck { id: offer.id, received: 0, accept: false }));
                 }
             }
             Ok((kind, _)) if !permissions.allows(kind) => continue,
@@ -384,13 +450,13 @@ fn route_host_packets(
                         *x = source_coordinate(*x, g.encoded.0, g.source.0, g.origin.0);
                         *y = source_coordinate(*y, g.encoded.1, g.source.1, g.origin.1);
                     }
-                    if inputs.send(event.kind).is_err() { break; }
+                    if !deliver_input(event.kind) { break; }
                 }
             }
             Ok((Kind::Bye, _)) => { peer_closed = true; break; }
             Ok((Kind::Control, payload)) => match decode::<Control>(&payload) {
                 Ok(Control::Disconnect) => { peer_closed = true; break; }
-                Ok(Control::Ping(t)) => { let _ = pings.try_send(t); }
+                Ok(Control::Ping(t)) => { let _ = replies.try_send(Msg::Control(Control::Pong(t))); }
                 Ok(_) => if others.send((Kind::Control, payload)).is_err() { break; },
                 Err(_) => {}
             },
@@ -691,7 +757,8 @@ pub struct Viewer {
     sunshine: sunshine_stream::Endpoint,
     host_permissions: Arc<Mutex<Option<HostPermissions>>>,
     stop: Arc<AtomicBool>,
-    input_tx: Sender<(Instant, InputKind)>,
+    inputs: Arc<InputQueue>,
+    input_fault: Arc<AtomicBool>,
     /// 控制指令（画质/关键帧/断开）走这里，与输入事件分开
     control_tx: Sender<Control>,
     canvas: Arc<Mutex<Canvas>>,
@@ -738,7 +805,8 @@ impl Viewer {
             frames: 0,
             keys: 0,
         }));
-        let (in_tx, in_rx) = mpsc::channel::<(Instant, InputKind)>();
+        let inputs = Arc::new(InputQueue::default());
+        let input_fault = Arc::new(AtomicBool::new(false));
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<Control>();
         let host_permissions = Arc::new(Mutex::new(None::<HostPermissions>));
         let peer_closed = Arc::new(AtomicBool::new(false));
@@ -978,39 +1046,37 @@ impl Viewer {
                 })
                 .ok();
         }
-
         // ---- 发输入线程 ----
         {
-            let stop = stop.clone();
+            let send_stop = stop.clone();
             let out = out.clone();
-            thread::Builder::new()
-                .name("qz-view-send".into())
-                .spawn(move || {
-                    let mut last_queue_log = None::<Instant>;
-                    while !stop.load(Ordering::Relaxed) {
-                        match in_rx.recv_timeout(Duration::from_millis(120)) {
-                            Ok((queued_at, ev)) => {
-                                let send_started = Instant::now();
-                                if out.send(&Msg::Input(InputEvent { kind: ev })).is_err() {
-                                    break;
-                                }
-                                let enqueued_at = Instant::now();
-                                let input_wait = send_started - queued_at;
-                                let outbox_wait = enqueued_at - send_started;
-                                if enqueued_at - queued_at >= Duration::from_millis(100)
-                                    && last_queue_log.map_or(true, |last| enqueued_at - last >= Duration::from_secs(5))
-                                {
-                                    last_queue_log = Some(enqueued_at);
-                                    // Report off the input thread so log I/O cannot stall it.
-                                    let _ = input_delay_tx.try_send((input_wait, outbox_wait));
-                                }
-                            }
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(_) => break,
-                        }
+            let send_inputs = inputs.clone();
+            let send_fault = input_fault.clone();
+            let worker = thread::Builder::new().name("qz-view-send".into()).spawn(move || {
+                let mut last_queue_log = None::<Instant>;
+                while let Some((queued_at, event)) = send_inputs.pop(&send_stop) {
+                    let send_started = Instant::now();
+                    if out.send(&Msg::Input(InputEvent { kind: event })).is_err() {
+                        send_fault.store(true, Ordering::Release);
+                        send_stop.store(true, Ordering::Release);
+                        break;
                     }
-                })
-                .ok();
+                    let enqueued_at = Instant::now();
+                    let input_wait = send_started - queued_at;
+                    let outbox_wait = enqueued_at - send_started;
+                    if enqueued_at - queued_at >= Duration::from_millis(100)
+                        && last_queue_log.map_or(true, |last| enqueued_at - last >= Duration::from_secs(5))
+                    {
+                        last_queue_log = Some(enqueued_at);
+                        let _ = input_delay_tx.try_send((input_wait, outbox_wait));
+                    }
+                }
+            });
+            if worker.is_err() {
+                input_fault.store(true, Ordering::Release);
+                stop.store(true, Ordering::Release);
+            }
+        }
         }
 
         Viewer {
@@ -1018,7 +1084,8 @@ impl Viewer {
             sunshine,
             host_permissions,
             stop,
-            input_tx: in_tx,
+            inputs,
+            input_fault,
             control_tx: ctrl_tx,
             canvas,
             fps,
@@ -1053,8 +1120,16 @@ impl Viewer {
         out
     }
 
-    pub fn input(&self, ev: InputKind) {
-        let _ = self.input_tx.send((Instant::now(), ev));
+    pub fn input(&self, event: InputKind) {
+        if self.stop.load(Ordering::Acquire) { return; }
+        if !self.inputs.push(event) {
+            self.input_fault.store(true, Ordering::Release);
+            self.stop.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn input_failed(&self) -> bool {
+        self.input_fault.load(Ordering::Acquire)
     }
 
     /// 发控制指令（画质、关键帧等）
@@ -1461,6 +1536,61 @@ mod session_e2e_tests {
 
     include!("session/sunshine_tests.rs");
 
+    struct RecordingInjector(Sender<InputKind>);
+
+    impl Injector for RecordingInjector {
+        fn inject(&mut self, input: &InputKind) -> Result<(), String> {
+            self.0.send(input.clone()).map_err(|e| e.to_string())
+        }
+
+        fn backend(&self) -> &'static str { "loopback recorder" }
+    }
+
+    fn record_injection(queue: Arc<InputQueue>, stop: Arc<AtomicBool>) -> (mpsc::Receiver<InputKind>, thread::JoinHandle<()>) {
+        let (record, events) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            run_input_injector(&mut RecordingInjector(record), &queue, &stop, |e| panic!("{e}"));
+        });
+        (events, worker)
+    }
+
+    #[test]
+    fn reconnect_accepts_keys_only_under_the_new_loopback_grant() {
+        let timeout = Duration::from_secs(2);
+        for (session, allowed) in [(71, true), (72, false), (73, true)] {
+            let (mut client, mut host) = pair();
+            let screen = (128, 96);
+            let permissions = HostPermissions { input: allowed, ..Default::default() };
+            let grant = crate::net_task::HostGrant::new(session, "loopback".into(), permissions);
+            let host_stop = grant.stop_flag();
+            let (commands, _commands_rx) = mpsc::channel();
+            let inputs = Arc::new(InputQueue::default());
+            let (received, injector) = record_injection(inputs.clone(), host_stop.clone());
+            let router = thread::spawn(move || {
+                handshake_host(&mut host, Some(session), "fresh-loopback-grant", screen, timeout).unwrap();
+                let geometry = Mutex::new(FrameGeometry { origin: (0, 0), source: screen, encoded: screen });
+                route_host_packets(host, permissions, &host_stop, &geometry, |event| inputs.push(event), &commands);
+            });
+            let (_, _, codec) = handshake_viewer(&mut client, session, "fresh-loopback-grant", "fixture", CODEC_JPEG, timeout).unwrap();
+            let viewer = Viewer::start(client, screen, codec, Arc::new(AtomicBool::new(false)));
+            for down in [true, false] {
+                viewer.input(InputKind::Key { code: 0x11, down });
+            }
+            if allowed {
+                for expected in [true, false] {
+                    assert!(matches!(received.recv_timeout(timeout).unwrap(), InputKind::Key { code: 0x11, down } if down == expected));
+                }
+            } else {
+                assert!(matches!(received.recv_timeout(Duration::from_millis(250)), Err(mpsc::RecvTimeoutError::Timeout)));
+            }
+            grant.revoke_device("loopback");
+            viewer.stop();
+            router.join().unwrap();
+            injector.join().unwrap();
+            assert!(received.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn permission_gate_filters_real_encrypted_packets_and_stops_after_revoke() {
         let (viewer, host) = pair();
@@ -1474,7 +1604,7 @@ mod session_e2e_tests {
         let (tools, tool_events) = mpsc::channel();
         let worker = thread::spawn(move || {
             let geometry = Mutex::new(FrameGeometry { origin: (0,0), source: (16,16), encoded: (16,16) });
-            route_host_packets(host, permissions, &worker_stop, &geometry, &inputs, &tools);
+            route_host_packets(host, permissions, &worker_stop, &geometry, |event| inputs.send(event).is_ok(), &tools);
         });
         viewer.send(&Msg::Input(InputEvent { kind: InputKind::Mouse { x: 1, y: 1, action: MouseKind::Move } })).unwrap();
         viewer.send(&Msg::FileChunk(FileChunk { id: 7, offset: 0, data: vec![1] })).unwrap();
@@ -1503,7 +1633,9 @@ mod session_e2e_tests {
         let (mut client, mut host) = pair();
         let screen = (96, 64);
         let timeout = Duration::from_secs(3);
-        let (inputs, received) = mpsc::channel();
+        let inputs = Arc::new(InputQueue::default());
+        let host_stop = Arc::new(AtomicBool::new(false));
+        let (received, injector) = record_injection(inputs.clone(), host_stop.clone());
         let (controls, commands) = mpsc::channel();
         let host_worker = thread::spawn(move || {
             handshake_host(&mut host, Some(31), "loopback", screen, timeout).unwrap();
@@ -1513,7 +1645,8 @@ mod session_e2e_tests {
                 host.send_raw(Kind::Video, &serialize(&part)).unwrap();
             }
             let geometry = Mutex::new(FrameGeometry { origin: (0, 0), source: screen, encoded: screen });
-            route_host_packets(host, HostPermissions { input: true, ..Default::default() }, &Arc::new(AtomicBool::new(false)), &geometry, &inputs, &controls);
+            route_host_packets(host, HostPermissions { input: true, ..Default::default() }, &host_stop, &geometry, |event| inputs.push(event), &controls);
+            host_stop.store(true, Ordering::Release);
         });
         let (w, h, codec) = handshake_viewer(&mut client, 31, "loopback", "fixture", CODEC_JPEG, timeout).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1522,9 +1655,9 @@ mod session_e2e_tests {
         net.active = Some(Active::Viewing { viewer, stop, texture: None, uploaded: 0, source_size: (0, 0),
             opened_at: Instant::now(), via_direct: true, sent_video_limits: None });
         let app = crate::app::App::without_window(crate::app::State::default(), net);
-        // Run past the ten-second first-frame deadline, with no eframe updates or system input injection.
-        for x in 1..=12 {
-            thread::sleep(Duration::from_secs(1));
+        // Use the same injection worker as production without touching Windows input.
+        for x in 1..=4 {
+            thread::sleep(Duration::from_secs(if x == 2 { 10 } else { 1 }));
             app.with_network(|net, _| {
                 let Some(Active::Viewing { viewer, texture, .. }) = &net.active else { panic!("background session stopped") };
                 assert!(texture.is_none());
@@ -1537,10 +1670,11 @@ mod session_e2e_tests {
         app.with_network(|net, state| net.disconnect(state));
         assert!(matches!(received.recv_timeout(timeout), Err(mpsc::RecvTimeoutError::Disconnected)));
         host_worker.join().unwrap();
+        injector.join().unwrap();
     }
 
     #[test]
-    fn drag_reaches_injector_queue_with_stalled_video_receiver() {
+    fn drag_is_injected_with_stalled_video_receiver() {
         use std::io::Write;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1551,13 +1685,14 @@ mod session_e2e_tests {
         let mut cipher = qzoj_proto::crypto::Cipher::new(&key, true);
         let out = host.outbox();
         let stop = Arc::new(AtomicBool::new(false));
-        let (inputs, events) = mpsc::channel();
+        let inputs = Arc::new(InputQueue::default());
+        let (events, injector) = record_injection(inputs.clone(), stop.clone());
         let (others, _commands) = mpsc::channel();
         let worker_stop = stop.clone();
         let worker = thread::spawn(move || {
             let screen = (1920, 1080);
             let geometry = Mutex::new(FrameGeometry { origin: (0, 0), source: screen, encoded: screen });
-            route_host_packets(host, HostPermissions { input: true, ..Default::default() }, &worker_stop, &geometry, &inputs, &others);
+            route_host_packets(host, HostPermissions { input: true, ..Default::default() }, &worker_stop, &geometry, |event| inputs.push(event), &others);
         });
         // No peer reads: saturate the actual TCP send buffer before sending the drag.
         let video = vec![0; 128 * 1024];
@@ -1572,6 +1707,8 @@ mod session_e2e_tests {
             }
         }
         assert!(out.capture_backpressured());
+        let refused_file = serialize(&FileOffer { id: 99, name: "denied.txt".into(), size: 1 });
+        peer.write_all(&qzoj_proto::encode(Kind::FileOffer, &cipher.encrypt(&refused_file))).unwrap();
         let mut delays = Vec::new();
         let drag_start = Instant::now();
         for x in 0..242 {
@@ -1602,6 +1739,7 @@ mod session_e2e_tests {
         stop.store(true, Ordering::Relaxed);
         drop(peer);
         worker.join().unwrap();
+        injector.join().unwrap();
     }
 
     #[test]

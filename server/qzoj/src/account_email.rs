@@ -55,7 +55,7 @@ pub(crate) fn verified_email(db: &Db, account_or_email: &str) -> Result<Option<S
     .map_err(|err| err.to_string())
 }
 
-fn normalize_email(value: &str) -> Result<String, Reply> {
+pub(super) fn normalize_email(value: &str) -> Result<String, Reply> {
     let invalid = || error(400, "invalid_email");
     if value.chars().any(char::is_control) {
         return Err(invalid());
