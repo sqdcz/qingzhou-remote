@@ -1077,7 +1077,6 @@ impl Viewer {
                 stop.store(true, Ordering::Release);
             }
         }
-        }
 
         Viewer {
             peer_closed,
