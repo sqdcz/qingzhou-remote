@@ -79,17 +79,18 @@ impl TermClient {
                 };
             }
         };
+        let to_remote: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
+        let msg = TerminalMsg::Open { cols, rows };
+        if let Err(reason) = out.try_send_raw(qzoj_proto::Kind::Terminal, &qzoj_proto::serialize(&msg)) {
+            let _ = events.send(TermEvent::Opened { ok: false, reason, shell: String::new() });
+            return TermClient { to_remote, stop, cols, rows };
+        }
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
         let _ = events.send(TermEvent::LocalReady(port));
 
-        let to_remote: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
         let tr = to_remote.clone();
         let st = stop.clone();
         let out_open = out.clone();
-
-        // 发请求
-        let msg = TerminalMsg::Open { cols, rows };
-        let _ = out.send_raw(qzoj_proto::Kind::Terminal, &qzoj_proto::serialize(&msg));
 
         // 接受一个本地连接（系统终端连进来），之后双向搬运
         std::thread::Builder::new()
