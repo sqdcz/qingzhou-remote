@@ -1,0 +1,14 @@
+Qingzhou Android — integrated Moonlight player, modified 2026-12-13.
+This is an unofficial non-root build. Moonlight Android and moonlight-common-c remain under GPL version 3.
+Qingzhou is licensed under GNU AGPL version 3. Both licenses apply to their respective portions under section 13.
+
+Moonlight Android v12.1  https://github.com/moonlight-stream/moonlight-android/tree/1b1b100e63e8ffcf1496e324ff7b57ee9f2db2a9
+moonlight-common-c  https://github.com/moonlight-stream/moonlight-common-c/tree/8af4562af672dd6b9ed28553ead172984fd9a683
+ENet  https://github.com/cgutman/enet/tree/d3a323fc8b9559786ee059205db74e8027c756f7
+
+Changes include an Android library build, internal activities, host address prefill, app-specific poster URIs and local-only pairing key storage.
+The native build uses the Android upstream static Opus and OpenSSL libraries for arm64-v8a, armeabi-v7a and x86_64.
+This product includes software developed by the OpenSSL Project for use in the OpenSSL Toolkit (https://www.openssl.org/).
+This product includes cryptographic software written by Eric Young (eay@cryptsoft.com).
+This product includes software written by Tim Hudson (tjh@cryptsoft.com).
+See GPL-3.0.txt, OpenSSL.txt, Opus.txt and ENet.txt in this directory.

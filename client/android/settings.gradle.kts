@@ -13,8 +13,11 @@ dependencyResolutionManagement {
         maven("https://mirrors.tencent.com/nexus/repository/maven-public/")
         google()
         mavenCentral()
+        maven("https://jitpack.io") {
+            content { includeModule("com.github.cgutman", "ShieldControllerExtensions") }
+        }
     }
 }
 
 rootProject.name = "QingzhouRemote"
-include(":app")
+include(":app", ":moonlight")

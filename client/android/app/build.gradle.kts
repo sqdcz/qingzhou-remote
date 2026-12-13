@@ -12,8 +12,8 @@ android {
         applicationId = "com.qingzhou.remote"
         minSdk = 26
         targetSdk = 34
-        versionCode = 26
-        versionName = "1.0.1-beta.25"
+        versionCode = 27
+        versionName = "1.0.1-beta.26"
 
         ndk {
             // 覆盖真机：ARMv8 主流、ARMv7 老机；x86_64 供模拟器
@@ -56,6 +56,7 @@ android {
 }
 
 dependencies {
+    implementation(project(":moonlight"))
     val composeBom = platform("androidx.compose:compose-bom:2024.09.03")
     implementation(composeBom)
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")

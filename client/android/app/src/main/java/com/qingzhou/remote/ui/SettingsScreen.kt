@@ -38,6 +38,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DragHandle
@@ -67,64 +68,104 @@ internal fun SettingsScreen(directory: AccountDirectory, prefs: Prefs, plan: Nod
 }
 
 @Composable
+internal fun ExpandableSection(title: String, summary: String, content: @Composable () -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val state = rememberSaveableStateHolder()
+    OutlinedCard(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth(), shape = PanelShape) {
+        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Text(if (expanded) "收起 ▴" else "展开 ▾", color = MaterialTheme.colorScheme.primary)
+        }
+    }
+    if (expanded) state.SaveableStateProvider("content") { content() }
+}
+
+@Composable
+private fun SettingsHeading(title: String) {
+    Text(title, Modifier.padding(top = 4.dp).semantics { heading() },
+        style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+}
+
+@Composable
 private fun SettingsHome(directory: AccountDirectory, prefs: Prefs, plan: NodePlan, activeServer: String, onClose: () -> Unit,
                          onApply: (NodePlan) -> Unit, invitation: String?, clearInvitation: () -> Unit, onAbout: () -> Unit) {
     val context = LocalContext.current
     var autostart by remember { mutableStateOf(prefs.autostart) }
-    var methods by remember { mutableStateOf(prefs.methodOrder) }
-    var expanded by remember { mutableStateOf(prefs.expandedMethods) }
-    val drag = remember { OrderDrag() }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onClose) { Text("返回") }
             Text("设置", style = MaterialTheme.typography.headlineSmall)
         }
-        AccountPanel(directory, plan, onApply)
-        ProfileImport(plan, invitation, clearInvitation, onApply)
-        RouteDiagnostics(prefs.lastPeer)
-        Text("连接方式", style = MaterialTheme.typography.titleMedium)
-        methods.forEach { method -> key(method) {
-            val title = when (method) {
-                "moonlight" -> "Moonlight"
-                "qingzhou" -> "轻舟节点"
-                "tailscale" -> "Tailscale"
-                "osmium" -> "Osmium"
-                "crossdesk" -> "CrossDesk"
-                else -> "RustDesk"
+        Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().weight(1f)
+            .verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            SettingsHeading("连接")
+            ProfileImport(plan, invitation, clearInvitation, onApply)
+            ExpandableSection("高级连接设置", "编辑轻舟节点、中继和线路，管理其他连接方式") {
+                ConnectionMethods(prefs, plan, activeServer, onApply)
+                RouteDiagnostics(prefs.lastPeer)
             }
-            OutlinedCard(modifier = drag.row(method)) { Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(modifier = Modifier.weight(1f), onClick = {
-                        expanded = if (method in expanded) expanded - method else expanded + method
-                        prefs.expandedMethods = expanded
-                    }) { Text("$title  " + if (method in expanded) "收起 ▴" else "展开 ▾") }
-                    OrderHandle(method, methods, drag) { order -> methods = order; prefs.methodOrder = order }
-                }
-                if (method in expanded) when (method) {
-                    "moonlight" -> MoonlightSettings(hosts = plan.sunshineHosts, policy = plan.mode)
-                    "qingzhou" -> NodeEditor(plan, activeServer, onApply)
-                    "tailscale" -> TailnetPanel(prefs, plan)
-                    "osmium", "crossdesk" -> {
-                        val provider = if (method == "osmium") WebProvider.OSMIUM else WebProvider.CROSSDESK
-                        Button(shape = ControlShape, onClick = { ProviderActivity.open(context, provider) }) { Text("选择节点并连接") }
-                    }
-                    else -> RustDeskPanel()
-                }
+            SettingsHeading("账号与同步")
+            ExpandableSection("账号管理", directory.account.ifBlank { "登录、上传与同步节点配置" }) {
+                AccountPanel(directory, plan, onApply)
+            }
+            SettingsHeading("系统")
+            OutlinedCard { Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("开机自启", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                Switch(checked = autostart, onCheckedChange = { enabled ->
+                    BootHelper.setEnabled(context, enabled)
+                    prefs.autostart = enabled
+                    autostart = enabled
+                })
             } }
-        } }
-        OutlinedCard { Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("开机自启", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            Switch(checked = autostart, onCheckedChange = { enabled ->
-                BootHelper.setEnabled(context, enabled)
-                prefs.autostart = enabled
-                autostart = enabled
-            })
-        } }
-        OutlinedButton(shape = ControlShape, onClick = onAbout, modifier = Modifier.fillMaxWidth()) {
-            Text("关于轻舟远程")
+            OutlinedButton(shape = ControlShape, onClick = onAbout, modifier = Modifier.fillMaxWidth()) {
+                Text("关于轻舟远程")
+            }
         }
     }
+}
+
+@Composable
+private fun ConnectionMethods(prefs: Prefs, plan: NodePlan, activeServer: String, onApply: (NodePlan) -> Unit) {
+    val context = LocalContext.current
+    var methods by remember { mutableStateOf(prefs.methodOrder) }
+    var expanded by remember { mutableStateOf(prefs.expandedMethods) }
+    val drag = remember { OrderDrag() }
+    Text("点按展开设置，长按右侧手柄调整顺序。", style = MaterialTheme.typography.bodySmall)
+    methods.forEach { method -> key(method) {
+        val title = when (method) {
+            "moonlight" -> "Moonlight"
+            "qingzhou" -> "轻舟节点"
+            "tailscale" -> "Tailscale"
+            "osmium" -> "Osmium"
+            "crossdesk" -> "CrossDesk"
+            else -> "RustDesk"
+        }
+        OutlinedCard(modifier = drag.row(method)) { Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(modifier = Modifier.weight(1f), onClick = {
+                    expanded = if (method in expanded) expanded - method else expanded + method
+                    prefs.expandedMethods = expanded
+                }) { Text("$title  " + if (method in expanded) "收起 ▴" else "展开 ▾") }
+                OrderHandle(method, methods, drag) { order -> methods = order; prefs.methodOrder = order }
+            }
+            if (method in expanded) when (method) {
+                "moonlight" -> MoonlightSettings(hosts = plan.sunshineHosts, policy = plan.mode)
+                "qingzhou" -> NodeEditor(plan, activeServer, onApply)
+                "tailscale" -> TailnetPanel(prefs, plan)
+                "osmium", "crossdesk" -> {
+                    val provider = if (method == "osmium") WebProvider.OSMIUM else WebProvider.CROSSDESK
+                    Button(shape = ControlShape, onClick = { ProviderActivity.open(context, provider) }) { Text("选择节点并连接") }
+                }
+                else -> RustDeskPanel()
+            }
+        } }
+    } }
 }
 
 @Composable

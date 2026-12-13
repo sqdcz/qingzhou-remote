@@ -14,7 +14,6 @@
         <package android:name="com.carriez.flutter_hbb" />
         <package android:name="com.tailscale.ipn" />
         <package android:name="com.osmium.osmium_mobile" />
-        <package android:name="com.limelight" />
     </queries>
 
     <application

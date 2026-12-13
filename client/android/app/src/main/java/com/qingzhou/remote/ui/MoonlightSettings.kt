@@ -1,10 +1,7 @@
 package com.qingzhou.remote.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -14,7 +11,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.limelight.PcView
+import com.limelight.preferences.AddComputerManually
 import com.qingzhou.remote.core.NativeBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -22,7 +20,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 
-private const val OFFICIAL_RELEASE = "https://github.com/moonlight-stream/moonlight-android/releases/tag/v12.2"
 internal const val BRIDGE = "127.0.0.1:47989"
 internal fun approvedTarget(actual: String, identity: String, direct: () -> String): String {
     check(actual.isNotBlank()) { "未能读取已批准通道的 Sunshine 主机标识" }
@@ -37,18 +34,12 @@ internal fun canOpenChannel(connected: Boolean, grants: Map<String, Boolean>?) =
 
 internal fun directAllowed(policy: String) = policy in setOf("automatic", "ordered", "locked_signal")
 
-// Moonlight Android v12.1 and v12.2 export PcView (MAIN/LAUNCHER). Its add-host and game activities are private.
-internal fun openMoonlight(context: Context): Result<Unit> = runCatching {
-    val launcher = context.packageManager.getLaunchIntentForPackage("com.limelight")
-        ?: error("未找到官方 Moonlight Android，请先安装。")
-    context.startActivity(launcher)
-}
-
-private fun copyAndOpen(context: Context, host: String): String {
-    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    clipboard.setPrimaryClip(ClipData.newPlainText("Sunshine 主机", host))
-    return openMoonlight(context).fold({ "已复制主机地址 $host，在 Moonlight 中点 + 粘贴。" }, { it.message ?: "无法打开 Moonlight" })
-}
+private fun openMoonlight(context: Context, host: String): String = runCatching {
+    context.startActivity(Intent(context, PcView::class.java).apply {
+        putExtra(AddComputerManually.EXTRA_HOST, host)
+    })
+    "已打开内置播放器，点 + 可添加 $host"
+}.getOrElse { it.message ?: "无法打开内置播放器" }
 
 @Composable
 internal fun MoonlightSettings(selectedHost: String? = null, hosts: List<String> = emptyList(), policy: String = "automatic") {
@@ -80,7 +71,7 @@ internal fun MoonlightSettings(selectedHost: String? = null, hosts: List<String>
             Text(pending)
             Button(shape = ControlShape, onClick = { identity = pending; prefs.edit().putString("identity", identity).putString("host", host.trim()).apply(); pending = ""; message = "主机已绑定" }) { Text("确认并绑定此主机") }
         }
-        Text("已核对 Moonlight Android 12.1 和 12.2 的启动入口。首次连接请在 Moonlight 点 + 粘贴主机地址，点选主机，将显示的 PIN 输入被控机 Sunshine，再选择应用开始串流。分辨率、码率和帧率请在 Moonlight 设置中调整。")
+        Text("内置 Moonlight Android 12.1（轻舟修改版，GPLv3）。首次连接点 +，核对预填地址后添加主机。选择主机，将 PIN 输入电脑端 Sunshine，再选择桌面或游戏。可在播放器设置中调整分辨率、码率和帧率。")
         val targets = (listOf(host.trim()) + hosts).filter(String::isNotBlank).distinct()
         MoonlightLaunch(0L, targets, policy, identity)
         if (message.isNotEmpty()) Text(message)
@@ -94,7 +85,7 @@ internal fun MoonlightChannel(peer: String, path: String, policy: String, hosts:
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Moonlight 串流", style = MaterialTheme.typography.headlineSmall)
         Text(listOf(peer, path).filter(String::isNotBlank).joinToString(" · "))
-        Text("电脑已批准串流。请保持轻舟运行。首次打开 Moonlight 后点 + 粘贴地址，在电脑端 Sunshine 输入 PIN，再选择桌面或游戏。已配对时请选择对应主机。")
+        Text("电脑已批准串流。请保持轻舟运行。首次打开内置播放器后点 + 核对预填地址并添加主机，在电脑端 Sunshine 输入 PIN，再选择桌面或游戏。已配对时请选择对应主机。")
         MoonlightSessionButton(handle, hosts, policy)
         OutlinedButton(onClick = disconnect, shape = ControlShape) { Text("断开通道") }
     }
@@ -118,21 +109,7 @@ private fun MoonlightLaunchContent(handle: Long, hosts: List<String>, policy: St
     var message by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     if (!directAllowed(policy)) {
-        Text("强制指定中继时已禁用 Moonlight。官方应用会自行选择连接地址。")
-        return
-    }
-    var installed by remember { mutableStateOf(context.packageManager.getLaunchIntentForPackage("com.limelight") != null) }
-    LifecycleResumeEffect(context) {
-        installed = context.packageManager.getLaunchIntentForPackage("com.limelight") != null
-        onPauseOrDispose { }
-    }
-    if (!installed) {
-        Text("请从官方发布页下载 Moonlight Android，并按系统提示确认安装。安装后返回此页。")
-        TextButton(onClick = {
-            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(OFFICIAL_RELEASE))) }
-                .onFailure { message = "无法打开官方下载页面" }
-        }) { Text("前往 Moonlight 官方下载页") }
-        if (message.isNotEmpty()) Text(message)
+        Text("强制指定中继时已禁用 Moonlight。内置播放器会自行选择连接地址。")
         return
     }
     suspend fun prepare() {
@@ -169,6 +146,6 @@ private fun MoonlightLaunchContent(handle: Long, hosts: List<String>, policy: St
             Text(if (handle == 0L) "选择 Moonlight 串流线路" else "重试通道")
         }
     }
-    if (target.isNotEmpty()) Button(shape = ControlShape, onClick = { message = copyAndOpen(context, target) }) { Text("复制地址并打开 Moonlight") }
+    if (target.isNotEmpty()) Button(shape = ControlShape, onClick = { message = openMoonlight(context, target) }) { Text("打开内置 Moonlight") }
     if (message.isNotEmpty()) Text(message)
 }

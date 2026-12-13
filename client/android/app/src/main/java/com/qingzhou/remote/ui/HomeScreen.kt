@@ -170,23 +170,19 @@ internal fun HomeScreen(
             when (page) {
                 HomePage.Connect -> {
                     ConnectForm(peer, onPeerChange, pwd, onPwdChange, connecting, method, ::selectMethod,
-                        hasNode, error, requestedFocus, { requestedFocus = null }, onConnect)
+                        hasNode, error, requestedFocus, { requestedFocus = null }, onConnect, onOpenSettings)
                     if (method == ConnectionMethod.LanAddress) {
                         TargetRow(Icons.Default.Wifi, "查找局域网设备", "查看已发现的设备") { onPageChange(HomePage.Devices) }
                     }
-                    var showHost by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
-                    DeviceCard("Sunshine 主机直连") {
-                        TextButton(onClick = { showHost = !showHost }) {
-                            Text(if (showHost) "收起主机地址" else "使用主机地址或安装 Moonlight")
+                    if (recent.isNotBlank()) {
+                        TargetRow(Icons.Default.History, recent, "最近连接 · 点按填入") {
+                            fillTarget(recent, ConnectFocus.Password)
                         }
-                        if (showHost) MoonlightSettings(hosts = plan.sunshineHosts, policy = plan.mode)
+                    }
+                    ExpandableSection("Sunshine 主机直连", "使用主机地址连接 Moonlight") {
+                        MoonlightSettings(hosts = plan.sunshineHosts, policy = plan.mode)
                     }
                     LocalDevice(deviceId, online, connecting, server, plan, onOpenSettings)
-                    if (recent.isNotBlank()) {
-                        DeviceCard("最近连接") {
-                            TargetRow(Icons.Default.History, recent, "填入连接信息") { fillTarget(recent) }
-                        }
-                    }
                 }
                 HomePage.Devices -> {
                     DeviceCard("局域网发现") {
@@ -318,11 +314,13 @@ private fun ConnectForm(
     requestedFocus: ConnectFocus?,
     onFocusHandled: () -> Unit,
     onConnect: () -> Boolean,
+    onOpenSettings: () -> Unit,
 ) {
     val targetFocus = remember { FocusRequester() }
     val passwordFocus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val direct = method == ConnectionMethod.LanAddress
+    val needsNode = !direct && !hasNode
     LaunchedEffect(requestedFocus) {
         when (requestedFocus) {
             ConnectFocus.Target -> targetFocus.requestFocus()
@@ -333,12 +331,16 @@ private fun ConnectForm(
         onFocusHandled()
     }
     fun submit() {
-        if (connecting == null && onConnect()) keyboard?.hide()
+        if (needsNode) {
+            keyboard?.hide()
+            onOpenSettings()
+        } else if (connecting == null && onConnect()) {
+            keyboard?.hide()
+        }
     }
     OutlinedCard(Modifier.fillMaxWidth(), shape = PanelShape) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("连接电脑 · Moonlight", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-            Text("电脑端需运行 Sunshine 并批准串流。画面和输入由官方 Moonlight 提供，首次安装需系统确认。", style = MaterialTheme.typography.bodyMedium)
+            Text("连接电脑", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             TabRow(
                 selectedTabIndex = method.ordinal,
                 containerColor = MaterialTheme.colorScheme.surface,
@@ -347,9 +349,8 @@ private fun ConnectForm(
                     Tab(selected = method == option, onClick = { onMethodChange(option) }, text = { Text(option.label) })
                 }
             }
-            if (direct || !hasNode) {
-                Text(if (direct) "填写电脑端的主机名或 IP 和端口。局域网直连无需节点。"
-                    else "通过设备 ID 连接需要配置节点。", style = MaterialTheme.typography.bodyMedium)
+            if (needsNode) {
+                Text("设备 ID 连接需先选择节点，也可切换到局域网直连。", style = MaterialTheme.typography.bodySmall)
             }
             OutlinedTextField(
                 shape = ControlShape,
@@ -372,7 +373,7 @@ private fun ConnectForm(
                 onValueChange = onPwdChange,
                 label = { Text("临时密码") },
                 supportingText = if (direct) {
-                    { Text("请输入电脑端的一次性密码或协助码。仅用固定密码时，请在电脑首页开启“本次局域网协助”。连接仍需电脑批准。") }
+                    { Text("使用一次性密码或协助码。仅用固定密码时，需在电脑端开启“本次局域网协助”。") }
                 } else null,
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
@@ -390,8 +391,15 @@ private fun ConnectForm(
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 shape = ControlShape,
             ) {
-                Text(if (connecting != null) "正在初始化…" else if (direct) "局域网直连" else "连接设备")
+                Text(when {
+                    connecting != null -> "正在初始化…"
+                    needsNode -> "配置节点"
+                    direct -> "局域网直连"
+                    else -> "连接设备"
+                })
             }
+            Text("请在电脑端运行 Sunshine 并批准 Moonlight 串流。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
