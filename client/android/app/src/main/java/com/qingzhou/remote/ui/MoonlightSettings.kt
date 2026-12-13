@@ -19,7 +19,7 @@ import org.json.JSONArray
 
 private fun Context.moonlightPrefs() = getSharedPreferences("moonlight", Context.MODE_PRIVATE)
 
-internal fun String.streamMessage() = replace("Sunshine", "串流主机").replace("Moonlight", "串流")
+internal fun String.streamMessage() = replace(" Sunshine 主机", "串流主机").replace("Sunshine 主机", "串流主机").replace("Sunshine", "串流主机").replace("Moonlight", "串流")
 
 @Composable
 internal fun MoonlightSettings(selectedHost: String? = null, hosts: List<String> = emptyList(), policy: String = "automatic") {
@@ -92,21 +92,27 @@ private fun MoonlightLaunchContent(handle: Long, hosts: List<String>, policy: St
         return
     }
     suspend fun prepare() {
+        if (busy) return
         busy = true
         message = "正在选择串流线路…"
         target = null
         try {
-            target = withContext(Dispatchers.IO) {
-                if (handle == 0L) {
+            target = if (handle == 0L) {
+                withContext(Dispatchers.IO) {
                     check(identity.isNotBlank()) { "请先核对并绑定主机标识。" }
                     val address = NativeBridge.nativeSunshineDirect(JSONArray(hosts).toString(), policy, identity)
                         .also { check(it.isNotEmpty()) { "请确认主机标识和候选地址，或从首页连接设备。" } }
                     StreamTarget(address, identity)
-                } else {
-                    // Probe the approved bridge before considering a matching bound host.
-                    val failure = NativeBridge.nativeStartSunshineStream(handle)
-                    check(failure.isEmpty()) { failure }
-                    val actual = NativeBridge.nativeSunshineProbe(BRIDGE)
+                }
+            } else {
+                val failure = withContext(Dispatchers.IO) { NativeBridge.nativeStartSunshineStream(handle) }
+                check(failure.isEmpty()) { failure }
+                message = "串流网关已连接，正在等待电脑端串流服务就绪…"
+                val actual = awaitStreamHost(probe = {
+                    withContext(Dispatchers.IO) { NativeBridge.nativeSunshineProbe(BRIDGE) }
+                })
+                message = "正在选择串流线路…"
+                withContext(Dispatchers.IO) {
                     val address = approvedTarget(actual, identity) {
                         NativeBridge.nativeSunshineDirect(JSONArray(hosts).toString(), policy, actual)
                     }

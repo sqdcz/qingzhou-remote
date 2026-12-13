@@ -224,6 +224,8 @@ pub struct DeviceIdentity {
     pub session: SessionId,
 }
 
+pub const HOST_DISCONNECTED: &str = "电脑端已断开串流。若尚未出现画面，请检查电脑端串流服务是否启动后再连接。";
+
 pub struct Viewer {
     sunshine: sunshine_stream::Endpoint,
     pub shared: Arc<Shared>,
@@ -345,11 +347,7 @@ impl Viewer {
                 .spawn(move || {
                     let mut last_stat = Instant::now();
                     while !stop.load(Ordering::Relaxed) {
-                        if !conn.alive() {
-                            *shared.end_reason.lock().unwrap() =
-                                "对方已断开".to_string();
-                            break;
-                        }
+                        // Drain the final encrypted Disconnect even if the peer already closed TCP.
                         match conn.try_recv() {
                             Some((Kind::SunshineStream, payload)) if allowed.load(Ordering::Acquire) => stream_rx.receive(payload),
                             Some((Kind::Bye, _)) => {
@@ -371,6 +369,11 @@ impl Viewer {
                                     allowed.store(grants.sunshine_stream, Ordering::Release);
                                     *shared.permissions.lock().unwrap() = Some(grants);
                                     if !grants.sunshine_stream { break; }
+                                } else if let Ok(Control::Disconnect) = control {
+                                    if conn.is_encrypted() && allowed.load(Ordering::Acquire) {
+                                        *shared.end_reason.lock().unwrap() = HOST_DISCONNECTED.into();
+                                        break;
+                                    }
                                 } else if let Ok(Control::Pong(t)) = control {
                                     if ping_at.load(Ordering::Relaxed) == t {
                                         let d = now_ms().saturating_sub(t);
@@ -404,6 +407,10 @@ impl Viewer {
                                 }
                             }
                             Some(_) => {}
+                            None if !conn.alive() => {
+                                *shared.end_reason.lock().unwrap() = "对方已断开".into();
+                                break;
+                            }
                             None => thread::sleep(Duration::from_millis(2)),
                         }
                         let el = last_stat.elapsed();

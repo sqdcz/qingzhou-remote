@@ -12,8 +12,8 @@ android {
         applicationId = "com.qingzhou.remote"
         minSdk = 26
         targetSdk = 34
-        versionCode = 28
-        versionName = "1.0.1-beta.27"
+        versionCode = 29
+        versionName = "1.0.1-beta.28"
 
         ndk {
             // 覆盖真机：ARMv8 主流、ARMv7 老机；x86_64 供模拟器

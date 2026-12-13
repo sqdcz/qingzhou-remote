@@ -11,6 +11,9 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import com.qingzhou.remote.NodePlan
+import com.qingzhou.remote.core.Engine
+import com.qingzhou.remote.core.NativeBridge
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CancellationException
 import androidx.compose.runtime.*
 import java.io.File
@@ -44,6 +47,12 @@ internal const val PROFILE_SCOPE = "profiles:sync"
 internal fun hasSyncScope(scope: String): Boolean = PROFILE_SCOPE in scope.split(' ')
 
 internal data class AccountProfile(val revision: Long, val plan: NodePlan?)
+
+internal fun registrationFields(value: String): Pair<String, String>? {
+    val match = Regex("([0-9]{9}):([0-9a-f]{64})").matchEntire(value) ?: return null
+    return match.groupValues[1] to match.groupValues[2]
+}
+
 internal data class AccountSession(val id: String, val createdAt: Long, val expiresAt: Long, val current: Boolean, val scope: String)
 internal class AccountError(val status: Int, val reason: String) : Exception("账号服务返回 HTTP $status") {
     val revisionConflict get() = status == 409 && reason == "revision_conflict"
@@ -157,8 +166,34 @@ internal class AccountDirectory(context: Context, private val onOfficialLogin: (
         notice = ""
     }
 
+    var registrationRequest by mutableIntStateOf(0)
+        private set
+
+    fun requestRegistration() {
+        if (token.isNotBlank() && hasSyncGrant) registrationRequest++
+    }
+
+    // Independent of directory loading. Older gateways and missing installation keys retain manual approval.
+    suspend fun registerDevice() {
+        val access = token
+        if (access.isBlank() || !hasSyncGrant) return
+        val gateway = origin
+        try {
+            val engine = Engine.instance
+            engine.startedServer.first { it != null }
+            val fields = withContext(Dispatchers.IO) {
+                registrationFields(NativeBridge.nativeDeviceRegistration(engine.handle()))
+            } ?: return
+            if (access != token || gateway != origin || !hasSyncGrant) return
+            val data = JSONObject().put("device_id", fields.first).put("device_key", fields.second)
+            request(accountOrigin(gateway), "account/devices", data, access)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { /* Best effort. Retry on the next device refresh. */ }
+    }
+
     suspend fun refresh() {
         val access = token
+        requestRegistration()
         val result = request(accountOrigin(origin), "account/devices", bearer = access)
         val rows = result.getJSONArray("devices")
         check(result.getString("account") == account) { "设备列表账号不匹配" }
@@ -245,6 +280,7 @@ internal class AccountDirectory(context: Context, private val onOfficialLogin: (
     }
 
     fun clearLogin() {
+        registrationRequest = 0
         token = ""
         account = ""
         scope = DIRECTORY_SCOPE

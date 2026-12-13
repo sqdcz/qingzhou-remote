@@ -1,6 +1,27 @@
 package com.qingzhou.remote.ui
 
+import java.io.IOException
 import java.net.URI
+import kotlinx.coroutines.delay
+
+// READY confirms the gateway only. Keep the same bridge while the desktop service starts.
+internal suspend fun awaitStreamHost(
+    probe: suspend () -> String,
+    pause: suspend (Long) -> Unit = { delay(it) },
+): String {
+    val waits = longArrayOf(300, 600, 1000, 1500, 2000, 2000)
+    var attempt = 0
+    while (true) {
+        try {
+            return probe()
+        } catch (e: IOException) {
+            if (attempt == waits.size) {
+                throw IllegalStateException("串流网关已连接，但未能读取主机信息。请检查电脑端串流服务是否已启动，再重试通道。", e)
+            }
+            pause(waits[attempt++])
+        }
+    }
+}
 
 internal const val BRIDGE = "127.0.0.1:47989"
 internal fun approvedTarget(actual: String, identity: String, direct: () -> String): String {

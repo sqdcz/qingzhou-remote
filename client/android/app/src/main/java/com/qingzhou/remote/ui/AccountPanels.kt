@@ -47,6 +47,9 @@ internal suspend fun AccountDirectory.perform(report: (String) -> Unit = { notic
 @Composable
 internal fun DirectoryEffects(directory: AccountDirectory) {
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(directory.token, directory.registrationRequest) {
+        if (directory.registrationRequest > 0) directory.registerDevice()
+    }
     LaunchedEffect(lifecycle, directory.token) {
         if (directory.token.isNotEmpty()) lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
             while (true) {
@@ -61,6 +64,7 @@ internal fun DirectoryEffects(directory: AccountDirectory) {
 @Composable
 internal fun AccountPanel(directory: AccountDirectory, plan: NodePlan, onApply: (NodePlan) -> Unit) {
     val scope = rememberCoroutineScope()
+    LaunchedEffect(directory) { directory.requestRegistration() }
     DeviceCard("账号") {
         Text("账号网关用于登录和查看设备。远程连接使用节点配置中的信令地址。",
             style = MaterialTheme.typography.bodySmall)

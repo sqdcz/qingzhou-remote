@@ -565,6 +565,7 @@ name = "qz-android-core"
 version = "1.0.0"
 dependencies = [
  "android_logger",
+ "ed25519-dalek",
  "jni",
  "log",
  "qzoj-proto",

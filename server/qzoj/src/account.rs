@@ -112,6 +112,11 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS qz_session_id ON qz_read_sessions(id);
          CREATE INDEX IF NOT EXISTS qz_session_owner ON qz_read_sessions(owner,expires);
+         CREATE TABLE IF NOT EXISTS qz_session_devices (
+             session_id TEXT PRIMARY KEY REFERENCES qz_read_sessions(id) ON DELETE CASCADE,
+             device_id TEXT NOT NULL, device_key TEXT NOT NULL);
+         CREATE INDEX IF NOT EXISTS qz_session_device_id ON qz_session_devices(device_id);
+         CREATE INDEX IF NOT EXISTS qz_session_device_key ON qz_session_devices(device_key);
          CREATE TABLE IF NOT EXISTS qz_display_names (
              owner TEXT PRIMARY KEY REFERENCES qz_accounts(name) ON DELETE CASCADE,
              display_name TEXT NOT NULL);",
@@ -442,6 +447,49 @@ pub(crate) fn route(
                 };
                 Ok((200, json!({"display_name":name})))
             }
+            ("POST", "/account/devices") => {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(internal)?;
+                let session = authenticated(&tx, auth)?;
+                session.require_sync()?;
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Registration {
+                    device_id: String,
+                    device_key: String,
+                }
+                let Registration { device_id, device_key } = serde_json::from_slice(body)
+                    .map_err(|_| error(400, "invalid_request"))?;
+                if device_id.len() != 9
+                    || !device_id.bytes().all(|b| b.is_ascii_digit())
+                    || device_key.len() != 64
+                    || !device_key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    return Err(error(400, "invalid_request"));
+                }
+                // Login does not confer directory ownership. Only identical registrations
+                // for this account can coexist across live sessions.
+                let conflict: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM qz_owned_devices WHERE device=?1 AND owner<>?3)
+                         OR EXISTS(SELECT 1 FROM qz_session_devices d
+                            JOIN qz_read_sessions s ON s.id=d.session_id
+                            WHERE s.expires>?5 AND (d.device_id=?1 OR d.device_key=?2 OR s.id=?4)
+                              AND (s.owner<>?3 OR d.device_id<>?1 OR d.device_key<>?2))",
+                    params![device_id, device_key, session.owner, session.id, now()],
+                    |r| r.get(0),
+                ).map_err(internal)?;
+                if conflict {
+                    return Err(error(409, "device_conflict"));
+                }
+                tx.execute(
+                    "INSERT INTO qz_session_devices(session_id,device_id,device_key)
+                     VALUES(?1,?2,?3) ON CONFLICT(session_id) DO NOTHING",
+                    params![session.id, device_id, device_key],
+                ).map_err(internal)?;
+                tx.commit().map_err(internal)?;
+                Ok((200, json!({"ok":true,"account":session.owner})))
+            }
             ("GET", "/account/devices") => {
                 let session = authenticated(&conn, auth)?;
                 let owner = session.owner;
@@ -464,16 +512,24 @@ pub(crate) fn route(
                 session.require_sync()?;
                 let mut stmt = tx
                     .prepare(
-                        "SELECT id,created_at,expires,scope FROM qz_read_sessions
-                     WHERE owner=?1 AND expires>?2 ORDER BY created_at DESC,id",
+                        "SELECT s.id,s.created_at,s.expires,s.scope,d.device_id,d.device_key
+                         FROM qz_read_sessions s LEFT JOIN qz_session_devices d
+                           ON d.session_id=s.id AND s.scope=?3 AND NOT EXISTS (
+                               SELECT 1 FROM qz_owned_devices WHERE device=d.device_id AND owner<>s.owner)
+                         WHERE s.owner=?1 AND s.expires>?2 ORDER BY s.created_at DESC,s.id",
                     )
                     .map_err(internal)?;
-                let sessions = stmt.query_map(params![session.owner,ts], |r| {
+                let sessions = stmt.query_map(params![session.owner,now(),SYNC_SCOPE], |r| {
                     let id: String = r.get(0)?;
-                    Ok(json!({"id":id,"created_at":r.get::<_,i64>(1)?,"expires_at":r.get::<_,i64>(2)?,
-                              "scope":r.get::<_,String>(3)?,"current":id==session.id}))
+                    let mut entry = json!({"id":id,"created_at":r.get::<_,i64>(1)?,"expires_at":r.get::<_,i64>(2)?,
+                                           "scope":r.get::<_,String>(3)?,"current":id==session.id});
+                    if let Some(device) = r.get::<_, Option<String>>(4)? {
+                        entry["device_id"] = json!(device);
+                        entry["device_key"] = json!(r.get::<_, String>(5)?);
+                    }
+                    Ok(entry)
                 }).map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
-                Ok((200, json!({"sessions":sessions})))
+                Ok((200, json!({"account":session.owner,"sessions":sessions})))
             }
             ("POST", "/account/logout" | "/account/sessions/revoke") => {
                 let tx = conn

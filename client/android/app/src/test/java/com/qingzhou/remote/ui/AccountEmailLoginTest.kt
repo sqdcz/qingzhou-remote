@@ -33,6 +33,15 @@ class AccountEmailLoginTest {
         assertFalse(hasEmailLoginScope("devices:read profiles:sync-extra"))
     }
 
+    @Test fun registrationAcceptsOnlyDeviceIdAndLowercasePublicKey() {
+        val key = "0a".repeat(32)
+        assertEquals("012345678" to key, registrationFields("012345678:$key"))
+        for (value in listOf("", "01234567:$key", "012345678:${key.uppercase()}",
+                "012345678:$key:$key", "012345678:${key.drop(1)}")) {
+            assertEquals(null, registrationFields(value))
+        }
+    }
+
     @Test fun challengeRemembersGatewayAndExpiresAtServerProvidedLifetime() {
         val challenge = EmailLoginChallenge.fromResponse(gateway, "opaque", expiresIn = 3, now = 1_000)
         assertEquals(gateway, challenge.origin)

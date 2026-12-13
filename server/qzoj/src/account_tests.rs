@@ -382,6 +382,133 @@ fn client_refresh_is_bounded_and_cannot_revive_expired_or_revoked_sessions() {
     assert_eq!(refresh(), 401);
 }
 
+#[tokio::test]
+async fn session_device_http_loopback() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::time::{timeout, Duration};
+
+    let db = db::open(Path::new(":memory:"), false).unwrap();
+    let key = operator(&db, &["create", "alice"]).unwrap();
+    let auth = scoped_login(&db, "alice", &key, SYNC_SCOPE);
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let cfg = crate::Config {
+        listen_host: addr.ip().to_string(), public_host: addr.ip().to_string(),
+        tailnet_relay_host: None, signal_port: 0, relay_port: 0, data_port: 0,
+        api_port: addr.port(), secret: String::new(), db_path: ":memory:".into(),
+        admin_token: random::<32>().unwrap(), log_path: None,
+    };
+    let server = tokio::spawn(crate::api::run(cfg, db));
+    timeout(Duration::from_secs(5), async {
+        let data = json!({"device_id":"123456789","device_key":"ab".repeat(32)});
+        for (request, body) in [
+            ("POST /account/devices", data.to_string()),
+            ("GET /account/sessions", String::new()),
+        ] {
+            let mut stream = loop {
+                assert!(!server.is_finished());
+                match TcpStream::connect(addr).await {
+                    Ok(s) => break s,
+                    Err(_) => tokio::task::yield_now().await,
+                }
+            };
+            let msg = format!("{request} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            stream.write_all(msg.as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).await.unwrap();
+            let (head, json) = reply.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 "));
+            let result: Value = serde_json::from_str(json).unwrap();
+            assert_eq!(result["account"], "alice");
+            if body.is_empty() {
+                let current = &result["sessions"][0];
+                assert_eq!(current["current"], true);
+                assert_eq!(current["device_id"], data["device_id"]);
+                assert_eq!(current["device_key"], data["device_key"]);
+            } else {
+                assert_eq!(result["ok"], true);
+            }
+        }
+    }).await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[test]
+fn session_device_round_trip_is_scoped_and_revocable() {
+    let db = db::open(Path::new(":memory:"), false).unwrap();
+    let alice = operator(&db, &["create", "alice"]).unwrap();
+    let bob = operator(&db, &["create", "bob"]).unwrap();
+    let host = scoped_login(&db, "alice", &alice, SYNC_SCOPE);
+    let peer = scoped_login(&db, "alice", &alice, SYNC_SCOPE);
+    let other = scoped_login(&db, "bob", &bob, SYNC_SCOPE);
+    let read = scoped_login(&db, "alice", &alice, READ_SCOPE);
+    let register = |auth: &str, data| call(&db, "POST", "/account/devices", auth, data);
+    let list = |auth: &str| call(&db, "GET", "/account/sessions", auth, Value::Null).1;
+    let data = json!({"device_id":"012345678","device_key":"ab".repeat(32)});
+    assert_eq!(register("", data.clone()).0, 401);
+    assert_eq!(register(&read, data.clone()).0, 403);
+    for invalid in [
+        json!({"device_id":"01234567","device_key":"ab".repeat(32)}),
+        json!({"device_id":"01234567a","device_key":"ab".repeat(32)}),
+        json!({"device_id":123456789,"device_key":"ab".repeat(32)}),
+        json!({"device_id":"012345678","device_key":"AB".repeat(32)}),
+        json!({"device_id":"012345678","device_key":"ab".repeat(31)}),
+        json!({"device_id":"012345678","device_key":"ab".repeat(32),"owner":"bob"}),
+    ] {
+        assert_eq!(register(&peer, invalid).0, 400);
+    }
+    for _ in 0..2 {
+        assert_eq!(register(&peer, data.clone()), (200, json!({"ok":true,"account":"alice"})));
+    }
+    assert_eq!(register(&other, data.clone()).0, 409);
+    let changed = json!({"device_id":"012345678","device_key":"cd".repeat(32)});
+    assert_eq!(register(&host, changed.clone()).0, 409);
+    assert_eq!(register(&peer, changed).0, 409);
+    assert_eq!(register(&other, json!({"device_id":"112345678","device_key":"ab".repeat(32)})).0, 409);
+    let listing = list(&host);
+    assert_eq!(listing["account"], "alice");
+    let registered: Vec<_> = listing["sessions"].as_array().unwrap().iter()
+        .filter(|s| s.get("device_key").is_some()).collect();
+    assert_eq!(registered.len(), 1);
+    let entry = registered[0];
+    assert_eq!(entry["device_id"], data["device_id"]);
+    assert_eq!(entry["device_key"], data["device_key"]);
+    assert_eq!(entry["scope"], SYNC_SCOPE);
+    assert_eq!(entry["current"], false);
+    assert!(!list(&other).to_string().contains("device_key"));
+    assert_eq!(call(&db, "GET", "/account/devices", &host, Value::Null).1["devices"], json!([]));
+    let revoke = |auth: &str| call(&db, "POST", "/account/sessions/revoke", auth, json!({"session_id":entry["id"]})).0;
+    assert_eq!(revoke(&other), 404);
+    assert_eq!(revoke(&host), 200);
+    assert!(!list(&host).to_string().contains("device_key"));
+    assert_eq!(register(&peer, data).0, 401);
+}
+
+#[test]
+fn session_device_respects_operator_bindings_and_expiration() {
+    let db = db::open(Path::new(":memory:"), false).unwrap();
+    let alice = operator(&db, &["create", "alice"]).unwrap();
+    let bob = operator(&db, &["create", "bob"]).unwrap();
+    let a = scoped_login(&db, "alice", &alice, SYNC_SCOPE);
+    let b = scoped_login(&db, "bob", &bob, SYNC_SCOPE);
+    let id = "123456789";
+    db::upsert_device(&db, &DeviceHello {
+        id: id.into(), name: id.into(), platform: "test".into(), version: "1".into(),
+    }).unwrap();
+    let register = |auth: &str| call(&db, "POST", "/account/devices", auth,
+        json!({"device_id":id,"device_key":"cd".repeat(32)})).0;
+    assert_eq!(register(&a), 200);
+    operator(&db, &["bind", "bob", id]).unwrap();
+    let list = |auth: &str| call(&db, "GET", "/account/sessions", auth, Value::Null).1;
+    assert!(!list(&a).to_string().contains("device_key"));
+    assert_eq!(register(&a), 409);
+    db.lock().unwrap().execute("UPDATE qz_read_sessions SET expires=0 WHERE owner='alice'", []).unwrap();
+    assert_eq!(register(&a), 401);
+    assert_eq!(register(&b), 200);
+    assert_eq!(list(&b)["sessions"][0]["device_id"], id);
+}
+
 #[test]
 fn session_list_ids_are_public_only_to_the_owner_and_revoke_is_immediate() {
     let db = db::open(Path::new(":memory:"), false).unwrap();

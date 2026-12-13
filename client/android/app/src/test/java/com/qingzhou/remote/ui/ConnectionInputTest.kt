@@ -4,8 +4,31 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
+import kotlinx.coroutines.runBlocking
+import java.io.IOException
 
 class ConnectionInputTest {
+    @Test fun gatewayWaitsOnlyForTransientReadFailures() = runBlocking {
+        val waits = mutableListOf<Long>()
+        var calls = 0
+        val actual = awaitStreamHost({
+            if (++calls < 3) throw IOException()
+            "host-a"
+        }, { waits.add(it) })
+        assertEquals("host-a", actual)
+        assertEquals(listOf(300L, 600L), waits)
+        val invalid = IllegalArgumentException("invalid identity")
+        val error = runCatching { awaitStreamHost({ throw invalid }, { error("unexpected retry") }) }
+        assertEquals(invalid, error.exceptionOrNull())
+    }
+
+    @Test fun offlineGatewayStopsWithServiceHint() = runBlocking {
+        var calls = 0
+        val failure = runCatching { awaitStreamHost({ calls++; throw IOException() }, {}) }
+        assertEquals(7, calls)
+        assertEquals(true, failure.exceptionOrNull()?.message?.contains("电脑端串流服务") == true)
+        assertEquals("无法读取串流主机信息", "无法读取 Sunshine 主机信息".streamMessage())
+    }
     @Test fun moonlightRequiresAnUnrestrictedRouteAndExplicitGrant() {
         for (policy in listOf("automatic", "ordered", "locked_signal")) assertEquals(true, directAllowed(policy))
         for (policy in listOf("forced_relay", "", "unknown")) assertEquals(false, directAllowed(policy))

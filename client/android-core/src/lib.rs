@@ -673,8 +673,8 @@ impl Core {
         self.diagnostics.stage = "等待授权";
         self.viewer_is_direct = is_direct;
         // LAN authentication can complete before the host displays its consent dialog.
-        // Keep waiting through the existing 180-second approval window.
-        self.approval_deadline = Some(Instant::now() + Duration::from_secs(if self.lan_mode { 190 } else { 7 }));
+        // Allow service startup after consent, plus the 180-second manual LAN approval window.
+        self.approval_deadline = Some(Instant::now() + Duration::from_secs(if self.lan_mode { 210 } else { 30 }));
         // 加密器已经在握手（transport::handshake_viewer）里装好了。
         // 这里再传 Some 会用一个全新的 Cipher 覆盖掉，序号从 0 重来，双方立刻对不上，
         // 症状是一帧都解不出来——所以必须传 None。
@@ -892,7 +892,7 @@ impl Core {
                 );
             } else if self.approval_deadline.is_some_and(|at| Instant::now() >= at) {
                 if !self.viewer_is_direct || !self.resume() {
-                    self.fail("未收到 Sunshine 串流授权，请确认电脑端已更新并批准连接");
+                    self.fail("未收到串流授权，请确认电脑端已批准连接且串流服务已启动");
                 }
             }
         }
@@ -1028,7 +1028,7 @@ impl Core {
         if let Some(reason) = ended {
             if self.lan_mode && !self.announced_connected {
                 self.fail(&reason);
-            } else if reason == "对方结束了会话" || !self.resume() { self.end_session(&reason); }
+            } else if reason == "对方结束了会话" || reason == viewer::HOST_DISCONNECTED || !self.resume() { self.end_session(&reason); }
         }
         if let Some(grants) = grants_json {
             self.ev("permissions", &format!("\"grants\":{grants}"));
@@ -1180,6 +1180,22 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeSetRoute
         c.locked_signal = locked;
         c.forced_relay = forced;
     }
+}
+
+fn device_registration(id: &str, seed: Option<&[u8; 32]>) -> Option<String> {
+    if id.len() != 9 || !id.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let public = ed25519_dalek::SigningKey::from_bytes(seed?).verifying_key();
+    let hex: String = public.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!("{id}:{hex}"))
+}
+
+// Read both values from the same registration. Never export the signing seed.
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeDeviceRegistration<'l>(
+    env: JNIEnv<'l>, _cls: JClass<'l>, h: jlong,
+) -> jstring {
+    let value = core(h).and_then(|c| device_registration(&c.device_id, c.signing_seed.as_ref())).unwrap_or_default();
+    env.new_string(value).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -1818,6 +1834,8 @@ mod tests {
                 permissions::HostPermissions { sunshine_stream: true, ..Default::default() },
             ))).unwrap();
             keep_open.recv_timeout(timeout).unwrap();
+            data.send(&Msg::Control(Control::Disconnect)).unwrap();
+            keep_open.recv_timeout(timeout).unwrap();
             assert!(conn.try_recv().is_none(), "unexpected relay request");
         });
         c.begin_connect("200000002", "fixture");
@@ -1827,11 +1845,19 @@ mod tests {
             c.tick();
             thread::sleep(Duration::from_millis(2));
         }
-        let _ = done.send(());
-        peer.join().unwrap();
         assert!(c.announced_connected);
         assert_eq!(c.pending_path, transport::Path::Lan.label());
         assert!(c.diagnostics.relay.is_empty());
+        done.send(()).unwrap();
+        let deadline = Instant::now() + timeout;
+        while c.phase != Phase::Idle {
+            assert!(Instant::now() < deadline, "explicit disconnect must not resume");
+            c.tick();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(c.poll().contains(viewer::HOST_DISCONNECTED));
+        done.send(()).unwrap();
+        peer.join().unwrap();
         assert_eq!(unused.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 
@@ -2035,6 +2061,18 @@ mod tests {
         }
         assert!(viewer.start_sunshine_stream().is_err());
         while let Some((kind, _)) = host.try_recv() { assert_ne!(kind, Kind::Input); }
+    }
+
+    #[test]
+    fn registration_matches_device_proof_public_key() {
+        let seed = [42; 32];
+        let challenge = [17; 32];
+        let proof = crypto::sign_device_challenge(&seed, &challenge);
+        let key = crypto::verified_device_key(&challenge, proof).unwrap();
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(device_registration("012345678", Some(&seed)), Some(format!("012345678:{hex}")));
+        assert_eq!(device_registration("012345678", None), None);
+        assert_eq!(device_registration("123abc456", Some(&seed)), None);
     }
 
     #[test]
