@@ -101,7 +101,24 @@ test('Chromium host requires local gestures and sends only approved, encrypted J
       };
     });
     await page.goto('http://127.0.0.1:' + server.address().port + '/web');
+    const encoded = await page.evaluate(async () => {
+      const { DisplayCapture } = await import('/host/capture.mjs');
+      const source = document.createElement('canvas');
+      let counter = 1;
+      Object.assign(source, { readyState: 2, videoWidth: 32, videoHeight: 32,
+        getVideoPlaybackQuality: () => ({ totalVideoFrames: counter }) });
+      const capture = new DisplayCapture(source);
+      const results = [];
+      for (const force of [false, false, true]) results.push(Boolean(await capture.jpeg(undefined, force)));
+      counter++;
+      results.push(Boolean(await capture.jpeg()));
+      return results;
+    });
+    assert.deepEqual(encoded, [true, false, true, true]);
     await page.locator('#quality summary').click();
+    await page.getByRole('button', { name: /低负载/ }).click();
+    assert.match(await page.locator('#quality summary').textContent(), /1280 px · 2 Mbps · 15 fps/);
+    await page.getByRole('button', { name: /均衡/ }).click();
     await page.getByLabel('分辨率上限', {exact: true}).selectOption('custom');
     await page.getByLabel('最长边（像素）').fill('640');
     await page.getByRole('button', {name: '应用画质'}).click();

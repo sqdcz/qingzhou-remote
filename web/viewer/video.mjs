@@ -38,6 +38,16 @@ export class JpegScreen {
   drawn = 0;
   #onFrame;
   #onKeyframe;
+  #needsRefresh = false;
+  #visibility = () => {
+    if (this.#canvas.ownerDocument?.hidden || this.#closed) return;
+    if (this.#needsRefresh) this.#request();
+    if (!this.#busy && this.#queue.length) void this.#draw();
+  };
+
+  #paused() {
+    return this.drawn > 0 && this.#canvas.ownerDocument?.hidden;
+  }
 
   constructor(canvas, onFrame, onKeyframe) {
     this.#canvas = canvas;
@@ -45,6 +55,7 @@ export class JpegScreen {
     if (!this.#context) throw new Error('浏览器无法绘制远端画面。');
     this.#onFrame = onFrame;
     this.#onKeyframe = onKeyframe;
+    canvas.ownerDocument?.addEventListener('visibilitychange', this.#visibility);
   }
 
   receive(reader) {
@@ -59,6 +70,7 @@ export class JpegScreen {
       return;
     }
     if (refresh) {
+      this.#needsRefresh = false;
       this.#resetQueue(false);
       if (!next.full) this.#tiles = { x: 0, y: 0, height: next.height };
     } else if (this.#queue.length >= MAX_QUEUED || this.#queuedBytes + next.data.length > MAX_QUEUE_BYTES) {
@@ -86,7 +98,7 @@ export class JpegScreen {
     this.#previous = { seq: next.seq, screenWidth: next.screenWidth, screenHeight: next.screenHeight };
     this.#queue.push(next);
     this.#queuedBytes += next.data.length;
-    if (!this.#busy) void this.#draw();
+    if (!this.#busy && !this.#paused()) void this.#draw();
   }
 
   #resetQueue(invalidate = true) {
@@ -98,7 +110,13 @@ export class JpegScreen {
   }
 
   #request() {
-    if (Date.now() - this.#requested < 500) return;
+    if (this.#paused()) {
+      this.#needsRefresh = true;
+      return;
+    }
+    const deferred = this.#needsRefresh;
+    this.#needsRefresh = false;
+    if (!deferred && Date.now() - this.#requested < 500) return;
     this.#requested = Date.now();
     this.#onKeyframe();
   }
@@ -106,7 +124,7 @@ export class JpegScreen {
   async #draw() {
     this.#busy = true;
     try {
-      while (this.#queue.length && !this.#closed) {
+      while (this.#queue.length && !this.#closed && !this.#paused()) {
         const next = this.#queue.shift();
         const revision = this.#revision;
         this.#queuedBytes -= next.data.length;
@@ -142,6 +160,7 @@ export class JpegScreen {
 
   close() {
     this.#closed = true;
+    this.#canvas.ownerDocument?.removeEventListener('visibilitychange', this.#visibility);
     this.#resetQueue();
     this.#canvas.width = 1;
     this.#canvas.height = 1;

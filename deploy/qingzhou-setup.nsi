@@ -6,7 +6,7 @@
 !include "${PAYLOAD_DIR}\suite.nsh"
 
 !define APP_NAME "轻舟远程"
-!define APP_VERSION "1.0.1-beta.25"
+!define APP_VERSION "1.0.1-beta.26"
 !define APP_PUBLISHER "轻舟远程开源社区"
 !define APP_EXE "qingzhou-native.exe"
 !define ICON_SOURCE "..\client\native\res\qz.ico"
@@ -31,10 +31,46 @@ SetCompressor /SOLID lzma
 Var startMenuFolder
 !insertmacro MUI_PAGE_STARTMENU Application $startMenuFolder
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!define MUI_FINISHPAGE_RUN_TEXT "运行轻舟远程"
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowStartupChoice
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE SaveStartupChoice
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
+
+!define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+Var startupCheckbox
+
+; 只在交互安装的完成页处理，先保存选择再由 MUI 启动客户端。
+Function ShowStartupChoice
+  IfRebootFlag done
+  ${NSD_CreateCheckbox} 120u 140u 195u 12u "开机自启动"
+  Pop $startupCheckbox
+  SetCtlColors $startupCheckbox "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
+  ReadRegStr $0 HKCU "${RUN_KEY}" "${APP_ID}"
+  IfErrors done
+  ${NSD_Check} $startupCheckbox
+  done:
+FunctionEnd
+
+Function SaveStartupChoice
+  IfSilent done
+  IfRebootFlag done
+  ${NSD_GetState} $startupCheckbox $0
+  ${If} $0 == ${BST_CHECKED}
+    WriteRegStr HKCU "${RUN_KEY}" "${APP_ID}" '"$INSTDIR\${APP_EXE}" --tray'
+  ${Else}
+    ReadRegStr $0 HKCU "${RUN_KEY}" "${APP_ID}"
+    IfErrors done
+    DeleteRegValue HKCU "${RUN_KEY}" "${APP_ID}"
+  ${EndIf}
+  IfErrors 0 done
+  MessageBox MB_ICONEXCLAMATION|MB_OK "无法保存开机自启动设置，请稍后在轻舟远程设置中重试。"
+  done:
+  ClearErrors
+FunctionEnd
 
 !macro RequireClosed prefix
 Function ${prefix}RequireClientClosed
@@ -104,5 +140,5 @@ Section "Uninstall"
   DeleteRegValue HKCU "Software\${APP_ID}" "StartMenuFolder"
   DeleteRegKey /ifempty HKCU "Software\${APP_ID}"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_ID}"
+  DeleteRegValue HKCU "${RUN_KEY}" "${APP_ID}"
 SectionEnd

@@ -69,8 +69,9 @@ impl Panel {
 
     fn controls(&mut self, ui: &mut Ui, pal: &Palette, just_enabled: bool) {
         let mut source = usize::from(self.bundled);
+        let width = ((ui.available_width() - 4.0) / 2.0).clamp(1.0, 110.0);
         let source_changed = ui.add_enabled_ui(self.engine.is_none(), |ui| {
-            segmented_w(ui, pal, &["使用已有安装", "使用内置引擎"], &mut source, 110.0)
+            segmented_w(ui, pal, &["已有安装", "内置引擎"], &mut source, width)
         }).inner;
         self.bundled = source == 1;
         if source_changed {
@@ -80,7 +81,7 @@ impl Panel {
         let directory = if self.bundled {
             match bundle::directory() {
                 Ok(path) => {
-                    ui.label(format!("引擎目录：{}", path.display()));
+                    ui.small("检测通过后即可启动内置 Sunshine。").on_hover_text(path.display().to_string());
                     path
                 }
                 Err(e) => {
@@ -109,8 +110,10 @@ impl Panel {
             if check.inner {
                 self.check(ui, &directory);
             }
-            link_button(ui, pal, "获取官方 Windows 安装包", RELEASES, BtnKind::Ghost, 184.0);
-            link_button(ui, pal, "安装与启动指南", GUIDE, BtnKind::Ghost, 128.0);
+            if !self.bundled {
+                link_button(ui, pal, "下载 Sunshine", RELEASES, BtnKind::Ghost, 124.0);
+            }
+            link_button(ui, pal, "安装指南", GUIDE, BtnKind::Ghost, 92.0);
         });
         if self.bundled {
             self.engine_controls(ui, pal, &directory);
@@ -245,7 +248,7 @@ pub(in crate::views) fn show(ui: &mut Ui, pal: &Palette) {
     });
     card_ret(ui, pal, Margin::same(16), |ui| {
         let changed = ui.horizontal_wrapped(|ui| {
-            ui.label("启用 Sunshine 共享设置");
+            ui.strong("配置 Sunshine");
             switch(ui, pal, &mut panel.enabled).changed()
         }).inner;
         if changed {
@@ -255,8 +258,10 @@ pub(in crate::views) fn show(ui: &mut Ui, pal: &Palette) {
             panel.directory = default_directory();
         }
         if panel.enabled {
-            ui.label("Sunshine 独立管理配对和访问权限。关闭此入口会结束轻舟启动的内置进程。系统安装由 Windows 服务管理。");
+            ui.small("关闭开关会停止轻舟启动的内置进程。已安装的系统服务由 Windows 管理。");
             panel.controls(ui, pal, changed);
+        } else {
+            ui.label("打开开关检测本机。首次使用请设置管理员账号，再核对设备并输入对方的 Moonlight PIN。");
         }
     });
     ui.data_mut(|d| d.insert_temp(id, panel));

@@ -238,6 +238,24 @@ test('approved relay sends native-format encrypted JPEG and local stop discards 
   assert.equal(h.released, 1);
 });
 
+test('backpressure pauses encoding and retries after draining', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = makeHarness(t);
+  const relay = await pair(h);
+  const { digest } = await sessionSecrets(SESSION, h.password);
+  relay.bufferedAmount = 80_000; // Above 100 ms at 6 Mbps, below the old 256 KiB limit.
+  sendAuth(relay, digest);
+  t.mock.timers.tick(40);
+  assert.equal(h.jpegCalls, 0);
+  relay.bufferedAmount = 0;
+  t.mock.timers.tick(79);
+  assert.equal(h.jpegCalls, 0);
+  t.mock.timers.tick(1);
+  await Promise.resolve();
+  assert.equal(h.jpegCalls, 1);
+  assert.equal(relay.packets(Kind.Video).length, 1);
+});
+
 test('a bad relay digest fails before encoding and stops capture', async t => {
   const h = makeHarness(t);
   const relay = await pair(h);

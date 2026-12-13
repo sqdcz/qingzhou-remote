@@ -122,6 +122,13 @@ pub fn direct(hosts: &[String], mode: &str, expected: &str) -> Option<String> {
         .cloned()
         .collect();
     if !ordered {
+        // Repeated aliases of one stalled endpoint must not monopolize
+        // the probe pool. Keep the original spelling of the first match.
+        let mut seen = std::collections::HashSet::new();
+        targets.retain(|host| {
+            endpoint::parse(host, Some(47989))
+                .is_some_and(|(name, port)| seen.insert((name.to_ascii_lowercase(), port)))
+        });
         targets.sort_by_key(|host| !lan(host));
     }
     let lan_candidates = targets.iter().take_while(|host| lan(host)).count();
@@ -240,6 +247,20 @@ mod tests {
             }),
         )
     }
+    #[test]
+    fn duplicate_stalls_do_not_occupy_all_probe_workers() {
+        let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut hosts = vec![stalled.local_addr().unwrap().to_string(); 8];
+        let (ready, server) = serve("bound-id", Duration::ZERO);
+        hosts.push(ready.clone());
+        let start = Instant::now();
+        assert_eq!(direct(&hosts, "automatic", "bound-id"), Some(ready));
+        let elapsed = start.elapsed();
+        server.join().unwrap();
+        eprintln!("automatic, eight duplicate stalls: {elapsed:?}");
+        assert!(elapsed < TIMEOUT);
+    }
+
     #[test]
     fn automatic_reaches_last_candidate_after_stalled_probes() {
         let stalled: Vec<_> = (0..15)

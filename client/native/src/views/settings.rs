@@ -17,24 +17,41 @@ pub(crate) const UPDATES_URL: &str = concat!(
     "#updates"
 );
 
-fn open_fixed_password_id() -> egui::Id {
-    egui::Id::new("settings-open-fixed-password")
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Group {
+    #[default]
+    Security,
+    #[cfg(windows)]
+    Account,
+    Connection,
+    Streaming,
+    General,
+}
+
+fn open_group(ui: &Ui, st: &mut State, group: Group) {
+    ui.data_mut(|data| data.insert_temp(egui::Id::new("settings-request"), group));
+    st.view = crate::app::View::Settings;
+    ui.ctx().request_repaint();
+}
+
+pub(super) fn open_connection(ui: &Ui, st: &mut State) {
+    open_group(ui, st, Group::Connection);
 }
 
 pub(super) fn open_fixed_password(ui: &Ui, st: &mut State) {
-    ui.data_mut(|data| data.insert_temp(open_fixed_password_id(), true));
-    st.view = crate::app::View::Settings;
-    ui.ctx().request_repaint();
+    open_group(ui, st, Group::Security);
 }
 
 pub fn show(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     let about_id = ui.make_persistent_id("settings-about");
-    let open_password = ui
-        .data_mut(|data| data.remove_temp::<bool>(open_fixed_password_id()))
+    let group_id = ui.make_persistent_id("settings-group");
+    let request = ui.data_mut(|data| data.remove_temp::<Group>(egui::Id::new("settings-request")));
+    let mut group = request.or_else(|| ui.data(|data| data.get_temp::<Group>(group_id)))
         .unwrap_or_default();
-    if open_password {
+    if request.is_some() {
         ui.data_mut(|data| data.insert_temp(about_id, false));
+        ui.scroll_to_cursor(Some(Align::TOP));
     }
     if ui.data(|data| data.get_temp::<bool>(about_id).unwrap_or_default()) {
         if about(ui, &pal) {
@@ -43,44 +60,57 @@ pub fn show(ui: &mut Ui, st: &mut State) {
         }
         return;
     }
-
-    page_head(ui, &pal, "设置", "本机偏好与安全选项");
-    if button(ui, &pal, "关于轻舟远程", BtnKind::Ghost, vec2(124.0, 32.0)).clicked() {
-        ui.data_mut(|data| data.insert_temp(about_id, true));
-        ui.ctx().request_repaint();
+    ui.horizontal_wrapped(|ui| {
+        ui.heading("设置");
+        if button(ui, &pal, "关于轻舟远程", BtnKind::Ghost, vec2(124.0, 32.0)).clicked() {
+            ui.data_mut(|data| data.insert_temp(about_id, true));
+            ui.ctx().request_repaint();
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for (key, title) in [
+            (Group::Security, "安全"),
+            #[cfg(windows)]
+            (Group::Account, "账号"),
+            (Group::Connection, "连接"),
+            (Group::Streaming, "串流"),
+            (Group::General, "通用"),
+        ] {
+            ui.selectable_value(&mut group, key, title);
+        }
+    });
+    ui.data_mut(|data| data.insert_temp(group_id, group));
+    ui.add_space(8.0);
+    match group {
+        Group::Security => {
+            fixed_password_card(ui, st, request == Some(Group::Security));
+            section_title(ui, &pal, "客户端安全");
+            security(ui, st);
+        }
+        #[cfg(windows)]
+        Group::Account => {
+            card_ret(ui, &pal, Margin::same(16), |ui| super::account::settings(ui, st));
+        }
+        Group::Connection => connection(ui, st),
+        Group::Streaming => {
+            #[cfg(windows)]
+            streaming(ui, st);
+            section_title(ui, &pal, "Moonlight 串流参数");
+            picture(ui, st);
+        }
+        Group::General => {
+            section_title(ui, &pal, "启动");
+            startup(ui, st);
+            section_title(ui, &pal, "外观");
+            appearance(ui, st);
+        }
     }
-    ui.add_space(12.0);
+}
 
-    section_title(ui, &pal, "安全");
-    if open_password {
-        ui.scroll_to_cursor(Some(Align::TOP));
-    }
-    fixed_password_card(ui, st, open_password);
-    ui.add_space(14.0);
-
-    #[cfg(windows)]
-    {
-        section_title(ui, &pal, "账号");
-        card_ret(ui, &pal, Margin::same(16), |ui| super::account::settings(ui, st));
-        ui.add_space(14.0);
-    }
-
-    section_title(ui, &pal, "启动");
-    startup(ui, st);
-    ui.add_space(14.0);
-
-    #[cfg(windows)]
-    {
-        section_title(ui, &pal, "Sunshine 被控端");
-        sunshine::show(ui, &pal);
-        ui.add_space(14.0);
-    }
-
-    section_title(ui, &pal, "连接");
+fn connection(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
     crate::profile_ui::show(ui, st, false);
     super::services::show(ui, st);
-    #[cfg(windows)]
-    ui.collapsing("Moonlight 主控", |ui| { let (hosts, mode) = st.profiles.streaming(); crate::moonlight::settings(ui, hosts, mode, st.video_settings); });
     ui.collapsing("连接诊断", |ui| {
         if button(ui, &pal, "读取当前诊断", BtnKind::Ghost, vec2(114.0, 32.0)).clicked() {
             st.route_report_requested = true;
@@ -97,25 +127,26 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     section_title(ui, &pal, "端口转发");
     forward_group(ui, st);
     ui.add_space(14.0);
-
-    section_title(ui, &pal, "外观");
-    appearance(ui, st);
-    ui.add_space(14.0);
-
-    section_title(ui, &pal, "Moonlight 串流参数");
-    picture(ui, st);
-    ui.add_space(14.0);
-
-    section_title(ui, &pal, "客户端安全");
-    security(ui, st);
 }
 
 #[cfg(windows)]
 pub(super) fn streaming_home(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
+    ui.horizontal_wrapped(|ui| {
+        for (role, title) in ["Moonlight 直连", "Sunshine 共享"].iter().enumerate() {
+            if button(ui, &pal, title, BtnKind::Ghost, vec2(132.0, 32.0)).clicked() {
+                ui.data_mut(|d| d.insert_temp(egui::Id::new("streaming-home-role"), role));
+                open_group(ui, st, Group::Streaming);
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+fn streaming(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
     let id = egui::Id::new("streaming-home-role");
     let mut role = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
-    ui.label("首次串流请在被控电脑的 Sunshine 中确认 Moonlight 显示的 PIN。");
     let width = ((ui.available_width() - 4.0) / 2.0).clamp(1.0, 154.0);
     if widgets::segmented_w(ui, &pal, &["连接电脑", "共享本机"], &mut role, width) {
         ui.data_mut(|d| d.insert_temp(id, role));
@@ -129,7 +160,6 @@ pub(super) fn streaming_home(ui: &mut Ui, st: &mut State) {
             crate::moonlight::settings(ui, hosts, mode, st.video_settings);
         });
     }
-    ui.small("可直接填 Sunshine 地址，或在下方通过轻舟节点建立串流通道。");
 }
 
 fn about(ui: &mut Ui, pal: &Palette) -> bool {
@@ -879,6 +909,50 @@ use widgets::Icon as _Icon;
 #[cfg(test)]
 mod layout_tests {
     use super::{fwd_row_widths, show, State, UPDATES_URL, WEBSITE};
+
+    #[cfg(windows)]
+    #[test]
+    fn narrow_streaming_shortcuts_and_settings_groups_are_clickable() {
+        use crate::app::View;
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 640.0));
+        for (shortcut, expected) in [("Sunshine 共享", "配置 Sunshine"), ("Moonlight 直连", "Sunshine 主机地址")] {
+            let mut st = State { view: View::Home, ..State::default() };
+            let mut frame = |events| {
+                ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if st.view == View::Home {
+                            super::streaming_home(ui, &mut st);
+                        } else {
+                            show(ui, &mut st);
+                        }
+                    });
+                })
+            };
+            let find = |output: &egui::FullOutput, title: &str| {
+                output.shapes.iter().find_map(|item| match &item.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == title => {
+                        let bounds = item.shape.visual_bounding_rect();
+                        assert!(screen.contains_rect(bounds), "{title} 超出窄屏 {bounds:?}");
+                        Some(bounds.center())
+                    }
+                    _ => None,
+                }).unwrap_or_else(|| panic!("找不到 {title}"))
+            };
+            let mut output = frame(vec![]);
+            for (action, visible) in [(shortcut, expected), ("通用", "启动"), ("安全", "固定密码"), ("串流", expected)] {
+                let pos = find(&output, action);
+                for pressed in [true, false] {
+                    let _ = frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+                output = frame(vec![]);
+                find(&output, visible);
+            }
+        }
+    }
 
     #[test]
     fn about_page_opens_official_links_and_returns_to_settings() {

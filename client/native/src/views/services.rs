@@ -251,6 +251,7 @@ mod tests {
                     button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE}]);
             }
         };
+        click("连接");
         click("服务器与第三方服务");
         for service in EXTERNAL { click(&format!("▸  {service}")); }
         let output = frame(vec![]);
@@ -289,6 +290,9 @@ mod tests {
         }).collect::<Vec<_>>();
         let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
             pressed, modifiers: egui::Modifiers::NONE };
+        let connection = labels(&frame(vec![]), "连接")[0];
+        frame(vec![egui::Event::PointerMoved(connection), button(connection, true)]);
+        frame(vec![button(connection, false)]);
         let header = labels(&frame(vec![]), "服务器与第三方服务")[0];
         frame(vec![egui::Event::PointerMoved(header), button(header, true)]);
         frame(vec![button(header, false)]);

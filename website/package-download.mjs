@@ -96,11 +96,18 @@ function enableDownloads() {
       picking = false;
       status.textContent = '正在检查服务器的分段下载支持。';
       cancel.hidden = false;
+      const started = performance.now();
+      let lastPaint = 0;
       await saveRanges(entry, handle, controller.signal, (received, size) => {
+        const now = performance.now();
+        if (received && received < size && now - lastPaint < 200) return;
+        lastPaint = now;
         if (received === size) {
           status.textContent = '正在校验并保存文件。';
         } else {
-          status.textContent = '正在并行下载 ' + Math.floor(received / size * 100) + '%';
+          const speed = received * 1000 / Math.max(500, now - started) / 1024;
+          const rate = speed > 1024 ? (speed / 1024).toFixed(1) + ' MiB/s' : Math.round(speed) + ' KiB/s';
+          status.textContent = '正在并行下载 ' + Math.floor(received / size * 100) + '% · ' + rate;
         }
       });
       status.textContent = '文件已校验并保存。';

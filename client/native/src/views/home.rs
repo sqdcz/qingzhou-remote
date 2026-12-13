@@ -4,15 +4,12 @@ use egui::{pos2, vec2, Align, Align2, Color32, CornerRadius, Layout, Margin, Rec
 
 use crate::app::{IdentityMode, State, View};
 use crate::theme::{self, Palette};
-use crate::widgets::{self, button, card_ret, draw_icon, icon_button, segmented, text, BtnKind, Icon};
+use crate::widgets::{self, button, card_ret, draw_icon, icon_button, segmented_w, text, BtnKind, Icon};
 
 pub fn show(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     workspace_header(ui, st);
-    ui.add_space(12.0);
-    #[cfg(windows)]
-    super::settings::streaming_home(ui, st);
-    ui.add_space(12.0);
+    ui.add_space(8.0);
     responsive_pair(ui, 480.0, |ui, left| {
         if left {
             connect_card(ui, st);
@@ -21,6 +18,11 @@ pub fn show(ui: &mut Ui, st: &mut State) {
         }
     });
 
+    #[cfg(windows)]
+    {
+        ui.add_space(10.0);
+        super::settings::streaming_home(ui, st);
+    }
     ui.add_space(16.0);
     ui.label(egui::RichText::new("设备与账号").size(17.0).strong().color(pal.text));
     let count = super::devices::lan_count(st);
@@ -47,7 +49,13 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     ui.add_space(12.0);
     recent_card(ui, st);
     ui.add_space(12.0);
-    card_ret(ui, &pal, Margin::same(16), |ui| crate::profile_ui::show(ui, st, true));
+    card_ret(ui, &pal, Margin::same(16), |ui| {
+        let on_home = st.view == View::Home;
+        crate::profile_ui::show(ui, st, true);
+        if on_home && st.view == View::Settings {
+            super::settings::open_connection(ui, st);
+        }
+    });
 }
 
 fn responsive_pair(ui: &mut Ui, min_width: f32, mut show: impl FnMut(&mut Ui, bool)) {
@@ -67,45 +75,18 @@ fn responsive_pair(ui: &mut Ui, min_width: f32, mut show: impl FnMut(&mut Ui, bo
 }
 
 fn workspace_header(ui: &mut Ui, st: &State) {
-    let wide = ui.available_width() >= 500.0;
-    egui::Frame::new()
-        .fill(Color32::from_rgb(17, 37, 55))
-        .corner_radius(14)
-        .inner_margin(Margin::same(20))
-        .show(ui, |ui| {
-            let width = ui.available_width();
-            ui.set_min_width(width);
-            ui.set_min_height(89.0);
-            let bounds = ui.available_rect_before_wrap();
-            let teal = Color32::from_rgb(124, 226, 202);
-            if wide {
-                let center = pos2(bounds.right() - 91.0, bounds.top() + 44.0);
-                let painter = ui.painter().with_clip_rect(bounds.expand(18.0));
-                for radius in [37.0, 52.0, 68.0] {
-                    painter.circle_stroke(center, radius, Stroke::new(1.0, Color32::from_rgb(37, 69, 83)));
-                }
-                let monitor = Rect::from_center_size(center - vec2(17.0, 3.0), Vec2::splat(47.0));
-                draw_icon(&painter, monitor, Icon::Monitor, teal, 1.7);
-                let phone = Rect::from_center_size(center + vec2(21.0, 11.0), Vec2::splat(33.0));
-                draw_icon(&painter, phone, Icon::Phone, Color32::from_rgb(183, 209, 224), 1.5);
-                painter.circle_filled(center + vec2(55.0, -23.0), 3.0, teal);
-            }
-            let (status, color) = if st.status.checking_until.is_some() {
-                ("正在检测信令", Color32::from_rgb(255, 206, 134))
-            } else if st.status.online {
-                ("信令已连接", teal)
-            } else {
-                ("信令未连接", Color32::from_rgb(255, 206, 134))
-            };
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.0, color);
-                ui.label(egui::RichText::new(status).size(theme::FONT_SMALL).color(color));
-            });
-            ui.label(egui::RichText::new("轻舟串流").size(29.0).strong().color(Color32::WHITE));
-            ui.label(egui::RichText::new("Moonlight 播放与控制 · Sunshine 共享桌面").size(13.0).color(Color32::from_rgb(195, 213, 226)));
-        });
+    let pal = st.pal();
+    let (status, color) = if st.status.checking_until.is_some() {
+        ("正在检测信令", pal.text_secondary)
+    } else if st.status.online {
+        ("信令已连接", pal.success)
+    } else {
+        ("信令未连接", pal.warning)
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.heading("轻舟远程");
+        ui.colored_label(color, status);
+    });
 }
 
 fn device_entry(ui: &mut Ui, pal: &Palette, icon: Icon, title: &str, detail: &str) -> bool {
@@ -133,28 +114,23 @@ fn device_entry(ui: &mut Ui, pal: &Palette, icon: Icon, title: &str, detail: &st
 fn identity_card(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     card_ret(ui, &pal, Margin::same(16), |ui| {
-        ui.set_min_height(190.0);
-        ui.label(egui::RichText::new("允许对方连接").size(17.0).strong().color(pal.text));
+        ui.label(egui::RichText::new("分享本机").size(17.0).strong().color(pal.text));
+        local_id(ui, st);
         if st.allows_temporary_password() {
             let mut sel = usize::from(st.mode == IdentityMode::Quick);
-            if segmented(ui, &pal, &["设备 ID", "临时协助"], &mut sel) {
+            let width = ((ui.available_width() - 4.0) / 2.0).clamp(1.0, 108.0);
+            if segmented_w(ui, &pal, &["一次性密码", "协助码"], &mut sel, width) {
                 st.mode = if sel == 0 { IdentityMode::Id } else { IdentityMode::Quick };
             }
             match st.mode {
-                IdentityMode::Id => {
-                    local_id(ui, st);
-                    temporary_password(ui, st);
-                }
+                IdentityMode::Id => temporary_password(ui, st),
                 IdentityMode::Quick => quick_block(ui, st),
             }
+        } else if st.allows_fixed_password() {
+            ui.label("仅自定义密码。请通过双方信任的私有信令节点使用设备 ID 连接。");
+            super::settings::lan_assist(ui, st);
         } else {
-            local_id(ui, st);
-            if st.allows_fixed_password() {
-                ui.label("仅自定义密码。请通过双方信任的私有信令节点使用设备 ID 连接。");
-                super::settings::lan_assist(ui, st);
-            } else {
-                ui.label("请在设置中选择可用的接入密码模式。");
-            }
+            ui.label("请在设置中选择可用的接入密码模式。");
         }
         ui.add_space(6.0);
         let label = if st.fixed_pwd_set { "管理固定密码" } else { "设置固定密码" };
@@ -171,7 +147,7 @@ fn local_id(ui: &mut Ui, st: &mut State) {
             .size(theme::FONT_SMALL)
             .color(pal.text_tertiary),
     );
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(
             egui::RichText::new(widgets::fmt_id(&st.id))
                 .size(theme::FONT_BIG_ID)
@@ -194,7 +170,8 @@ fn temporary_password(ui: &mut Ui, st: &mut State) {
             .color(pal.text_tertiary),
     );
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
         let shown = if st.pwd_visible { st.pwd.clone() } else { "••••••".to_string() };
         ui.label(
             egui::RichText::new(shown)
@@ -221,14 +198,14 @@ fn temporary_password(ui: &mut Ui, st: &mut State) {
 
 fn quick_block(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
-    ui.label("发送设备 ID 和协助码，协助码在 10 分钟内有效。");
+    ui.label("协助码 · 10 分钟有效");
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(&st.quick_code).monospace().size(24.0).color(pal.brand_text));
         if icon_button(ui, &pal, Icon::Refresh, 30.0, "换一个").clicked() {
             crate::net_task::rotate_temporary(st);
             st.toast("已生成新的协助码");
         }
-        if button(ui, &pal, "复制", BtnKind::Primary, vec2(76.0, 30.0)).clicked() {
+        if button(ui, &pal, "复制协助码", BtnKind::Primary, vec2(96.0, 30.0)).clicked() {
             ui.ctx().copy_text(st.quick_code.clone());
             st.toast("已复制协助码");
         }
@@ -240,9 +217,11 @@ fn quick_block(ui: &mut Ui, st: &mut State) {
 fn connect_card(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     card_ret(ui, &pal, Margin::same(16), |ui| {
-        ui.set_min_height(190.0);
-        ui.label(egui::RichText::new("通过节点连接").size(17.0).strong().color(pal.text));
-        ui.label(egui::RichText::new("输入轻舟设备 ID 或直连地址，获准后通过串流通道连接。").color(pal.text_secondary));
+        if ui.available_width() >= 200.0 {
+            ui.set_min_height(190.0);
+        }
+        ui.label(egui::RichText::new("连接对方").size(17.0).strong().color(pal.text));
+        ui.label(egui::RichText::new("输入设备 ID 或直连地址，等待对方批准。").color(pal.text_secondary));
         ui.add_space(3.0);
 
         let w = ui.available_width();
@@ -269,7 +248,7 @@ fn connect_card(ui: &mut Ui, st: &mut State) {
             let edit = egui::TextEdit::singleline(&mut st.remote_input)
                 .id(id)
                 .hint_text(
-                    egui::RichText::new("设备 ID、协助码或 IP 地址")
+                    egui::RichText::new("ID 或 IP:端口")
                     .size(theme::FONT_BODY)
                     .color(pal.text_tertiary),
                 )
@@ -313,11 +292,11 @@ fn connect_card(ui: &mut Ui, st: &mut State) {
                 "locked_signal" => "仅使用配置中指定的信令",
                 _ => "支持局域网 IP 直连",
             }).size(theme::FONT_SMALL).color(pal.text_secondary));
-            if ui.link("附近设备与地址直连").clicked() {
+            if ui.link("附近设备").clicked() {
                 super::devices::open_nearby(st);
             }
-            if ui.link("连接选项").clicked() {
-                st.view = View::Settings;
+            if ui.link("节点设置").clicked() {
+                super::settings::open_connection(ui, st);
             }
         });
 
@@ -678,6 +657,12 @@ mod workspace_ui_tests {
 
         let home = frame(&mut state, vec![]);
         assert!(find_text(&home, "一次性密码 · 10 分钟有效").is_some());
+        let quick = click(&mut state, find_text(&home, "协助码").unwrap());
+        assert!(state.mode == IdentityMode::Quick);
+        assert!(find_text(&quick, "本机 ID").is_some());
+        assert!(find_text(&quick, "复制协助码").is_some());
+        let home = click(&mut state, find_text(&quick, "一次性密码").unwrap());
+        assert!(state.mode == IdentityMode::Id);
         let entry = find_text(&home, "管理固定密码").expect("首页应显示固定密码入口");
         let editor = click(&mut state, entry);
         assert!(state.view == View::Settings);
@@ -712,13 +697,19 @@ mod workspace_ui_tests {
 
     #[test]
     fn home_input_preserves_manual_direct_targets() {
-        for target in ["node.example.ts.net:21118", "100.101.102.103:21118", "[fd7a:115c:a1e0::42]:21118"] {
+        for (width, target) in [
+            (240.0, "123456789"),
+            (240.0, "node.example.ts.net:21118"),
+            (240.0, "100.101.102.103:21118"),
+            (240.0, "[fd7a:115c:a1e0::42]:21118"),
+            (540.0, "node.example.ts.net:21118"),
+        ] {
             let ctx = egui::Context::default();
             crate::fonts::install(&ctx);
             let mut st = State::default();
             let mut frame = |events| {
                 let input = egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(540.0, 240.0))),
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 320.0))),
                     events, ..Default::default()
                 };
                 ctx.run(input, |ctx| {

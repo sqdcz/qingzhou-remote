@@ -230,10 +230,14 @@ pub(crate) fn settings(ui: &mut egui::Ui, hosts: &[String], mode: &str, video: V
             Err(err) => state.status = err,
         }
     }
-    ui.heading("直连 Sunshine 主机");
-    ui.label("Sunshine 主机地址（局域网、公网或 Tailscale）");
-    if ui.text_edit_singleline(&mut state.host).changed() {
+    ui.strong("Sunshine 主机地址");
+    if ui.add(egui::TextEdit::singleline(&mut state.host)
+        .hint_text("IP 或域名").desired_width(f32::INFINITY)).changed() {
         state.pending = None;
+        state.status.clear();
+    }
+    if state.identity.is_empty() {
+        ui.small("首次连接请读取主机标识，与对方核对后绑定。");
     }
     ui.label(format!(
         "已绑定主机标识：{}",
@@ -288,14 +292,14 @@ pub(crate) fn settings(ui: &mut egui::Ui, hosts: &[String], mode: &str, video: V
         kbps,
         fps
     ));
-    ui.label("Sunshine 应用名称");
-    ui.text_edit_singleline(&mut state.app);
-    ui.collapsing("Moonlight 安装位置", |ui| {
+    ui.collapsing("应用与安装位置", |ui| {
+        ui.label("Sunshine 应用名称");
+        ui.text_edit_singleline(&mut state.app);
         ui.label("默认使用内置 Moonlight。指定其他安装时填写 Moonlight.exe 完整路径。");
         ui.text_edit_singleline(&mut state.executable);
         ui.hyperlink_to("下载官方 Windows 版", "https://moonlight-stream.org/");
     });
-    ui.label("轻舟使用独立的 Moonlight 配对目录。首次配对时，将 Moonlight 显示的 PIN 输入被控机 Sunshine 的 PIN 页面。");
+    ui.small("首次配对时，请在被控电脑的 Sunshine 中输入 Moonlight 显示的 PIN。已配对可直接开始串流。");
     ui.horizontal_wrapped(|ui| {
         if ui.button("保存").clicked() {
             state.status = state

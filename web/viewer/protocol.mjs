@@ -138,7 +138,14 @@ export class FrameStream {
       } else {
         const length = new DataView(buffer.buffer).getUint32(0);
         if (length < 1 || length > MAX_FRAME_LENGTH) throw new Error('协议帧长度无效');
-        this.#body = new Uint8Array(length);
+        // A complete WebSocket payload can be consumed directly. Only allocate
+        // a reassembly buffer for frames split across messages.
+        if (chunk.length >= length) {
+          receive(chunk[0], chunk.subarray(1, length));
+          chunk = chunk.subarray(length);
+        } else {
+          this.#body = new Uint8Array(length);
+        }
       }
     }
   }

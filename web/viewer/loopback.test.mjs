@@ -402,6 +402,36 @@ try {
   });
   assert.deepEqual(mosaic, { completed: [[7680, 4320]], refreshes: 1, pixels: true });
 
+  const background = await page.evaluate(async () => {
+    const { Reader, Writer } = await import('/viewer/protocol.mjs');
+    const { JpegScreen } = await import('/viewer/video.mjs');
+    const doc = document.implementation.createHTMLDocument();
+    Object.defineProperty(doc, 'hidden', { value: false, writable: true });
+    const canvas = doc.createElement('canvas');
+    canvas.width = canvas.height = 8;
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg'));
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let notify;
+    let frames = 0;
+    const screen = new JpegScreen(canvas, () => { frames++; notify(); }, () => {});
+    function send(seq) {
+      const payload = new Writer().u32(seq).u32(0).u32(0).u32(8).u32(8).u32(8).u32(8)
+        .u64(bytes.length).bytes(bytes).bool(true).finish();
+      screen.receive(new Reader(payload));
+    }
+    await new Promise(resolve => { notify = resolve; send(1); });
+    doc.hidden = true;
+    for (let seq = 2; seq <= 31; seq++) send(seq);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const hidden = frames;
+    doc.hidden = false;
+    await new Promise(resolve => { notify = resolve; doc.dispatchEvent(new Event('visibilitychange')); });
+    const result = [hidden, frames, screen.drawn];
+    screen.close();
+    return result;
+  });
+  assert.deepEqual(background, [1, 2, 31]);
+
   const connect = async () => {
     await page.locator('#device').fill(target);
     await page.locator('#password').fill(password);
@@ -444,6 +474,9 @@ try {
   await waitUntil(() => settings.length === 2, 'custom quality controls');
   assert.deepEqual(settings, [[8, 2, 45], [9, 7680, 18000, 45]]);
   assert.match(await page.locator('#quality summary').textContent(), /7680 px · 18 Mbps · 45 fps/);
+  await page.getByRole('button', { name: /低负载/ }).click();
+  await waitUntil(() => settings.length === 4, 'low load preset');
+  assert.deepEqual(settings.slice(2), [[8, 0, 15], [9, 1280, 2000, 15]]);
   await page.locator('#quality summary').click();
   await page.waitForFunction(() => /fps · 接收 .* Mbps/.test(document.querySelector('#video-stats').textContent));
   await waitUntil(() => subscriptions === 1, 'encrypted cursor subscription');

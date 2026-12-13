@@ -1,6 +1,6 @@
 import { FrameStream, JPEG, Kind, Reader, WEB, Writer, frame, sessionSecrets, trimPassword } from '../viewer/protocol.mjs';
 
-import { presets } from '../viewer/quality.mjs';
+import { presets, qualityForBitrate } from '../viewer/quality.mjs';
 
 const INCOMING = 7;
 const ANSWER = 8;
@@ -62,6 +62,7 @@ export class HostSession {
 
   #applyQuality(request, settings) {
     request.settings = settings;
+    request.refresh = true;
     this.qualityChanged?.(settings);
     if (request.frameTimer) {
       clearTimeout(request.frameTimer);
@@ -362,7 +363,10 @@ export class HostSession {
 
   #control(request, reader) {
     const command = reader.u32();
-    if (command === 2) {
+    if (command === 0) {
+      reader.end();
+      request.refresh = true;
+    } else if (command === 2) {
       reader.end();
       this.endShare('对方已断开连接。');
     } else if (command === 3) {
@@ -381,7 +385,7 @@ export class HostSession {
       const bitrate = clamp(reader.u32(), 500, 100000);
       const fps = clamp(reader.u8(), 10, 60);
       reader.end();
-      this.#applyQuality(request, { quality: 2, maxEdge, bitrate, fps });
+      this.#applyQuality(request, { quality: qualityForBitrate(bitrate), maxEdge, bitrate, fps });
     }
   }
 
@@ -396,11 +400,17 @@ export class HostSession {
       return;
     }
     try {
-      if (!request.track.muted && relay.readyState === this.Socket.OPEN && relay.bufferedAmount < MAX_BUFFER_BYTES) {
-        const image = await this.capture.jpeg(request.settings);
+      const settings = request.settings;
+      // Limit queued video to about 100 ms at the requested bitrate.
+      const limit = Math.min(MAX_BUFFER_BYTES, settings.bitrate * 100 / 8);
+      if (!request.track.muted && relay.readyState === this.Socket.OPEN && relay.bufferedAmount < limit) {
+        request.retryDelay = 0;
+        const force = request.refresh;
+        request.refresh = false;
+        const image = await this.capture.jpeg(settings, force);
         if (this.#request !== request) return;
         if (image && image.bytes.length <= MAX_JPEG_BYTES && !request.track.muted &&
-            request.track.readyState === 'live' && relay.bufferedAmount < MAX_BUFFER_BYTES) {
+            request.track.readyState === 'live' && relay.bufferedAmount < limit && settings === request.settings) {
           request.seq = (request.seq + 1) >>> 0;
           const { width, height, bytes } = image;
           const payload = new Writer().u32(request.seq).u32(0).u32(0)
@@ -408,10 +418,14 @@ export class HostSession {
           this.#send(relay, Kind.Video, request.cipher.encrypt(payload));
           bytesSent = payload.length + 29;
           this.sent?.(bytesSent, width, height);
+        } else if (image) {
+          request.refresh = true;
         }
+      } else {
+        request.retryDelay = Math.min(250, (request.retryDelay || 20) * 2);
       }
       const { fps, bitrate } = request.settings;
-      const interval = Math.max(1000 / fps, bytesSent * 8 / bitrate);
+      const interval = Math.max(request.retryDelay, 1000 / fps, bytesSent * 8 / bitrate);
       request.frameTimer = setTimeout(() => void this.#sendVideo(request), Math.max(0, interval - (performance.now() - started)));
     } catch {
       if (this.#request === request) this.endShare('画面编码或发送失败，已停止共享。');

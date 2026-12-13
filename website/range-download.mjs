@@ -55,6 +55,7 @@ async function readRange(url, start, end, expectedSize, expectedETag, signal, on
   const response = await localFetch(url, { headers, signal });
   try {
     if (!expectedETag && response.status === 200) throw new RangeUnavailable('Server ignored Range');
+    if ([408, 502, 503, 504].includes(response.status)) throw new TransientFailure();
     if (response.status !== 206) throw new Error('Expected partial response');
     const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range'));
     const size = Number(range?.[3]);
@@ -72,11 +73,46 @@ async function readRange(url, start, end, expectedSize, expectedETag, signal, on
       throw new Error('Invalid Content-Length');
     }
     const bytes = await readBytes(response, length, onData);
-    if (bytes.byteLength !== length) throw new Error('Incomplete range');
+    if (bytes.byteLength !== length) throw new TransientFailure('Incomplete range');
     return { bytes, size, etag };
   } catch (error) {
     await response.body?.cancel().catch(() => {});
     throw error;
+  }
+}
+
+class TransientFailure extends Error {}
+
+// Do not retry an origin, ETag, digest or range mismatch. Network interruptions
+// cost at most one chunk per worker. Progress counts each byte only once.
+async function fetchPart(entry, start, end, size, etag, signal, received) {
+  let credited = 0;
+  for (let attempt = 0; ; attempt++) {
+    let offset = 0;
+    const task = new AbortController();
+    const stop = () => task.abort(signal.reason);
+    signal.throwIfAborted();
+    signal.addEventListener('abort', stop, { once: true });
+    let timer;
+    const reset = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => task.abort(), 30000);
+    };
+    try {
+      reset();
+      return await readRange(entry.url, start, end, size, etag, task.signal, count => {
+        reset();
+        offset += count;
+        if (offset > credited) { received(offset - credited); credited = offset; }
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      if (attempt >= 2 || !(task.signal.aborted || error instanceof TypeError || error instanceof TransientFailure)) throw error;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', stop);
+    }
+    await new Promise(resolve => setTimeout(resolve, 300 * (attempt + 1)));
   }
 }
 
@@ -99,19 +135,47 @@ export async function saveRanges(entry, handle, signal, onProgress) {
     };
     onProgress(downloaded, size);
 
-    // One batch caps the buffered payload at 8 MiB even if the first Range is slow.
+    // A bounded sliding window keeps fast workers busy behind one slow chunk.
+    // At most eight 2 MiB chunks are in flight or awaiting ordered verification.
+    const chunkCount = Math.ceil(size / chunkSize);
+    const ready = new Map();
+    let next = 0;
+    let writeIndex = 0;
+    let wake;
+    let failure;
+    const schedule = () => {
+      while (!failure && !controller.signal.aborted && next < chunkCount &&
+             next < writeIndex + 2 * parallelRequests && next - writeIndex - ready.size < parallelRequests) {
+        const index = next++;
+        const start = index * chunkSize;
+        fetchPart(entry, start, Math.min(size, start + chunkSize) - 1, size, etag, controller.signal, received)
+          .then(({ bytes }) => {
+            if (controller.signal.aborted) { wake?.(); return; }
+            ready.set(index, bytes);
+            wake?.();
+            schedule();
+          }, error => {
+            failure ??= error;
+            controller.abort();
+            wake?.();
+          });
+      }
+    };
+    schedule();
     while (written < size) {
-      const ranges = [];
-      for (let start = written; ranges.length < parallelRequests && start < size; start += chunkSize) {
-        const end = start + Math.min(chunkSize, size - start) - 1;
-        ranges.push(readRange(entry.url, start, end, size, etag, controller.signal, received));
+      signal.throwIfAborted();
+      if (failure) throw failure;
+      if (!ready.has(writeIndex)) {
+        await new Promise(resolve => { wake = resolve; });
+        wake = undefined;
+        continue;
       }
-      for (const { bytes } of await Promise.all(ranges)) {
-        signal.throwIfAborted();
-        sha256.update(bytes);
-        await writable.write(bytes);
-        written += bytes.byteLength;
-      }
+      const bytes = ready.get(writeIndex);
+      sha256.update(bytes);
+      await writable.write(bytes);
+      ready.delete(writeIndex++);
+      written += bytes.byteLength;
+      schedule();
     }
     if (sha256.hex() !== entry.sha256) throw new Error('Package SHA-256 mismatch');
     signal.throwIfAborted();

@@ -6,7 +6,7 @@
 
 #define MyAppName "轻舟远程"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.1-beta.25"
+  #define MyAppVersion "1.0.1-beta.26"
 #endif
 #ifndef MyAppPublisher
   #define MyAppPublisher "轻舟远程开源社区"
@@ -62,3 +62,47 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{group}\{#MyAppName}"; Filename: "{app}\qingzhou-native.exe"; IconFilename: "{app}\qz.ico"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"; IconFilename: "{app}\qz.ico"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\qingzhou-native.exe"; IconFilename: "{app}\qz.ico"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\qingzhou-native.exe"; Description: "运行轻舟远程"; Flags: nowait postinstall skipifsilent
+
+[Code]
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  RunName = 'QingzhouRemote';
+var
+  StartupIndex: Integer;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and not WizardSilent and WizardForm.RunList.Visible then
+    StartupIndex := WizardForm.RunList.AddCheckBox(
+      '开机自启动', '', 0, RegValueExists(HKCU, RunKey, RunName), True, False, True, nil);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Saved, Enabled: Boolean;
+begin
+  Result := True;
+  if (CurPageID <> wpFinished) or WizardSilent or not WizardForm.RunList.Visible then
+    Exit;
+  Enabled := WizardForm.RunList.Checked[StartupIndex];
+  { Inno 将剩下的每个勾选项当作 [Run] 命令执行。 }
+  WizardForm.RunList.Items.Delete(StartupIndex);
+  if Enabled then
+    Saved := RegWriteStringValue(HKCU, RunKey, RunName,
+      ExpandConstant('"{app}\qingzhou-native.exe" --tray'))
+  else if RegValueExists(HKCU, RunKey, RunName) then
+    Saved := RegDeleteValue(HKCU, RunKey, RunName)
+  else
+    Exit;
+  if not Saved then
+    MsgBox('无法保存开机自启动设置，请稍后在轻舟远程设置中重试。', mbError, MB_OK);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    RegDeleteValue(HKCU, RunKey, RunName);
+end;

@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,9 @@ const MAGIC: &[u8] = b"QZS1";
 const HEADER: usize = 11;
 pub const MAX_PACKET: usize = HEADER + 65_507;
 const MAX_TCP: usize = 32;
+const QUEUE: usize = 32;
+const CONTROL_RESERVE: usize = 4;
+const UDP_BATCH: usize = 16;
 const CHUNK: usize = 16384;
 const WAIT: Duration = Duration::from_secs(3);
 const IDLE: Duration = Duration::from_secs(120);
@@ -29,6 +32,11 @@ type Reply = mpsc::Sender<Result<(), String>>;
 enum Event {
     Start(Reply),
     Packet(Vec<u8>),
+}
+impl Event {
+    fn is_datagram(&self) -> bool {
+        matches!(self, Self::Packet(p) if p[4] == DATAGRAM)
+    }
 }
 
 /// Each established viewer or explicitly authorized host owns one endpoint.
@@ -44,6 +52,8 @@ pub struct Endpoint {
 struct Worker {
     thread: std::thread::JoinHandle<()>,
     tx: mpsc::SyncSender<Event>,
+    submitted: usize,
+    consumed: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
 }
 impl Drop for Worker {
@@ -73,10 +83,11 @@ impl Endpoint {
             *slot = None;
         }
         if slot.is_none() && create {
-            let (tx, rx) = mpsc::sync_channel(32);
+            let (tx, rx) = mpsc::sync_channel(QUEUE);
             let mut relay = Relay::new(self.host, self.send.clone());
             let stop = self.stop.clone();
             let cancelled = relay.cancelled.clone();
+            let consumed = relay.consumed.clone();
             let thread = std::thread::Builder::new()
                 .name("qz-sunshine".into())
                 .spawn(move || relay.run(rx, stop))
@@ -84,15 +95,30 @@ impl Endpoint {
             *slot = Some(Worker {
                 thread,
                 tx,
+                submitted: 0,
+                consumed,
                 cancelled,
             });
         }
-        let worker = slot.as_ref().ok_or("串流未启动")?;
+        let worker = slot.as_mut().ok_or("串流未启动")?;
         if worker.cancelled.load(Ordering::Acquire) {
             return Err("串流关闭中".into());
         }
+        // Producers are serialized by the worker lock. Keep FIFO order and
+        // leave room for reliable events even when media arrives in bursts.
+        if event.is_datagram()
+            && worker
+                .submitted
+                .wrapping_sub(worker.consumed.load(Ordering::Relaxed))
+                >= QUEUE - CONTROL_RESERVE
+        {
+            return Ok(());
+        }
         match worker.tx.try_send(event) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                worker.submitted = worker.submitted.wrapping_add(1);
+                Ok(())
+            }
             Err(mpsc::TrySendError::Full(Event::Packet(p))) if p[4] == DATAGRAM => Ok(()),
             Err(mpsc::TrySendError::Full(Event::Start(_))) => {
                 Err("串流正在处理数据，请稍后重试".into())
@@ -202,6 +228,7 @@ impl Ports {
     }
 }
 struct Relay {
+    consumed: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
     host: bool,
     send: SendWire,
@@ -216,6 +243,7 @@ struct Relay {
 impl Relay {
     fn new(host: bool, send: SendWire) -> Self {
         Self {
+            consumed: Arc::new(AtomicUsize::new(0)),
             cancelled: Arc::new(AtomicBool::new(false)),
             host,
             send,
@@ -229,8 +257,11 @@ impl Relay {
         }
     }
     fn run(&mut self, rx: mpsc::Receiver<Event>, stop: Arc<AtomicBool>) {
+        let mut backlog = false;
         while !stop.load(Ordering::Acquire) && !self.cancelled.load(Ordering::Acquire) {
-            let wait = if self.active
+            let wait = if backlog {
+                Duration::ZERO
+            } else if self.active
                 && (!self.host || !self.streams.is_empty() || !self.ports.udp.is_empty())
             {
                 Duration::from_millis(1)
@@ -238,11 +269,20 @@ impl Relay {
                 Duration::from_millis(100)
             };
             match rx.recv_timeout(wait) {
-                Ok(e) => {
-                    if stop.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire) {
-                        break;
+                Ok(first) => {
+                    // Bound socket scan overhead without delaying TCP flushes
+                    // or starving traffic in the opposite direction.
+                    for event in std::iter::once(first).chain(rx.try_iter()).take(UDP_BATCH) {
+                        if stop.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire) {
+                            return;
+                        }
+                        self.consumed.fetch_add(1, Ordering::Relaxed);
+                        let media = event.is_datagram();
+                        self.event(event);
+                        if !media {
+                            break;
+                        }
                     }
-                    self.event(e);
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
@@ -256,7 +296,7 @@ impl Relay {
                 let _ = reply.send(Err("对端未确认 Sunshine 串流授权（旧版本或未授权）".into()));
             }
             if self.active && !stop.load(Ordering::Acquire) {
-                self.poll(&stop);
+                backlog = self.poll(&stop);
             }
         }
     }
@@ -389,7 +429,8 @@ impl Relay {
             }
         }
     }
-    fn poll(&mut self, stop: &AtomicBool) {
+    fn poll(&mut self, stop: &AtomicBool) -> bool {
+        let mut backlog = false;
         for (port, listener) in &self.ports.listeners {
             if let Ok((s, peer)) = listener.accept() {
                 if !peer.ip().is_loopback() || self.streams.len() >= MAX_TCP {
@@ -448,9 +489,9 @@ impl Relay {
             self.ports.udp.retain(|_, d| d.last.elapsed() < IDLE);
         }
         for (&port, d) in &mut self.ports.udp {
-            for _ in 0..32 {
+            for i in 0..UDP_BATCH {
                 if stop.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire) {
-                    return;
+                    return false;
                 }
                 let Ok((n, peer)) = d.socket.recv_from(buf) else {
                     break;
@@ -472,8 +513,11 @@ impl Relay {
                     d.client = Some((peer, Instant::now()));
                 }
                 let _ = emit(send, DATAGRAM, 0, port, &buf[..n]);
+                // Revisit a busy socket after giving other ports and the wire a turn.
+                backlog |= i + 1 == UDP_BATCH;
             }
         }
+        backlog
     }
 }
 
@@ -495,6 +539,73 @@ mod tests {
         assert!(valid(&p));
         host.receive(p);
         assert!(host.worker.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn datagram_burst_leaves_room_for_reliable_events() {
+        let (entered, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let resume = Mutex::new(resume);
+        let host = Endpoint::new(true, Arc::new(AtomicBool::new(false)), move |p| {
+            assert_eq!(p[4], READY);
+            entered.send(()).unwrap();
+            resume.lock().unwrap().recv_timeout(WAIT).unwrap();
+            Ok(())
+        });
+        let mut hello = MAGIC.to_vec();
+        hello.push(HELLO);
+        hello.extend(1u32.to_be_bytes());
+        hello.extend(0u16.to_be_bytes());
+        host.receive(hello.clone());
+        ready.recv_timeout(WAIT).unwrap();
+        let mut udp = hello.clone();
+        udp[4] = DATAGRAM;
+        udp[5..9].fill(0);
+        udp[9..].copy_from_slice(&47998u16.to_be_bytes());
+        for _ in 0..128 {
+            host.receive(udp.clone());
+        }
+        hello[4] = FIN;
+        host.receive(hello);
+        let worker = host.worker.lock().unwrap().take().unwrap();
+        let cancelled = worker.cancelled.swap(true, Ordering::AcqRel);
+        release.send(()).unwrap();
+        assert!(!cancelled, "UDP overload cancelled the bridge on FIN");
+    }
+
+    #[test]
+    fn saturated_socket_requests_immediate_repoll() {
+        let (tx, rx) = mpsc::channel();
+        let mut relay = Relay::new(
+            false,
+            Arc::new(move |p| {
+                tx.send(p[HEADER]).unwrap();
+                Ok(())
+            }),
+        );
+        let socket = UdpSocket::bind(addr(0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let target = socket.local_addr().unwrap();
+        relay.ports.udp.insert(
+            47998,
+            Datagram {
+                socket,
+                client: None,
+                last: Instant::now(),
+            },
+        );
+        let sender = UdpSocket::bind(addr(0)).unwrap();
+        for i in 0..=UDP_BATCH {
+            sender.send_to(&[i as u8], target).unwrap();
+        }
+        let stop = AtomicBool::new(false);
+        assert!(relay.poll(&stop));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            (0..UDP_BATCH as u8).collect::<Vec<_>>()
+        );
+        assert!(!relay.poll(&stop));
+        assert_eq!(rx.try_recv().unwrap(), UDP_BATCH as u8);
     }
 
     #[test]

@@ -4,6 +4,10 @@ export const presets = [
   { quality: 2, maxEdge: 2560, bitrate: 12000, fps: 30 },
 ];
 
+export function qualityForBitrate(bitrate) {
+  return bitrate <= 2000 ? 0 : bitrate <= 6000 ? 1 : 2;
+}
+
 export function videoStats(element, direction) {
   let bytes = 0;
   let frames = 0;
@@ -37,7 +41,10 @@ export function videoStats(element, direction) {
 export function qualityForm(container, apply) {
   const form = document.createElement('form');
   form.className = 'quality-form';
-  form.innerHTML = `<label>分辨率上限<select name="resolution" aria-label="分辨率上限">
+  form.innerHTML = `<fieldset><legend>一键应用</legend>
+    <button type="button" name="light">低负载 · 720p / 15 fps</button>
+    <button type="button" name="balanced">均衡 · 1080p / 30 fps</button></fieldset>
+    <label>分辨率上限<select name="resolution" aria-label="分辨率上限">
     <option value="1280">720p · 1280 px</option><option value="1920">1080p · 1920 px</option>
     <option value="2560">1440p · 2560 px</option><option value="3840">4K · 3840 px</option>
     <option value="7680">8K · 7680 px</option><option value="custom">自定义</option></select></label>
@@ -79,14 +86,19 @@ export function qualityForm(container, apply) {
     output.textContent = '';
   }
   show(presets[1]);
-  form.addEventListener('submit', event => {
-    event.preventDefault();
-    const bitrate = Math.round(mbps.valueAsNumber * 1000);
-    const settings = { quality: bitrate <= 2000 ? 0 : bitrate <= 6000 ? 1 : 2,
-      fps: fps.valueAsNumber, maxEdge: maxEdge.valueAsNumber, bitrate, custom: true };
+  function applyNow(settings) {
     const message = apply(settings);
     show(settings);
     output.textContent = message;
+  }
+  form.elements.light.addEventListener('click', () => applyNow({ ...presets[0], custom: true }));
+  form.elements.balanced.addEventListener('click', () => applyNow({ ...presets[1], custom: true }));
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const bitrate = Math.round(mbps.valueAsNumber * 1000);
+    const settings = { quality: qualityForBitrate(bitrate),
+      fps: fps.valueAsNumber, maxEdge: maxEdge.valueAsNumber, bitrate, custom: true };
+    applyNow(settings);
   });
   return show;
 }

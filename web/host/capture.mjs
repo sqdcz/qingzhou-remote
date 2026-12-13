@@ -13,6 +13,8 @@ export class DisplayCapture {
   #video;
   #canvas;
   #context;
+  #lastFrame;
+  #lastEncode = 0;
 
   constructor(video) {
     this.#video = video;
@@ -22,6 +24,7 @@ export class DisplayCapture {
 
   async prepare(stream) {
     if (!this.#context) throw new Error('浏览器无法编码共享画面。');
+    this.#lastFrame = undefined;
     this.#video.srcObject = stream;
     await this.#video.play();
     if (!this.size().width) throw new Error('共享画面不可用。');
@@ -45,7 +48,7 @@ export class DisplayCapture {
     };
   }
 
-  async jpeg(settings = presets[1]) {
+  async jpeg(settings = presets[1], force = false) {
     if (this.#video.readyState < 2) return undefined;
     const { width, height } = this.size(settings);
     if (!width || !height) return undefined;
@@ -53,6 +56,13 @@ export class DisplayCapture {
       this.#canvas.width = width;
       this.#canvas.height = height;
     }
+    // Poll the source counter at the paced send rate. Periodically refresh even
+    // when a background tab or browser reports a stalled frame counter.
+    const frame = this.#video.getVideoPlaybackQuality?.().totalVideoFrames;
+    const now = performance.now();
+    if (!force && frame > 0 && frame === this.#lastFrame && now - this.#lastEncode < 1000) return;
+    this.#lastFrame = frame;
+    this.#lastEncode = now;
     this.#context.drawImage(this.#video, 0, 0, width, height);
     const encode = quality => new Promise(resolve => this.#canvas.toBlob(resolve, 'image/jpeg', quality));
     let blob = await encode([0.50, 0.72, 0.86][settings.quality]);
