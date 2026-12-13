@@ -20,11 +20,32 @@ class ConnectionInputTest {
         assertEquals(BRIDGE, approvedTarget("host-a", "") { error("unbound") })
         assertEquals(BRIDGE, approvedTarget("host-a", "HOST-A") { "" })
         assertEquals("lan", approvedTarget("host-a", "HOST-A") { "lan" })
-        for (actual in listOf("host-b", "")) {
-            var queried = false
-            val result = runCatching { approvedTarget(actual, "host-a") { queried = true; "lan" } }
-            assertEquals(true, result.isFailure)
-            assertEquals(false, queried)
+        assertEquals(BRIDGE, approvedTarget("host-b", "host-a") { error("wrong host") })
+        assertEquals(true, runCatching { approvedTarget("", "host-a") { "lan" } }.isFailure)
+    }
+
+    @Test fun sameGatewayMustNotReuseAnotherHost() {
+        val first = StreamTarget(BRIDGE, "host-a")
+        val second = StreamTarget(BRIDGE, "host-b")
+        assertEquals(false, first == second)
+        first.verify("HOST-A")
+        for (actual in listOf(null, "", "host-b")) {
+            assertEquals(true, runCatching { first.verify(actual) }.isFailure)
+        }
+        for (invalid in listOf("", " ", "host/a", "a".repeat(129))) {
+            assertEquals(true, runCatching { StreamTarget(BRIDGE, invalid) }.isFailure)
+        }
+    }
+
+    @Test fun selectedRouteKeepsItsOwnAddressAndPort() {
+        fun endpoint(address: String) = StreamTarget(address, "host-a").endpoint()
+        assertEquals("127.0.0.1", endpoint(BRIDGE).host)
+        assertEquals(47989, endpoint(BRIDGE).port)
+        assertEquals(48989, endpoint("[fd00::1]:48989").port)
+        assertEquals("[fd00::1]", endpoint("fd00::1").host)
+        assertEquals(-1, endpoint("desktop.local").port)
+        for (invalid in listOf("host:0", "host:65536", "user@host", "host/path", "host?x", "host#other")) {
+            assertEquals(true, runCatching { endpoint(invalid) }.isFailure)
         }
     }
 

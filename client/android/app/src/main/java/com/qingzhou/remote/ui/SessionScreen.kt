@@ -448,10 +448,10 @@ internal fun SessionScreen(
                     val grants by engine.permissions.collectAsStateWithLifecycle()
                     SheetLabel("被控端授权")
                     for ((key, label) in mapOf("input" to "键鼠输入", "clipboard" to "剪贴板", "files" to "文件传输",
-                        "terminal" to "终端", "sunshine_stream" to "Sunshine 串流", "port_forward" to "端口转发")) {
+                        "terminal" to "终端", "sunshine_stream" to "桌面串流", "port_forward" to "端口转发")) {
                         InfoLine(label, when (grants?.get(key)) { true -> "允许"; false -> "未授权"; null -> "主机未通告" })
                     }
-                    MoonlightSessionButton(engine.handle(), plan.sunshineHosts, plan.mode)
+                    if (grants?.get("sunshine_stream") == true) MoonlightSessionButton(engine.handle(), plan.sunshineHosts, plan.mode)
                     RouteDiagnostics(deviceKey)
                     SheetRow("重新请求画面") {
                         engine.control(0)

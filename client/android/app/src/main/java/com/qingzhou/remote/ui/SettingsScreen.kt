@@ -139,7 +139,7 @@ private fun ConnectionMethods(prefs: Prefs, plan: NodePlan, activeServer: String
     Text("点按展开设置，长按右侧手柄调整顺序。", style = MaterialTheme.typography.bodySmall)
     methods.forEach { method -> key(method) {
         val title = when (method) {
-            "moonlight" -> "Moonlight"
+            "moonlight" -> "桌面串流"
             "qingzhou" -> "轻舟节点"
             "tailscale" -> "Tailscale"
             "osmium" -> "Osmium"
@@ -181,6 +181,7 @@ private fun AboutScreen(onBack: () -> Unit) {
         OutlinedCard {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("当前版本 $version" + if (debug) " · 调试版" else "", style = MaterialTheme.typography.bodyMedium)
+                Text("第三方声明：内置播放器基于 Moonlight Android 12.1（轻舟修改版，GPLv3），兼容 Sunshine。", style = MaterialTheme.typography.bodySmall)
                 AndroidUpdateSection(version)
                 OutlinedButton(shape = ControlShape, onClick = { openPage(context, WEBSITE) }, modifier = Modifier.fillMaxWidth()) {
                     Text("访问官网")

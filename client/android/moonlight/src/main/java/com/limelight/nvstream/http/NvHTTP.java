@@ -134,24 +134,13 @@ public class NvHTTP {
                 throw new IllegalStateException("Should never be called");
             }
             public void checkServerTrusted(X509Certificate[] certs, String authType) throws CertificateException {
-                try {
-                    // Try the default trust manager first to allow pairing with certificates
-                    // that chain up to a trusted root CA. This will raise CertificateException
-                    // if the certificate is not trusted (expected for GFE's self-signed certs).
-                    defaultTrustManager.checkServerTrusted(certs, authType);
-                } catch (CertificateException e) {
-                    // Check the server certificate if we've paired to this host
-                    if (certs.length == 1 && NvHTTP.this.serverCert != null) {
-                        if (!certs[0].equals(NvHTTP.this.serverCert)) {
-                            throw new CertificateException("Certificate mismatch");
-                        }
+                if (NvHTTP.this.serverCert != null) {
+                    if (certs.length == 0 || !NvHTTP.this.serverCert.equals(certs[0])) {
+                        throw new CertificateException("Certificate mismatch");
                     }
-                    else {
-                        // The cert chain doesn't look like a self-signed cert or we don't have
-                        // a certificate pinned, so re-throw the original validation error.
-                        throw e;
-                    }
+                    return;
                 }
+                defaultTrustManager.checkServerTrusted(certs, authType);
             }
         };
 
@@ -174,6 +163,7 @@ public class NvHTTP {
 
         httpClientLongConnectTimeout = new OkHttpClient.Builder()
                 .connectionPool(new ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+                .followRedirects(false)
                 .hostnameVerifier(hv)
                 .readTimeout(READ_TIMEOUT, TimeUnit.MILLISECONDS)
                 .connectTimeout(LONG_CONNECTION_TIMEOUT, TimeUnit.MILLISECONDS)
@@ -298,6 +288,16 @@ public class NvHTTP {
         }
     }
     
+    // A saved pairing must never be inferred from plaintext PairStatus.
+    public String getPairedServerInfo(String expectedId) throws IOException, XmlPullParserException {
+        if (serverCert == null) throw new IOException("缺少主机配对证书");
+        String info = openHttpConnectionToString(httpClientLongConnectTimeout, getHttpsUrl(true), "serverinfo");
+        if (!getComputerDetails(info).uuid.equalsIgnoreCase(expectedId)) {
+            throw new IOException("串流主机标识已改变");
+        }
+        return info;
+    }
+
     public String getServerInfo(boolean likelyOnline) throws IOException, XmlPullParserException {
         String resp;
 
@@ -702,7 +702,8 @@ public class NvHTTP {
     }
 
     String executePairingCommand(String additionalArguments, boolean enableReadTimeout) throws HostHttpResponseException, IOException {
-        return openHttpConnectionToString(enableReadTimeout ? httpClientLongConnectTimeout : httpClientLongConnectNoReadTimeout,
+        return openHttpConnectionToString(enableReadTimeout ? httpClientLongConnectTimeout :
+                        httpClientLongConnectTimeout.newBuilder().readTimeout(120, TimeUnit.SECONDS).build(),
                 baseUrlHttp, "pair", "devicename=roth&updateState=1&" + additionalArguments);
     }
 

@@ -25,6 +25,11 @@ import com.limelight.preferences.PreferenceConfiguration;
 import java.util.Locale;
 
 public class UiHelper {
+    // Keep vendor translations while using the host app name in the embedded player.
+    public static String playerText(CharSequence text) {
+        return text.toString().replace("Moonlight", "轻舟").replace("Sunshine", "串流主机");
+    }
+
 
     private static final int TV_VERTICAL_PADDING_DP = 15;
     private static final int TV_HORIZONTAL_PADDING_DP = 15;
@@ -192,7 +197,7 @@ public class UiHelper {
             else {
                 Dialog.displayDialog(activity,
                         activity.getResources().getString(R.string.title_decoding_error),
-                        activity.getResources().getString(R.string.message_decoding_error),
+                        playerText(activity.getResources().getString(R.string.message_decoding_error)),
                         new Runnable() {
                             @Override
                             public void run() {

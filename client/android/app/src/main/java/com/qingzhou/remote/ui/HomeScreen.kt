@@ -179,7 +179,7 @@ internal fun HomeScreen(
                             fillTarget(recent, ConnectFocus.Password)
                         }
                     }
-                    ExpandableSection("Sunshine 主机直连", "使用主机地址连接 Moonlight") {
+                    ExpandableSection("串流主机直连", "使用主机地址连接桌面") {
                         MoonlightSettings(hosts = plan.sunshineHosts, policy = plan.mode)
                     }
                     LocalDevice(deviceId, online, connecting, server, plan, onOpenSettings)
@@ -398,7 +398,7 @@ private fun ConnectForm(
                     else -> "连接设备"
                 })
             }
-            Text("请在电脑端运行 Sunshine 并批准 Moonlight 串流。",
+            Text("请在电脑端开启桌面串流并确认本次连接。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }

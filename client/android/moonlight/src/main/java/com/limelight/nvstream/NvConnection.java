@@ -48,10 +48,12 @@ public class NvConnection {
     private static Semaphore connectionAllowed = new Semaphore(1);
     private final boolean isMonkey;
     private final Context appContext;
+    private final String selectedHostId;
 
-    public NvConnection(Context appContext, ComputerDetails.AddressTuple host, int httpsPort, String uniqueId, StreamConfiguration config, LimelightCryptoProvider cryptoProvider, X509Certificate serverCert)
+    public NvConnection(Context appContext, ComputerDetails.AddressTuple host, int httpsPort, String uniqueId, StreamConfiguration config, LimelightCryptoProvider cryptoProvider, X509Certificate serverCert, String selectedHostId)
     {
         this.appContext = appContext;
+        this.selectedHostId = selectedHostId;
         this.cryptoProvider = cryptoProvider;
         this.uniqueId = uniqueId;
 
@@ -223,7 +225,7 @@ public class NvConnection {
     {
         NvHTTP h = new NvHTTP(context.serverAddress, context.httpsPort, uniqueId, context.serverCert, cryptoProvider);
 
-        String serverInfo = h.getServerInfo(true);
+        String serverInfo = selectedHostId == null ? h.getServerInfo(true) : h.getPairedServerInfo(selectedHostId);
         
         context.serverAppVersion = h.getServerVersion(serverInfo);
         if (context.serverAppVersion == null) {
@@ -316,6 +318,10 @@ public class NvConnection {
                         return false;
                     }
                 } else {
+                    if (selectedHostId != null) {
+                        context.connListener.displayMessage("主机正在运行其他应用，请先在电脑端结束串流。");
+                        return false;
+                    }
                     return quitAndLaunch(h, context);
                 }
             } catch (HostHttpResponseException e) {

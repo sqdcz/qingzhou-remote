@@ -95,7 +95,7 @@ internal fun AccountSyncPanel(directory: AccountDirectory, plan: NodePlan, onApp
 private fun SyncPlanPreview(plan: NodePlan) {
     plan.selected.forEach { Text("信令 · $it") }
     plan.relays.forEach { Text("中继 · $it") }
-    plan.sunshineHosts.forEach { Text("Sunshine · $it") }
+    plan.sunshineHosts.forEach { Text("串流主机 · $it") }
     Text(when {
         plan.lockedSignal.isNotEmpty() -> "锁定信令 · ${plan.lockedSignal}"
         plan.forcedRelay.isNotEmpty() -> "强制中继 · ${plan.forcedRelay}"

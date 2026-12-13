@@ -164,7 +164,7 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
         formError = connectionFormError(connectMethod, target, server.isNotBlank())
         if (formError != null || starting) return false
         if (!directAllowed(nodePlan.mode)) {
-            formError = "Moonlight 会自行选择地址，无法保证只走指定中继。请先在节点设置中调整策略。"
+            formError = "桌面串流暂不支持强制指定中继。请先在节点设置中调整策略。"
             return false
         }
         progress.connect(target, pwd)
@@ -189,9 +189,9 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
                 }
                 is Event.Online -> notify("已连上服务器 · ${e.server}")
                 is Event.Offline -> if (e.retry > 0) notify("服务器断开：${e.reason}（${e.retry} 秒后重试）")
-                is Event.Failed -> if (progress.stages.isEmpty()) notify(e.reason)
+                is Event.Failed -> if (progress.stages.isEmpty()) notify(e.reason.streamMessage())
                 is Event.Ended -> {
-                    notify(e.reason)
+                    notify(e.reason.streamMessage())
                 }
                 is Event.IncomingRejected -> notify("${e.from} 想连你，手机版暂不支持被控")
                 is Event.FileBegin -> notify(

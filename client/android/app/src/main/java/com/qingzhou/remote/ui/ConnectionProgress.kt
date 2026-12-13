@@ -100,7 +100,7 @@ internal fun ConnectionProgress(
     Box(Modifier.fillMaxSize().padding(horizontal = 20.dp), contentAlignment = Alignment.Center) {
         Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().padding(vertical = 12.dp)) {
             Text(peer, style = MaterialTheme.typography.labelLarge, fontFamily = FontFamily.Monospace)
-            Text(if (failure == null) "建立 Moonlight 通道" else "连接失败", style = MaterialTheme.typography.headlineMedium)
+            Text(if (failure == null) "建立串流通道" else "连接失败", style = MaterialTheme.typography.headlineMedium)
             Spacer(Modifier.height(16.dp))
             Surface(
                 Modifier.fillMaxWidth().weight(1f, fill = false),
@@ -115,18 +115,18 @@ internal fun ConnectionProgress(
                                 if (active) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                                 else Box(Modifier.size(6.dp).background(colors.outline, CircleShape))
                             }
-                            Text(stage, color = if (active) colors.primary else colors.onSurfaceVariant,
+                            Text(stage.streamMessage(), color = if (active) colors.primary else colors.onSurfaceVariant,
                                 modifier = if (active) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier)
                         }
                     }
                     if (failure != null) {
                         val reason = failure.reason.ifBlank { "连接未建立，客户端未收到具体原因。" }
-                        Text(reason, color = colors.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                        Text(reason.streamMessage(), color = colors.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                         connectionFailureHelp(failure.reason, direct)?.let { Text(it) }
                     } else if (!cancelling) {
                         val help = when (stages.lastOrNull()) {
                             "正在联系对方" -> "如果对方收到连接请求，请让对方在轻舟中选择「接受」。"
-                            "正在等待对方批准" -> "请让对方确认 Sunshine 正在运行，并在轻舟中批准串流。"
+                            "正在等待对方批准" -> "请让对方在电脑端开启桌面串流并批准本次连接。"
                             else -> null
                         }
                         help?.let { Text(it) }
@@ -166,7 +166,7 @@ private fun connectionFailureHelp(reason: String, direct: Boolean): String? = wh
         "请让对方打开轻舟，核对对方当前显示的设备 ID，再重新连接。"
     "未收到 Sunshine 串流授权，请确认电脑端已更新并批准连接",
     "对方未授权或已撤销 Sunshine 串流，请重新申请连接" ->
-        "请让对方在电脑上启动 Sunshine，并在轻舟连接请求中明确允许串流。"
+        "请让对方在电脑端开启桌面串流，并在连接请求中明确允许串流。"
     "连接超时" -> if (direct) "请核对地址和端口，确认电脑端的轻舟正在运行、两台设备可以互通。" else null
     else -> null
 }

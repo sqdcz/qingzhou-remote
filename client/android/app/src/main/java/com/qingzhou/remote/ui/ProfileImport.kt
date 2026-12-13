@@ -86,7 +86,7 @@ internal fun ProfileImport(plan: NodePlan, invitation: String?, clearInvitation:
         text = { Column(Modifier.verticalScroll(rememberScrollState())) {
             Text("确认后将使用以下节点注册此设备。")
             preview.selected.forEach { Text("信令 · $it") }
-            preview.sunshineHosts.forEach { Text("Sunshine · $it") }
+            preview.sunshineHosts.forEach { Text("串流主机 · $it") }
             preview.relays.forEach { Text("中继 · $it") }
             Text(when { preview.lockedSignal.isNotBlank() -> "锁定信令 · ${preview.lockedSignal}"
                 preview.forcedRelay.isNotBlank() -> "强制中继 · ${preview.forcedRelay}"
