@@ -136,10 +136,26 @@ fn sunshine_only_handshake_and_tools_without_a_display() {
     let (kind, bytes) = client.recv_timeout(timeout).unwrap();
     assert_eq!(kind, Kind::Control);
     assert!(matches!(decode::<Control>(&bytes), Ok(Control::HostPermissions(p)) if p == grants));
+    #[cfg(windows)]
+    {
+        let (kind, bytes) = client.recv_timeout(timeout).unwrap();
+        assert_eq!(kind, Kind::Control);
+        assert!(matches!(decode::<Control>(&bytes), Ok(Control::StreamPairingAvailable)));
+    }
     assert_eq!(
         client.recv_timeout(timeout).unwrap(),
         (Kind::SunshineStream, b"QZS1\x02\0\0\0\x07\0\0".to_vec())
     );
+    #[cfg(windows)]
+    {
+        let request = [7; 16];
+        client.send(&Msg::Control(Control::RequestStreamPairing { request, pin: 42 })).unwrap();
+        assert!(matches!(client.recv_timeout(Duration::from_millis(150)), Err(mpsc::RecvTimeoutError::Timeout)));
+        client.send(&Msg::Control(Control::CancelStreamPairing { request })).unwrap();
+        let (kind, bytes) = client.recv_timeout(timeout).unwrap();
+        assert_eq!(kind, Kind::Control);
+        assert!(matches!(decode::<Control>(&bytes), Ok(Control::StreamPairingFailed { request: received }) if received == request));
+    }
     let viewer = Viewer::start(client, (w, h), codec, Arc::new(AtomicBool::new(false)));
     assert!(viewer.is_stream_only());
     assert!(viewer.inputs.is_none());

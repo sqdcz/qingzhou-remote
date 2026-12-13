@@ -24,6 +24,13 @@ internal class RemoteKeyboard(private val key: (Int, Boolean) -> Unit, private v
         chord.asReversed().forEach { key(it, false) }
     }
 
+    fun shortcut(sequence: IntArray) {
+        sequence.forEach { event ->
+            val code = kotlin.math.abs(event)
+            if (code != 0 && code !in physical) key(code, event > 0)
+        }
+    }
+
     fun handle(keyCode: Int, action: Int): Boolean {
         val code = when (val key = keyCode) {
             in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 0x41 + key - KeyEvent.KEYCODE_A

@@ -2,8 +2,12 @@
 mod bundle;
 mod controller;
 mod management;
+mod pairing;
+mod pairing_match;
 mod probe;
 mod vault;
+
+pub(crate) use pairing::{request as request_pairing, Pending as PendingPairing};
 
 use crate::{
     theme::Palette,
@@ -214,6 +218,7 @@ pub(in crate::views) fn show(ui: &mut Ui, pal: &Palette) {
             ui.label(&status.message);
         }
         if check_status(&status).is_ok() {
+            pairing::show(ui, &status);
             egui::CollapsingHeader::new("本机管理与配对")
                 .default_open(true)
                 .show(ui, |ui| {

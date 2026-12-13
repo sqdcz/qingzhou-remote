@@ -190,6 +190,8 @@ pub struct Shared {
     /// 对端发来的剪贴板（取走即清空）
     pub clipboard: Mutex<Option<String>>,
     pub permissions: Mutex<Option<qzoj_proto::permissions::HostPermissions>>,
+    pairing: Mutex<Option<PendingPairing>>,
+    pairing_available: AtomicBool,
     /// 会话结束原因（空表示正常）
     pub end_reason: Mutex<String>,
     /// 链路类型
@@ -212,10 +214,17 @@ impl Shared {
             screen: Mutex::new((0, 0)),
             clipboard: Mutex::new(None),
             permissions: Mutex::new(None),
+            pairing: Mutex::new(None),
+            pairing_available: AtomicBool::new(false),
             end_reason: Mutex::new(String::new()),
             path: Mutex::new(String::new()),
         }
     }
+}
+
+struct PendingPairing {
+    request: [u8; 16],
+    response: mpsc::SyncSender<Option<[u8; 32]>>,
 }
 
 pub struct DeviceIdentity {
@@ -249,6 +258,45 @@ impl Viewer {
         self.sunshine.start().recv_timeout(Duration::from_secs(4)).map_err(|_| "串流启动超时或会话结束".to_string())?
     }
 
+
+    pub(crate) fn supports_stream_pairing(&self) -> bool {
+        self.alive() && self.approved.load(Ordering::Acquire) && self.shared.pairing_available.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn request_stream_pairing(&self) -> Result<([u8;16], u16, [u8;32]), String> {
+        if !self.supports_stream_pairing() {
+            return Err("当前通道不支持应用内确认".into());
+        }
+        let entropy = crypto::random_secret();
+        let request: [u8;16] = entropy[..16].try_into().unwrap();
+        let pin = loop {
+            let candidate = u16::from_be_bytes(crypto::random_secret()[..2].try_into().unwrap());
+            if candidate < 60000 { break candidate % 10000; }
+        };
+        let (response, rx) = mpsc::sync_channel(1);
+        {
+            let mut pending = self.shared.pairing.lock().unwrap();
+            if pending.is_some() { return Err("配对请求正在等待确认".into()); }
+            *pending = Some(PendingPairing { request, response });
+        }
+        let result = (|| {
+            self.out.send_raw(Kind::Control, &serialize(&Control::RequestStreamPairing { request, pin }))?;
+            let certificate = rx.recv_timeout(Duration::from_secs(55))
+                .map_err(|_| "电脑端未确认配对，或版本不支持应用内配对")?
+                .ok_or("电脑端取消了配对或共享服务未就绪")?;
+            if !self.alive() || !self.approved.load(Ordering::Acquire) {
+                return Err("串流通道已断开".into());
+            }
+            Ok((request, pin, certificate))
+        })();
+        self.shared.pairing.lock().unwrap().take();
+        if result.is_err() { self.cancel_stream_pairing(request); }
+        result
+    }
+
+    pub(crate) fn cancel_stream_pairing(&self, request: [u8;16]) {
+        let _ = self.out.send_raw(Kind::Control, &serialize(&Control::CancelStreamPairing { request }));
+    }
 
     pub fn cursor_packet(&self, seen: u64) -> Option<Vec<u8>> {
         self.shared.cursor.lock().ok()?.packet(seen)
@@ -374,6 +422,21 @@ impl Viewer {
                                         *shared.end_reason.lock().unwrap() = HOST_DISCONNECTED.into();
                                         break;
                                     }
+                                } else if matches!(&control, Ok(Control::StreamPairingAvailable)) {
+                                    if conn.is_encrypted() && allowed.load(Ordering::Acquire) {
+                                        shared.pairing_available.store(true, Ordering::Release);
+                                    }
+                                } else if conn.is_encrypted() && allowed.load(Ordering::Acquire) &&
+                                    matches!(&control, Ok(Control::StreamPairingReady { .. } | Control::StreamPairingFailed { .. })) {
+                                    let (request, certificate) = match control.unwrap() {
+                                        Control::StreamPairingReady { request, certificate_sha256 } => (request, Some(certificate_sha256)),
+                                        Control::StreamPairingFailed { request } => (request, None),
+                                        _ => unreachable!(),
+                                    };
+                                    let pending = shared.pairing.lock().unwrap();
+                                    if let Some(pairing) = pending.as_ref().filter(|p| p.request == request) {
+                                        let _ = pairing.response.try_send(certificate);
+                                    }
                                 } else if let Ok(Control::Pong(t)) = control {
                                     if ping_at.load(Ordering::Relaxed) == t {
                                         let d = now_ms().saturating_sub(t);
@@ -423,6 +486,7 @@ impl Viewer {
                         }
                     }
                     shared.alive.store(false, Ordering::Relaxed);
+                    shared.pairing.lock().unwrap().take();
                     stop.store(true, Ordering::Relaxed);
                 })
                 .ok();

@@ -281,14 +281,17 @@ struct Running {
     launched: Instant,
     window: Option<isize>,
     shown: bool,
-    controls_until: Instant,
-    pinned: bool,
+    focus_on_show: bool,
+    sidebar_open: bool,
+    video: Option<VideoSettings>,
 }
 
 #[derive(Default)]
 pub(crate) struct Player {
     root: Option<isize>,
     rendered: bool,
+    presented: bool,
+    fullscreen: bool,
     running: Option<Running>,
     retiring: std::sync::Weak<()>,
 }
@@ -297,6 +300,7 @@ impl Player {
     pub(crate) fn set_frame(&mut self, frame: &eframe::Frame) {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         self.rendered = false;
+        self.presented = false;
         self.root = frame.window_handle().ok().and_then(|h| match h.as_raw() {
             RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
             _ => None,
@@ -438,7 +442,6 @@ impl Running {
             }
         }
         self.window = Some(hwnd as isize);
-        self.controls_until = Instant::now() + Duration::from_secs(3);
         Ok(Phase::Embedded)
     }
 }
@@ -482,68 +485,81 @@ impl Player {
         self.running.as_ref().is_some_and(|r| r.started.is_none())
     }
 
-    pub(crate) fn show_direct(&mut self, ui: &mut egui::Ui) {
-        if !self.direct_active() {
-            return;
-        }
-        ui.ctx().request_repaint_after(Duration::from_millis(100));
-        let result = self.poll(None).and_then(|phase| {
-            let embedded = phase == Some(Phase::Embedded);
-            let pairing = phase == Some(Phase::Pairing);
-            let mut stop = false;
-            if !embedded || self.controls(ui) {
-                ui.horizontal_wrapped(|ui| {
-                    if embedded { self.pin_button(ui); }
-                    stop = ui.button(if pairing { "取消配对" } else { "结束串流" }).clicked();
-                });
+    pub(crate) fn report_direct(ui: &egui::Ui, message: String) {
+        let id = egui::Id::new("moonlight_settings");
+        ui.data_mut(|data| {
+            if let Some(mut state) = data.get_temp::<Settings>(id) {
+                state.status = message;
+                data.insert_temp(id, state);
             }
-            if stop { self.stop(); return Err("已停止本次操作。".into()); }
-            if pairing {
-                ui.label("请让对方在共享页面输入配对窗口显示的 PIN。配对完成后关闭配对窗口，再点击“直连串流”。");
-            } else if embedded {
-                self.draw(ui)?;
-            } else {
-                ui.spinner();
-                ui.label("正在等待串流画面… 播放时将鼠标移至画面顶部可显示控制栏。");
-            }
-            Ok(())
         });
-        if let Err(message) = result {
-            self.shutdown();
-            let id = egui::Id::new("moonlight_settings");
-            ui.data_mut(|data| {
-                if let Some(mut state) = data.get_temp::<Settings>(id) {
-                    state.status = message;
-                    data.insert_temp(id, state);
-                }
-            });
-            ui.ctx().request_repaint();
-        }
+        ui.ctx().request_repaint();
     }
 
-    pub(crate) fn controls(&mut self, ui: &egui::Ui) -> bool {
-        let (Some(run), Some(root)) = (&mut self.running, self.root) else {
-            return true;
-        };
-        // SDL consumes mouse events over the child, so egui hover alone is stale.
-        let mut p = POINT { x: 0, y: 0 };
-        let area = ui.available_rect_before_wrap();
-        let scale = ui.ctx().pixels_per_point();
-        if unsafe { GetCursorPos(&mut p) != 0 && ScreenToClient(root as HWND, &mut p) != 0 }
-            && area.contains(egui::pos2(p.x as f32 / scale, p.y as f32 / scale))
-            && p.y as f32 / scale <= area.top() + 48.0
-        {
-            run.controls_until = Instant::now() + Duration::from_secs(2);
-        }
-        run.pinned || Instant::now() < run.controls_until
+    pub(crate) fn use_custom_direct_quality(ui: &egui::Ui) {
+        let id = egui::Id::new("moonlight_settings").with("stream-preset");
+        ui.data_mut(|data| data.insert_temp(id, 0usize));
     }
 
-    pub(crate) fn pin_button(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn current_quality(&self) -> Option<VideoSettings> {
+        self.running.as_ref()?.video
+    }
+
+    pub(crate) fn present_controls(&mut self) {
+        self.presented = true;
+    }
+
+    pub(crate) fn sidebar_open(&self) -> bool {
+        self.running.as_ref().is_some_and(|run| run.sidebar_open)
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self) {
         if let Some(run) = &mut self.running {
-            ui.toggle_value(&mut run.pinned, "固定控制栏");
-            if ui.button("聚焦画面").clicked() {
-                if let Some(hwnd) = run.owned_window() {
-                    unsafe {
+            run.sidebar_open = !run.sidebar_open;
+        }
+    }
+
+    pub(crate) fn fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    pub(crate) fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn finish_presentation(&mut self, ctx: &egui::Context) {
+        if self.fullscreen && (!self.presented || !self.active()) {
+            self.toggle_fullscreen(ctx);
+        }
+    }
+
+    pub(crate) fn local_focused(&self) -> bool {
+        self.root.is_some_and(|root| unsafe {
+            let root = root as HWND;
+            GetForegroundWindow() == root && GetFocus() == root
+        })
+    }
+
+    pub(crate) fn focus_menu(&mut self) {
+        if let (Some(root), Some(run)) = (self.root, &mut self.running) {
+            let root = root as HWND;
+            unsafe {
+                if GetForegroundWindow() == root {
+                    SetFocus(root);
+                    run.focus_on_show = false;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn focus_video(&self) {
+        if let (Some(root), Some(run)) = (self.root, &self.running) {
+            if let Some(hwnd) = run.owned_window().filter(|_| run.shown) {
+                unsafe {
+                    let root = root as HWND;
+                    if GetForegroundWindow() == root && GetParent(hwnd) == root {
                         SetFocus(hwnd);
                     }
                 }
@@ -551,13 +567,13 @@ impl Player {
         }
     }
 
-    pub(crate) fn draw(&mut self, ui: &mut egui::Ui) -> Result<(), String> {
+    pub(crate) fn draw(&mut self, ui: &egui::Ui, area: egui::Rect) -> Result<(), String> {
         let (Some(run), Some(root)) = (&mut self.running, self.root) else {
             return Ok(());
         };
         let root = root as HWND;
         let hwnd = run.owned_window().ok_or("播放窗口已关闭。")?;
-        let area = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        let area = area.intersect(ui.clip_rect());
         let mut client: RECT = unsafe { std::mem::zeroed() };
         unsafe {
             if GetParent(hwnd) != root
@@ -598,9 +614,10 @@ impl Player {
                 {
                     return Err("无法调整播放窗口。".into());
                 }
-                if !run.shown && GetForegroundWindow() == root {
+                if run.focus_on_show && GetForegroundWindow() == root {
                     SetFocus(hwnd);
                 }
+                run.focus_on_show = false;
             }
         }
         run.shown = true;
@@ -674,6 +691,7 @@ fn launch(
         })
         .map_err(|e| format!("无法准备串流引擎的本地配对目录：{e}"))?;
     let pairing = stream.is_none();
+    let video = stream.as_ref().map(|stream| stream.video);
     let mut command = engine_command(executable, profile, host, stream)?;
     if !pairing {
         windowed(&mut command);
@@ -698,8 +716,9 @@ fn launch(
         launched: Instant::now(),
         window: None,
         shown: false,
-        controls_until: Instant::now(),
-        pinned: false,
+        focus_on_show: true,
+        sidebar_open: true,
+        video,
     });
 
     Ok(())
@@ -1102,8 +1121,6 @@ mod tests {
         let root = unsafe { fixture_window("STATIC", "parent") };
         let mut player = Player {
             root: Some(root as isize),
-            rendered: false,
-            retiring: Default::default(),
             running: Some(Running {
                 child,
                 _job: job,
@@ -1113,9 +1130,11 @@ mod tests {
                 launched: started,
                 window: None,
                 shown: false,
-                controls_until: started,
-                pinned: false,
+                focus_on_show: true,
+                sidebar_open: true,
+                video: None,
             }),
+            ..Default::default()
         };
         let hwnd = loop {
             if let Some(hwnd) = find_window(pid) {
@@ -1136,6 +1155,24 @@ mod tests {
             Ok(Some(Phase::Embedded))
         ));
         assert_eq!(unsafe { GetParent(hwnd) }, root);
+        unsafe { ShowWindow(root, SW_SHOWNOACTIVATE) };
+        let ctx = egui::Context::default();
+        for width in [320.0, 500.0] {
+            let frame = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(frame, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let area = egui::Rect::from_min_size(egui::pos2(0.0, 32.0), egui::vec2(width, 240.0));
+                    player.draw(ui, area).unwrap();
+                });
+            });
+            let mut native: RECT = unsafe { std::mem::zeroed() };
+            assert_ne!(unsafe { GetWindowRect(hwnd, &mut native) }, 0);
+            assert_eq!(native.right - native.left, width as i32);
+            assert_eq!(native.bottom - native.top, 240);
+        }
         player.finish_frame(Some(started));
         assert!(player.active());
         player.finish_frame(None);

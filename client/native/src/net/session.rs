@@ -202,6 +202,10 @@ impl Host {
         if stream_only { permissions.input = false; }
         let outbox = conn.outbox();
         let _ = outbox.send_raw(Kind::Control, &serialize(&Control::HostPermissions(permissions)));
+        #[cfg(windows)]
+        if stream_only && permissions.sunshine_stream {
+            let _ = outbox.send_raw(Kind::Control, &serialize(&Control::StreamPairingAvailable));
+        }
         let (screen, backend) = if stream_only {
             ((0, 0), ("Sunshine".into(), "Moonlight".into()))
         } else {
@@ -531,7 +535,8 @@ fn route_host_packets(
 ) -> bool {
     let mut peer_closed = false;
     let stream_out = conn.outbox();
-    let sunshine = permissions.sunshine_stream.then(|| sunshine_stream::Endpoint::new(true, stop.clone(), move |p| stream_out.send_sunshine(p)));
+    let bridge_stop = Arc::new(AtomicBool::new(false));
+    let sunshine = permissions.sunshine_stream.then(|| sunshine_stream::Endpoint::new(true, bridge_stop.clone(), move |p| stream_out.send_sunshine(p)));
     // The input reader cannot wait for outbound TCP space, including when it
     // answers a disallowed file offer. Dropping a congested reply grants nothing.
     let (replies, pending) = mpsc::sync_channel(16);
@@ -541,7 +546,16 @@ fn route_host_packets(
             if out.send(&reply).is_err() { break; }
         }
     });
+    #[cfg(windows)]
+    let mut pairing = None::<Arc<crate::views::settings::sunshine::PendingPairing>>;
+    #[cfg(windows)]
+    let mut pairing_requested = false;
     while !stop.load(Ordering::Relaxed) && conn.alive() {
+        #[cfg(windows)]
+        if let Some(pending) = &pairing {
+            pending.expire();
+            if pending.finished() { pairing = None; }
+        }
         match conn.recv_timeout(Duration::from_millis(120)) {
             Ok(_) if stop.load(Ordering::Acquire) => break,
             Ok((Kind::FileOffer, payload)) if !permissions.files => {
@@ -563,22 +577,45 @@ fn route_host_packets(
                 }
             }
             Ok((Kind::Bye, _)) => { peer_closed = true; break; }
-            Ok((Kind::Control, payload)) => match decode::<Control>(&payload) {
+            Ok((Kind::Control, payload)) => {
+                #[cfg(windows)]
+                let payload = zeroize::Zeroizing::new(payload);
+                match decode::<Control>(&payload) {
                 Ok(Control::Disconnect) => { peer_closed = true; break; }
                 Ok(Control::Ping(t)) => { let _ = replies.try_send(Msg::Control(Control::Pong(t))); }
+                #[cfg(windows)]
+                Ok(Control::RequestStreamPairing { request, pin }) if permissions.sunshine_stream && !pairing_requested => {
+                    pairing_requested = true;
+                    pairing = crate::views::settings::sunshine::request_pairing(conn.outbox(), stop.clone(), bridge_stop.clone(), request, pin);
+                }
+                #[cfg(windows)]
+                Ok(Control::RequestStreamPairing { request, .. }) if permissions.sunshine_stream => {
+                    if !pairing.as_ref().is_some_and(|pending| pending.is_request(&request)) {
+                        let _ = replies.try_send(Msg::Control(Control::StreamPairingFailed { request }));
+                    }
+                }
+                #[cfg(windows)]
+                Ok(Control::CancelStreamPairing { request }) if permissions.sunshine_stream => {
+                    if let Some(pending) = &pairing { pending.cancel(&request); }
+                }
+                Ok(Control::RequestStreamPairing { .. } | Control::CancelStreamPairing { .. }) => {},
                 #[cfg(test)]
                 Ok(_) if geometry.lock().unwrap().source != (0, 0) => {
-                    if others.send((Kind::Control, payload)).is_err() { break; }
+                    if others.send((Kind::Control, payload.to_vec())).is_err() { break; }
                 }
                 Ok(_) => {}
                 Err(_) => {}
-            },
+                }
+            }
             Ok(packet) => if others.send(packet).is_err() { break; },
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    bridge_stop.store(true, Ordering::Release);
     conn.close();
+    #[cfg(windows)]
+    if let Some(pending) = &pairing { pending.abort(); }
     peer_closed
 }
 
@@ -641,6 +678,7 @@ fn dispatch_to_host(
                         ));
                     }
                     Control::Disconnect | Control::Pong(_) | Control::CursorEmbedded | Control::CursorSubscribe | Control::CursorFeedback(_) | Control::HostPermissions(_) | Control::DeviceChallenge(_) | Control::DeviceProof { .. } => {}
+                    Control::RequestStreamPairing { .. } | Control::CancelStreamPairing { .. } | Control::StreamPairingAvailable | Control::StreamPairingReady { .. } | Control::StreamPairingFailed { .. } => {}
                 }
             }
         }

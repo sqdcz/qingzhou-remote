@@ -84,12 +84,6 @@ pub struct Recent {
     pub tag: &'static str,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum IdentityMode {
-    Id,
-    Quick,
-}
-
 #[derive(Clone, Copy)]
 pub struct Toggles {
     pub follow_system: bool,
@@ -183,7 +177,6 @@ pub struct State {
     /// 设置页「固定密码」修改时暂存输入串（save_clicked 时一次写入磁盘）
     pub pwd_new: String,
     pub quick_code: String,
-    pub mode: IdentityMode,
     pub toggles: Toggles,
     pub recent: Vec<Recent>,
     pub groups: Vec<DeviceGroup>,
@@ -467,7 +460,6 @@ impl Default for State {
             editing_fixed_pwd: false,
             pwd_new: String::new(),
             quick_code,
-            mode: IdentityMode::Id,
             device_tab: views::devices::DeviceTab::default(),
             toggles: Toggles::default(),
             recent: crate::store::load_recent(),
@@ -682,6 +674,7 @@ impl eframe::App for App {
         {
             let started = desktop.st.session.as_ref().map(|s| s.started);
             desktop.st.player.finish_frame(started);
+            desktop.st.player.finish_presentation(ctx);
         }
     }
 }
@@ -1092,14 +1085,20 @@ impl Desktop {
                 && st.dialog.is_none() && st.incoming.is_none() && !st.lock_guide;
             #[cfg(not(windows))]
             let direct = false;
+            #[cfg(windows)]
+            let fullscreen = st.player.fullscreen();
+            #[cfg(not(windows))]
+            let fullscreen = false;
             if direct {
                 #[cfg(windows)]
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    if !titlebar(ui, st) { st.player.show_direct(ui); }
+                    if fullscreen || !titlebar(ui, st) {
+                        views::session::show_direct(ui, st);
+                    }
                 });
             } else if st.session.is_some() {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    if !titlebar(ui, st) {
+                    if fullscreen || !titlebar(ui, st) {
                         views::session::show(ui, st, &mut self.net);
                     }
                 });

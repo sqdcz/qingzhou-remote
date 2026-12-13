@@ -10,8 +10,9 @@ use rustls::{
     ClientConfig, DigitallySignedStruct, Error, SignatureScheme,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{fs, io::Read, path::Path, sync::Arc, time::Duration};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug)]
 struct Pin(CertificateDer<'static>);
@@ -91,16 +92,26 @@ pub(super) fn certificate(directory: &Path) -> Option<CertificateDer<'static>> {
 }
 
 #[derive(Deserialize, Clone)]
-struct Device {
-    id: String,
-    name: String,
-    address: String,
+pub(super) struct Device {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.name.zeroize();
+        self.id.zeroize();
+    }
 }
 
 enum Action {
     Create,
     List,
     Pair(Device),
+    AutoList,
+    AutoPair(Device),
+    Cancel(Device),
 }
 
 #[derive(Serialize)]
@@ -116,6 +127,11 @@ struct Approval<'a> {
     pairing_id: &'a str,
     name: &'a str,
     pin: &'a str,
+}
+
+#[derive(Serialize)]
+struct Cancellation<'a> {
+    pairing_id: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -218,6 +234,16 @@ fn execute(
     action: Action,
     input: Input,
 ) -> Result<Outcome, String> {
+    execute_with_timeout(port, cert, action, input, Duration::from_secs(20))
+}
+
+fn execute_with_timeout(
+    port: u16,
+    cert: CertificateDer<'static>,
+    action: Action,
+    input: Input,
+    timeout: Duration,
+) -> Result<Outcome, String> {
     let agent = agent(cert)?;
     let url = format!("https://127.0.0.1:{port}/api");
     let username = input.username.trim();
@@ -241,11 +267,16 @@ fn execute(
         let mut auth = Zeroizing::new(String::from("Basic "));
         STANDARD.encode_string(plain.as_bytes(), &mut auth);
         let target = format!("{url}/pin");
-        if let Action::Pair(device) = &action {
+        if let Action::Pair(device) | Action::AutoPair(device) = &action {
+            let name = if matches!(action, Action::AutoPair(_)) {
+                "轻舟客户端"
+            } else {
+                &device.name
+            };
             let body = payload(
                 serde_json::to_vec(&Approval {
                     pairing_id: &device.id,
-                    name: &device.name,
+                    name,
                     pin: &input.pin,
                 })
                 .map_err(|_| "请求格式错误")?,
@@ -254,9 +285,27 @@ fn execute(
                 .post(&target)
                 .set("Authorization", &auth)
                 .set("Content-Type", "application/json")
+                .timeout(timeout)
+                .send_bytes(&body)
+        } else if let Action::Cancel(device) = &action {
+            let body = payload(
+                serde_json::to_vec(&Cancellation {
+                    pairing_id: &device.id,
+                })
+                .map_err(|_| "请求格式错误。")?,
+            );
+            agent
+                .delete(&target)
+                .set("Authorization", &auth)
+                .set("Content-Type", "application/json")
+                .timeout(timeout)
                 .send_bytes(&body)
         } else {
-            agent.get(&target).set("Authorization", &auth).call()
+            agent
+                .get(&target)
+                .set("Authorization", &auth)
+                .timeout(timeout)
+                .call()
         }
     };
     let response = result.map_err(|error| match error {
@@ -273,7 +322,9 @@ fn execute(
     let message = match action {
         Action::List => {
             devices = data.pairings.ok_or("无法读取待配对列表。")?;
-            devices.retain(valid_device);
+            devices.retain(|device| {
+                valid_device(device) && !super::pairing_match::reserved_name(&device.name)
+            });
             if devices.is_empty() {
                 "暂无待配对设备。"
             } else {
@@ -284,6 +335,11 @@ fn execute(
             "管理员创建成功，请使用新账号查看待配对设备。"
         }
         Action::Pair(_) if data.status == Some(true) => "配对成功。",
+        Action::AutoList => {
+            devices = data.pairings.ok_or("无法读取待配对列表。")?;
+            ""
+        }
+        Action::AutoPair(_) | Action::Cancel(_) if data.status == Some(true) => "",
         _ => return Err("操作未完成，请核对请求后重试。".into()),
     };
     Ok(Outcome { message, devices })
@@ -296,6 +352,84 @@ fn valid_device(device: &Device) -> bool {
         && !device.name.chars().any(char::is_control)
         && device.address.len() <= 128
         && !device.address.chars().any(char::is_control)
+}
+
+pub(super) fn safe_pairing_logs(directory: &Path) -> bool {
+    let path = directory.join("config/sunshine.conf");
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    let mut config = String::new();
+    if !matches!(
+        file.take(262145).read_to_string(&mut config),
+        Ok(0..=262144)
+    ) {
+        return false;
+    }
+    config.trim_start_matches('\u{feff}').lines().all(|line| {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        let Some((key, value)) = line.split_once('=') else {
+            return true;
+        };
+        !key.trim().eq_ignore_ascii_case("min_log_level")
+            || matches!(
+                value.trim(),
+                "info" | "warning" | "error" | "fatal" | "none" | "2" | "3" | "4" | "5" | "6"
+            )
+    })
+}
+
+pub(super) struct PairingManager {
+    cert: CertificateDer<'static>,
+    port: u16,
+    password: Zeroizing<String>,
+}
+
+impl PairingManager {
+    pub(super) fn certificate_sha256(&self) -> [u8; 32] {
+        Sha256::digest(&self.cert).into()
+    }
+
+    fn execute(
+        &self,
+        action: Action,
+        pin: Zeroizing<String>,
+        timeout: Duration,
+    ) -> Result<Outcome, String> {
+        execute_with_timeout(
+            self.port,
+            self.cert.clone(),
+            action,
+            Input {
+                username: LOCAL_USER.into(),
+                password: self.password.clone(),
+                pin,
+                ..Input::default()
+            },
+            timeout,
+        )
+    }
+
+    pub(super) fn list(&self, timeout: Duration) -> Result<Vec<Device>, String> {
+        self.execute(Action::AutoList, Zeroizing::default(), timeout)
+            .map(|outcome| outcome.devices)
+    }
+
+    pub(super) fn pair(
+        &self,
+        device: Device,
+        pin: Zeroizing<String>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.execute(Action::AutoPair(device), pin, timeout)
+            .map(|_| ())
+    }
+
+    pub(super) fn cancel(&self, device: Device, timeout: Duration) {
+        let _ = self.execute(Action::Cancel(device), Zeroizing::default(), timeout);
+    }
 }
 
 pub(super) struct Form {
@@ -324,6 +458,10 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, secret: bool) {
 }
 
 impl Form {
+    pub(super) fn pairing_credentials(&self) -> (u16, CertificateDer<'static>, Vault) {
+        (self.port, self.cert.clone(), self.vault.clone())
+    }
+
     pub(super) fn new(directory: &Path, port: u16) -> Option<Self> {
         let cert = certificate(directory)?;
         let vault = Vault::new(directory, &cert);
@@ -466,6 +604,19 @@ impl Form {
     }
 }
 
+pub(super) fn pairing_manager(
+    (port, cert, vault): (u16, CertificateDer<'static>, Vault),
+) -> Result<PairingManager, String> {
+    let password = vault
+        .load()?
+        .ok_or("本机自动配对需要轻舟创建的管理凭据。")?;
+    Ok(PairingManager {
+        cert,
+        port,
+        password,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,5 +658,20 @@ mod tests {
         assert!(valid_device(&device));
         device.id.pop();
         assert!(!valid_device(&device));
+    }
+
+    #[test]
+    fn verbose_sunshine_logging_disables_automatic_pairing() {
+        let install = tempfile::tempdir().unwrap();
+        let config = install.path().join("config");
+        fs::create_dir(&config).unwrap();
+        let file = config.join("sunshine.conf");
+        assert!(safe_pairing_logs(install.path()));
+        for level in ["debug", "verbose", "0", "1", "unknown"] {
+            fs::write(&file, format!("min_log_level = {level}\n")).unwrap();
+            assert!(!safe_pairing_logs(install.path()));
+        }
+        fs::write(&file, "min_log_level = info # local configuration\n").unwrap();
+        assert!(safe_pairing_logs(install.path()));
     }
 }

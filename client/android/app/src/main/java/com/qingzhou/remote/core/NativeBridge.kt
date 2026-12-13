@@ -40,6 +40,11 @@ object NativeBridge {
     /** 工作线程调用，等待远端确认。空串表示已就绪。 */
     external fun nativeStartSunshineStream(h: Long): String
 
+    /** Blocking. Wait for the approved host to authorize this app-mediated pairing request. */
+    external fun nativeRequestStreamPairing(h: Long): String
+    external fun nativeSupportsStreamPairing(h: Long): Boolean
+    external fun nativeCancelStreamPairing(h: Long, token: String)
+
     external fun nativeDisconnect(h: Long)
 
     /** 取事件，JSON 数组字符串；null 表示没有新事件 */
@@ -56,6 +61,9 @@ object NativeBridge {
     external fun nativeKey(h: Long, code: Int, down: Boolean)
 
     external fun nativeText(h: Long, text: String)
+
+    /** Toolbar shortcut. Positive virtual keys press and negative virtual keys release. */
+    external fun nativeShortcutKeys(command: Int): IntArray?
 
     /** 0=关键帧 1=断开 2=隐私开 3=隐私关 */
     external fun nativeControl(h: Long, what: Int)

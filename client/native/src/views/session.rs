@@ -133,6 +133,191 @@ fn launch(
 }
 
 #[cfg(windows)]
+struct StreamSurface {
+    video: egui::Rect,
+    end: bool,
+    focus_video: bool,
+}
+
+#[cfg(windows)]
+fn take_shortcut(input: &mut egui::InputState, key: egui::Key, chord: egui::Modifiers) -> bool {
+    let mut pressed = false;
+    input.events.retain(|event| {
+        if let egui::Event::Key {
+            key: event_key,
+            modifiers,
+            pressed: true,
+            repeat,
+            ..
+        } = event
+        {
+            if *event_key == key && modifiers.matches_exact(chord) {
+                pressed |= !*repeat;
+                return false;
+            }
+        }
+        true
+    });
+    pressed
+}
+
+#[cfg(windows)]
+fn stream_surface(
+    ui: &mut egui::Ui,
+    st: &mut State,
+    phase: crate::moonlight::Phase,
+    peer: &str,
+    direct: bool,
+    extra: impl FnOnce(&mut egui::Ui, &mut State),
+) -> StreamSurface {
+    use crate::moonlight::Phase;
+    use egui::{Key, Modifiers};
+
+    st.player.present_controls();
+    let playing = phase == Phase::Embedded;
+    let mut end = false;
+    let mut focus_video = false;
+    if st.player.local_focused() && !ui.memory(|memory| memory.any_popup_open()) {
+        let chord = Modifiers::CTRL | Modifiers::SHIFT;
+        let (menu, fullscreen, focus, stop) = ui.input_mut(|input| {
+            (
+                playing && take_shortcut(input, Key::M, chord),
+                playing && take_shortcut(input, Key::F11, Modifiers::NONE),
+                playing && take_shortcut(input, Key::F6, Modifiers::NONE),
+                take_shortcut(input, Key::Q, chord),
+            )
+        });
+        if menu {
+            st.player.toggle_sidebar();
+        }
+        if fullscreen {
+            st.player.toggle_fullscreen(ui.ctx());
+        }
+        focus_video = focus;
+        end = stop;
+    }
+
+    let bounds = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    let open = !playing || st.player.sidebar_open();
+    let side_width: f32 = if open { 256.0 } else { 58.0 };
+    let split = bounds.right() - side_width.min(bounds.width() * 0.6);
+    let video = egui::Rect::from_min_max(bounds.min, egui::pos2(split, bounds.bottom()));
+    let side = egui::Rect::from_min_max(egui::pos2(split, bounds.top()), bounds.max);
+    if ui.input(|input| {
+        input.pointer.any_pressed()
+            && input.pointer.interact_pos().is_some_and(|point| side.contains(point))
+    }) {
+        st.player.focus_menu();
+    }
+    let pal = st.pal();
+    let video_fill = if playing { egui::Color32::BLACK } else { pal.bg };
+    ui.painter().rect_filled(video, 0.0, video_fill);
+    ui.painter().rect_filled(side, 0.0, pal.bg_sidebar);
+    ui.painter().vline(split, side.y_range(), egui::Stroke::new(1.0, pal.border));
+    let side_content = side.shrink(if open { 12.0 } else { 6.0 });
+    let mut sidebar = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("stream-sidebar")
+            .max_rect(side_content)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    sidebar.set_clip_rect(side.intersect(ui.clip_rect()));
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut sidebar, |ui| {
+        if playing {
+            let label = if open { "收起菜单" } else { "菜单" };
+            if ui.button(label).on_hover_text("轻舟菜单 · Ctrl+Shift+M").clicked() {
+                st.player.toggle_sidebar();
+                ui.ctx().request_repaint();
+            }
+        }
+        if !open {
+            return;
+        }
+        ui.heading(peer);
+        match phase {
+            Phase::Pairing => {
+                ui.label("请让对方在共享页面输入配对窗口显示的 PIN。配对完成后关闭配对窗口，再启动串流。");
+            }
+            Phase::Waiting => {
+                ui.spinner();
+                ui.label("正在等待串流画面…");
+            }
+            Phase::Embedded => {
+                let full = if st.player.fullscreen() { "退出全屏" } else { "全屏" };
+                if ui.button(full).on_hover_text("轻舟窗口 · F11").clicked() {
+                    st.player.toggle_fullscreen(ui.ctx());
+                }
+                focus_video |= ui.button("聚焦画面").on_hover_text("将键鼠交给播放画面 · F6").clicked();
+            }
+        }
+        let stop = if phase == Phase::Pairing { "取消配对" } else { "结束串流" };
+        end |= ui.button(stop).on_hover_text("轻舟菜单 · Ctrl+Shift+Q").clicked();
+        extra(ui, st);
+        if let Some(current) = st.player.current_quality() {
+            ui.separator();
+            ui.small(format!("本次串流 {} · {} fps", current.summary(), current.limits().2));
+            ui.collapsing("画质设置", |ui| {
+                let before = st.video_settings;
+                crate::video_settings::controls(ui, st);
+                if direct && before != st.video_settings {
+                    crate::moonlight::Player::use_custom_direct_quality(ui);
+                }
+                ui.small("下次串流时应用画质设置。");
+            });
+        }
+        if playing {
+            ui.separator();
+            ui.collapsing("键盘快捷键", |ui| {
+                ui.small("轻舟菜单获得焦点时可按 Ctrl+Shift+M 切换菜单、F11 切换全屏、F6 聚焦画面、Ctrl+Shift+Q 结束串流。");
+                ui.small("画面获得焦点时，键鼠输入发送给远端。按 Ctrl+Alt+Shift+Z 可释放鼠标并打开轻舟菜单。");
+            });
+        }
+    });
+    StreamSurface { video, end, focus_video }
+}
+
+#[cfg(windows)]
+fn draw_video(ui: &egui::Ui, st: &mut State, surface: StreamSurface) -> Result<(), String> {
+    // Quality dropdowns are egui popups; a child HWND would cover them.
+    if !ui.memory(|memory| memory.any_popup_open()) {
+        st.player.draw(ui, surface.video)?;
+        if surface.focus_video {
+            st.player.focus_video();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn show_direct(ui: &mut egui::Ui, st: &mut State) {
+    use crate::moonlight::{Phase, Player};
+    if qzoj_proto::sunshine_route::locked(st.profiles.streaming().1) {
+        st.player.shutdown();
+        Player::report_direct(ui, "强制指定中继时已禁用直连串流。".into());
+        return;
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    let phase = match st.player.poll(None) {
+        Ok(Some(phase)) => phase,
+        Ok(None) => return,
+        Err(message) => {
+            Player::report_direct(ui, message);
+            return;
+        }
+    };
+    let surface = stream_surface(ui, st, phase, "直连串流", true, |_, _| {});
+    if surface.end {
+        st.player.stop();
+        Player::report_direct(ui, "已停止本次操作。".into());
+    } else if phase == Phase::Embedded {
+        if let Err(message) = draw_video(ui, st, surface) {
+            st.player.shutdown();
+            Player::report_direct(ui, message);
+        }
+    }
+}
+
+#[cfg(windows)]
 fn playback(
     ui: &mut egui::Ui,
     st: &mut State,
@@ -172,61 +357,40 @@ fn playback(
     };
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(100));
-    let mut stop = false;
-    let mut disconnect = false;
-    let embedded = phase == Phase::Embedded;
-    if !embedded || st.player.controls(ui) {
-        ui.horizontal_wrapped(|ui| {
-            if embedded {
-                st.player.pin_button(ui);
-            }
-            if ui
-                .button(if phase == Phase::Pairing {
-                    "取消配对"
-                } else {
-                    "结束串流"
-                })
-                .clicked()
-            {
-                stop = true;
-            }
-            if ui
-                .button(egui::RichText::new("断开通道").color(st.pal().danger))
-                .clicked()
-            {
-                disconnect = true;
-            }
-            if p.terminal && ui.button("远程终端").clicked() {
-                net.open_terminal(st);
-            }
-            if transfer::send_permission(st, net.active.as_ref(), ui.ctx()).is_ok()
-                && ui.button("选择文件").clicked()
-            {
-                transfer::choose_file(st, net.active.as_ref(), ui.ctx());
-            }
-        });
+    if st.dialog.is_some() || st.incoming.is_some() || st.lock_guide {
+        return true;
     }
+    if st.term_open {
+        st.player.present_controls();
+        term_panel(ui.ctx(), st);
+        return true;
+    }
+    let mut disconnect = false;
+    let surface = stream_surface(ui, st, phase, &session.name, false, |ui, st| {
+        if p.terminal && ui.button("远程终端").clicked() {
+            net.open_terminal(st);
+        }
+        if transfer::send_permission(st, net.active.as_ref(), ui.ctx()).is_ok()
+            && ui.button("选择文件").clicked()
+        {
+            transfer::choose_file(st, net.active.as_ref(), ui.ctx());
+        }
+        disconnect = ui.button(egui::RichText::new("断开轻舟通道").color(st.pal().danger)).clicked();
+    });
     if disconnect {
         st.stream_launch = None;
         st.player.shutdown();
         net.disconnect(st);
         st.toast("轻舟通道已断开");
-    } else if stop {
+    } else if surface.end {
         st.player.stop();
         report("已停止本次操作。".into());
     } else if st.term_open {
         term_panel(ui.ctx(), st);
-    } else if phase == Phase::Pairing {
-        ui.label(
-            "请让对方在共享页面输入配对窗口显示的 PIN。配对完成后关闭配对窗口，再点击“开始串流”。",
-        );
-    } else if !embedded {
-        ui.spinner();
-        ui.label("正在等待串流画面… 播放时将鼠标移至画面顶部可显示控制栏。");
-    } else if st.dialog.is_none() && st.incoming.is_none() && !st.lock_guide {
-        if let Err(e) = st.player.draw(ui) {
+    } else if phase == Phase::Embedded {
+        if let Err(message) = draw_video(ui, st, surface) {
             st.player.shutdown();
-            report(e);
+            report(message);
         }
     }
     true
@@ -264,7 +428,6 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut NetTask) {
                             if let Some(ms) = viewer.rtt_ms() { ui.label(format!("轻舟通道往返延迟 {ms} ms")); }
                             #[cfg(windows)]
                             if !disconnect { launch(ui, st, viewer, &session, net); }
-                            ui.small("播放时将鼠标移至画面顶部可显示控制栏。");
                             if p.terminal && ui.button("远程终端").clicked() { terminal = true; }
                         }
                         Some(_) => { #[cfg(windows)] { st.stream_launch = None; } ui.label("对端未授权串流。"); }

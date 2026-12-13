@@ -337,7 +337,7 @@ fn quick_actions(ui: &mut Ui, st: &mut State) {
     let (rect, _) = ui.allocate_exact_size(vec2(w, if stacked { 212.0 } else { 64.0 }), Sense::hover());
     let items = [
         (Icon::Plus, "发起连接", "输入 ID 直接连"),
-        (Icon::Lock, "临时协助", "给一个短码即可"),
+        (Icon::Lock, "分享本机", "使用首页的一次性密码"),
         (Icon::Transfer, "传文件", "拖进来就能发"),
     ];
 
@@ -381,11 +381,7 @@ fn quick_actions(ui: &mut Ui, st: &mut State) {
         }
         if resp.clicked() {
             match i {
-                0 => st.view = View::Home,
-                1 => {
-                    st.view = View::Home;
-                    st.mode = crate::app::IdentityMode::Quick;
-                }
+                0 | 1 => st.view = View::Home,
                 _ => st.view = View::Transfer,
             }
         }

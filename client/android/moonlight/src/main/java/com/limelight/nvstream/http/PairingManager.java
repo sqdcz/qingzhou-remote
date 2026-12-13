@@ -183,6 +183,13 @@ public class PairingManager {
     }
     
     public PairState pair(String serverInfo, String pin) throws IOException, XmlPullParserException {
+        return pair(serverInfo, pin, "roth", null);
+    }
+
+    public PairState pair(String serverInfo, String pin, String deviceName, byte[] certificateSha256) throws IOException, XmlPullParserException {
+        if (!deviceName.equals("roth") && (certificateSha256 == null || certificateSha256.length != 32)) {
+            throw new IOException("缺少已确认的主机证书");
+        }
         PairingHashAlgorithm hashAlgo;
 
         int serverMajorVersion = http.getServerMajorVersion(serverInfo);
@@ -206,17 +213,27 @@ public class PairingManager {
         // because the user must enter the PIN before the server responds
         String getCert = http.executePairingCommand("phrase=getservercert&salt="+
                 bytesToHex(salt)+"&clientcert="+bytesToHex(pemCertBytes),
-                false);
+                false, deviceName);
         if (!NvHTTP.getXmlString(getCert, "paired", true).equals("1")) {
             return PairState.FAILED;
         }
 
         // Save this cert for retrieval later
         serverCert = extractPlainCert(getCert);
+        if (certificateSha256 != null) {
+            try {
+                if (serverCert == null || !MessageDigest.isEqual(certificateSha256,
+                        MessageDigest.getInstance("SHA-256").digest(serverCert.getEncoded()))) {
+                    throw new IOException("主机证书与电脑端确认的证书不同");
+                }
+            } catch (java.security.GeneralSecurityException e) {
+                throw new IOException("无法验证主机证书", e);
+            }
+        }
         if (serverCert == null) {
             // Attempting to pair while another device is pairing will cause GFE
             // to give an empty cert in the response.
-            http.unpair();
+            if (certificateSha256 == null) http.unpair();
             return PairState.ALREADY_IN_PROGRESS;
         }
 
@@ -230,7 +247,7 @@ public class PairingManager {
         // Send the encrypted challenge to the server
         String challengeResp = http.executePairingCommand("clientchallenge="+bytesToHex(encryptedChallenge), true);
         if (!NvHTTP.getXmlString(challengeResp, "paired", true).equals("1")) {
-            http.unpair();
+            if (certificateSha256 == null) http.unpair();
             return PairState.FAILED;
         }
         
@@ -247,7 +264,7 @@ public class PairingManager {
         byte[] challengeRespEncrypted = encryptAes(challengeRespHash, aesKey);
         String secretResp = http.executePairingCommand("serverchallengeresp="+bytesToHex(challengeRespEncrypted), true);
         if (!NvHTTP.getXmlString(secretResp, "paired", true).equals("1")) {
-            http.unpair();
+            if (certificateSha256 == null) http.unpair();
             return PairState.FAILED;
         }
         
@@ -259,7 +276,7 @@ public class PairingManager {
         // Ensure the authenticity of the data
         if (!verifySignature(serverSecret, serverSignature, serverCert)) {
             // Cancel the pairing process
-            http.unpair();
+            if (certificateSha256 == null) http.unpair();
             
             // Looks like a MITM
             return PairState.FAILED;
@@ -269,7 +286,7 @@ public class PairingManager {
         byte[] serverChallengeRespHash = hashAlgo.hashData(concatBytes(concatBytes(randomChallenge, serverCert.getSignature()), serverSecret));
         if (!Arrays.equals(serverChallengeRespHash, serverResponse)) {
             // Cancel the pairing process
-            http.unpair();
+            if (certificateSha256 == null) http.unpair();
             
             // Probably got the wrong PIN
             return PairState.PIN_WRONG;
@@ -279,14 +296,14 @@ public class PairingManager {
         byte[] clientPairingSecret = concatBytes(clientSecret, signData(clientSecret, pk));
         String clientSecretResp = http.executePairingCommand("clientpairingsecret="+bytesToHex(clientPairingSecret), true);
         if (!NvHTTP.getXmlString(clientSecretResp, "paired", true).equals("1")) {
-            http.unpair();
+            if (certificateSha256 == null) http.unpair();
             return PairState.FAILED;
         }
         
         // Do the initial challenge (seems necessary for us to show as paired)
         String pairChallenge = http.executePairingChallenge();
         if (!NvHTTP.getXmlString(pairChallenge, "paired", true).equals("1")) {
-            http.unpair();
+            if (certificateSha256 == null) http.unpair();
             return PairState.FAILED;
         }
 

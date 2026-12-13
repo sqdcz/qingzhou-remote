@@ -624,6 +624,12 @@ pub enum Control {
     VideoMode(u8),
     DeviceChallenge([u8; 32]),
     DeviceProof { key: [u8; 32], signature: Vec<u8> },
+    /// App-mediated pairing. Only valid inside a live, approved encrypted stream.
+    RequestStreamPairing { request: [u8; 16], pin: u16 },
+    StreamPairingReady { request: [u8; 16], certificate_sha256: [u8; 32] },
+    StreamPairingFailed { request: [u8; 16] },
+    StreamPairingAvailable,
+    CancelStreamPairing { request: [u8; 16] },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

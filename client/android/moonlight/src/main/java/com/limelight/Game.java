@@ -137,6 +137,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private boolean waitingForAllModifiersUp = false;
     private int specialKeyCode = KeyEvent.KEYCODE_UNKNOWN;
     private StreamView streamView;
+    private View playbackControls;
+    private int playbackModifiers;
     private long lastAbsTouchUpTime = 0;
     private long lastAbsTouchDownTime = 0;
     private float lastAbsTouchUpX, lastAbsTouchUpY;
@@ -181,6 +183,66 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     public static final String EXTRA_PC_NAME = "PcName";
     public static final String EXTRA_APP_HDR = "HDR";
     public static final String EXTRA_SERVER_CERT = "ServerCert";
+
+    // The embedding app supplies its controls without a dependency on its UI toolkit.
+    public interface PlaybackControlsFactory {
+        View create(Game game);
+    }
+
+    private static PlaybackControlsFactory playbackControlsFactory;
+
+    public static void setPlaybackControlsFactory(PlaybackControlsFactory factory) {
+        playbackControlsFactory = factory;
+    }
+
+    private void attachPlaybackControls() {
+        if (playbackControls != null || playbackControlsFactory == null ||
+                getIntent().getStringExtra(EXTRA_SELECTED_HOST) == null) {
+            return;
+        }
+        playbackControls = playbackControlsFactory.create(this);
+        ((FrameLayout) findViewById(android.R.id.content)).addView(playbackControls,
+                new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        playbackControls.setVisibility(isHidingOverlays ? View.GONE : View.VISIBLE);
+    }
+
+    private void removePlaybackControls() {
+        if (playbackControls != null) {
+            ((FrameLayout) findViewById(android.R.id.content)).removeView(playbackControls);
+            playbackControls = null;
+        }
+        playbackModifiers = 0;
+    }
+
+    public void sendPlaybackKey(int virtualKey, boolean down) {
+        if (!connected || playbackControls == null || virtualKey <= 0 || virtualKey > 0xFF) {
+            return;
+        }
+        int modifier = 0;
+        int wireKey = virtualKey;
+        switch (virtualKey) {
+            case 0x10: wireKey = 0xA0; modifier = KeyboardPacket.MODIFIER_SHIFT; break;
+            case 0x11: wireKey = 0xA2; modifier = KeyboardPacket.MODIFIER_CTRL; break;
+            case 0x12: wireKey = 0xA4; modifier = KeyboardPacket.MODIFIER_ALT; break;
+            case 0x5B: modifier = KeyboardPacket.MODIFIER_META; break;
+        }
+        if ((getModifierState() & modifier) != 0 && (playbackModifiers & modifier) == 0) {
+            return; // A physical key already holds this modifier.
+        }
+        playbackModifiers = down ? playbackModifiers | modifier : playbackModifiers & ~modifier;
+        conn.sendKeyboardInput((short) (0x8000 | wireKey), down ? KeyboardPacket.KEY_DOWN : KeyboardPacket.KEY_UP,
+                (byte) (getModifierState() | playbackModifiers), (byte) 0);
+    }
+
+    public void sendPlaybackText(String text) {
+        if (connected && playbackControls != null && !text.isEmpty()) {
+            conn.sendUtf8Text(text);
+        }
+    }
+
+    public void restorePlaybackFocus() {
+        streamView.requestFocus();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -620,6 +682,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
                 performanceOverlayView.setVisibility(View.GONE);
                 notificationOverlayView.setVisibility(View.GONE);
+                if (playbackControls != null) {
+                    playbackControls.setVisibility(View.GONE);
+                }
 
                 // Disable sensors while in PiP mode
                 controllerHandler.disableSensors();
@@ -641,6 +706,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 }
 
                 notificationOverlayView.setVisibility(requestedNotificationOverlayVisibility);
+                if (playbackControls != null) {
+                    playbackControls.setVisibility(View.VISIBLE);
+                }
 
                 // Enable sensors again after exiting PiP
                 controllerHandler.enableSensors();
@@ -2245,6 +2313,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     private void stopConnection() {
         if (connecting || connected) {
+            removePlaybackControls();
             connecting = connected = false;
             updatePipAutoEnter();
 
@@ -2431,6 +2500,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
                 connected = true;
                 connecting = false;
+                attachPlaybackControls();
                 updatePipAutoEnter();
 
                 // Hide the mouse cursor now after a short delay.

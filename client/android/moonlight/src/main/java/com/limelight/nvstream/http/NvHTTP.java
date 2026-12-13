@@ -469,13 +469,13 @@ public class NvHTTP {
             String respString = resp.string();
             resp.close();
 
-            if (verbose && !path.equals("serverinfo")) {
+            if (verbose && !path.equals("serverinfo") && !path.equals("pair")) {
                 LimeLog.info(getCompleteUrl(baseUrl, path, query)+" -> "+respString);
             }
 
             return respString;
         } catch (IOException e) {
-            if (verbose && !path.equals("serverinfo")) {
+            if (verbose && !path.equals("serverinfo") && !path.equals("pair")) {
                 LimeLog.warning(getCompleteUrl(baseUrl, path, query)+" -> "+e.getMessage());
                 e.printStackTrace();
             }
@@ -702,9 +702,16 @@ public class NvHTTP {
     }
 
     String executePairingCommand(String additionalArguments, boolean enableReadTimeout) throws HostHttpResponseException, IOException {
+        return executePairingCommand(additionalArguments, enableReadTimeout, "roth");
+    }
+
+    String executePairingCommand(String additionalArguments, boolean enableReadTimeout, String deviceName) throws HostHttpResponseException, IOException {
+        if (!deviceName.equals("roth") && !deviceName.matches("qz-[0-9a-f]{32}")) {
+            throw new IllegalArgumentException("Invalid pairing request identifier");
+        }
         return openHttpConnectionToString(enableReadTimeout ? httpClientLongConnectTimeout :
-                        httpClientLongConnectTimeout.newBuilder().readTimeout(120, TimeUnit.SECONDS).build(),
-                baseUrlHttp, "pair", "devicename=roth&updateState=1&" + additionalArguments);
+                        httpClientLongConnectTimeout.newBuilder().readTimeout(deviceName.equals("roth") ? 120 : 25, TimeUnit.SECONDS).build(),
+                baseUrlHttp, "pair", "devicename=" + deviceName + "&updateState=1&" + additionalArguments);
     }
 
     String executePairingChallenge() throws HostHttpResponseException, IOException {

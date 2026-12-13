@@ -146,20 +146,19 @@ pub(super) fn streaming_home(ui: &mut Ui, st: &mut State) {
 fn streaming(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     let id = egui::Id::new("streaming-home-role");
-    let mut role = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
-    let width = ((ui.available_width() - 4.0) / 2.0).clamp(1.0, 154.0);
-    if widgets::segmented_w(ui, &pal, &["连接电脑", "共享本机"], &mut role, width) {
-        ui.data_mut(|d| d.insert_temp(id, role));
-    }
+    let requested = ui.data_mut(|d| d.remove_temp::<usize>(id));
     ui.add_space(8.0);
-    if role == 1 {
-        sunshine::show(ui, &pal);
-    } else {
-        let (hosts, mode) = st.profiles.streaming();
-        card_ret(ui, &pal, Margin::same(14), |ui| {
-            crate::moonlight::settings(ui, hosts, mode, st.video_settings, &mut st.player);
+    egui::CollapsingHeader::new("本机共享与设备配对")
+        .open(requested.map(|role| role == 1))
+        .show(ui, |ui| sunshine::show(ui, &pal));
+    egui::CollapsingHeader::new("高级直连设置")
+        .open(requested.map(|role| role == 0))
+        .show(ui, |ui| {
+            let (hosts, mode) = st.profiles.streaming();
+            card_ret(ui, &pal, Margin::same(14), |ui| {
+                crate::moonlight::settings(ui, hosts, mode, st.video_settings, &mut st.player);
+            });
         });
-    }
 }
 
 fn about(ui: &mut Ui, pal: &Palette) -> bool {
@@ -313,13 +312,13 @@ fn fixed_password_card(ui: &mut Ui, st: &mut State, open_editor: bool) {
         let description = match st.password_mode() {
             Some(PasswordMode::Custom) if !st.fixed_pwd_set => "请设置固定密码或选择其他模式以恢复接入。",
             Some(PasswordMode::Custom) => "设备 ID 连接使用固定密码；局域网直连使用首页的一次性密码。",
-            Some(PasswordMode::OneTime) => "接入使用一次性密码或协助码，两者均可用于局域网地址直连。",
-            Some(PasswordMode::Mixed) if !st.fixed_pwd_set => "一次性密码和协助码可用。设置固定密码后即可在此模式中使用。",
-            Some(PasswordMode::Mixed) => "设备 ID 连接可使用固定密码、一次性密码或协助码。局域网地址直连仅支持临时代码。",
+            Some(PasswordMode::OneTime) => "设备 ID 和局域网地址均使用一次性密码。",
+            Some(PasswordMode::Mixed) if !st.fixed_pwd_set => "当前可使用一次性密码。设置固定密码后，设备 ID 也可使用固定密码。",
+            Some(PasswordMode::Mixed) => "设备 ID 连接可使用固定密码或一次性密码。局域网地址使用一次性密码。",
             None => "无法读取接入密码模式，请重新选择。",
         };
         ui.add(egui::Label::new(description).wrap());
-        ui.add(egui::Label::new(egui::RichText::new("白名单外的设备需要本机批准。固定密码也用于客户端解锁。旧信令以明文传输密码，固定密码仅在双方信任的私有节点和网络中使用。公开节点请用一次性密码或协助码。").small().color(pal.text_secondary)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new("白名单外的设备需要本机批准。固定密码也用于客户端解锁。旧信令以明文传输密码，固定密码仅在双方信任的私有节点和网络中使用。公开节点请用一次性密码。").small().color(pal.text_secondary)).wrap());
         ui.add_space(6.0);
 
         if st.editing_fixed_pwd {

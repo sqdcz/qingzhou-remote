@@ -106,7 +106,6 @@ internal fun SessionScreen(
     peer: String,
     deviceKey: String,
     path: String,
-    plan: com.qingzhou.remote.NodePlan,
     onBack: () -> Unit,
     secondaryOn: Boolean,
     onToggleSecondary: (RemoteView?) -> Unit,
@@ -451,7 +450,6 @@ internal fun SessionScreen(
                         "terminal" to "终端", "sunshine_stream" to "桌面串流", "port_forward" to "端口转发")) {
                         InfoLine(label, when (grants?.get(key)) { true -> "允许"; false -> "未授权"; null -> "主机未通告" })
                     }
-                    if (grants?.get("sunshine_stream") == true) MoonlightSessionButton(engine.handle(), plan.sunshineHosts, plan.mode)
                     RouteDiagnostics(deviceKey)
                     SheetRow("重新请求画面") {
                         engine.control(0)
@@ -551,6 +549,15 @@ private fun ComputerKeyboard(keyboard: RemoteKeyboard?, close: () -> Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val columns = (maxWidth / 48.dp).toInt().coerceIn(2, 12)
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            SheetLabel("常用快捷键")
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                PlaybackShortcut.entries.forEach { shortcut ->
+                    TextButton(enabled = keyboard != null, onClick = { keyboard?.let(shortcut::send) }) {
+                        Text(shortcut.label, color = Color.White)
+                    }
+                }
+            }
             groups.forEachIndexed { index, (title, keys) ->
                 SheetLabel(title)
                 for (row in keys.chunked(columns)) {

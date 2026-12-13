@@ -2,9 +2,9 @@
 
 use egui::{pos2, vec2, Align, Align2, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-use crate::app::{IdentityMode, State, View};
+use crate::app::{State, View};
 use crate::theme::{self, Palette};
-use crate::widgets::{self, button, card_ret, draw_icon, icon_button, segmented_w, text, BtnKind, Icon};
+use crate::widgets::{self, button, card_ret, draw_icon, icon_button, text, BtnKind, Icon};
 
 pub fn show(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
@@ -119,15 +119,7 @@ fn identity_card(ui: &mut Ui, st: &mut State) {
         #[cfg(windows)]
         super::settings::sunshine::quick_controls(ui, &pal);
         if st.allows_temporary_password() {
-            let mut sel = usize::from(st.mode == IdentityMode::Quick);
-            let width = ((ui.available_width() - 4.0) / 2.0).clamp(1.0, 108.0);
-            if segmented_w(ui, &pal, &["一次性密码", "协助码"], &mut sel, width) {
-                st.mode = if sel == 0 { IdentityMode::Id } else { IdentityMode::Quick };
-            }
-            match st.mode {
-                IdentityMode::Id => temporary_password(ui, st),
-                IdentityMode::Quick => quick_block(ui, st),
-            }
+            temporary_password(ui, st);
         } else if st.allows_fixed_password() {
             ui.label("设备 ID 使用固定密码，以下一次性密码供局域网直连。");
             temporary_password(ui, st);
@@ -194,22 +186,6 @@ fn temporary_password(ui: &mut Ui, st: &mut State) {
             crate::net_task::rotate_temporary(st);
             st.pwd_visible = true;
             st.toast("已生成新的一次性密码");
-        }
-    });
-}
-
-fn quick_block(ui: &mut Ui, st: &mut State) {
-    let pal = st.pal();
-    ui.label("协助码 · 10 分钟有效");
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new(&st.quick_code).monospace().size(24.0).color(pal.brand_text));
-        if icon_button(ui, &pal, Icon::Refresh, 30.0, "换一个").clicked() {
-            crate::net_task::rotate_temporary(st);
-            st.toast("已生成新的协助码");
-        }
-        if button(ui, &pal, "复制协助码", BtnKind::Primary, vec2(96.0, 30.0)).clicked() {
-            ui.ctx().copy_text(st.quick_code.clone());
-            st.toast("已复制协助码");
         }
     });
 }
@@ -443,7 +419,7 @@ fn connection_failure_help(reason: &str) -> Option<&'static str> {
             "请让对方打开轻舟，核对对方当前显示的设备 ID，再重新连接。",
         ),
         "对方已关闭临时密码，无法通过局域网地址直连" => Some(
-            "请让对方启用一次性密码或协助码，或在双方信任的私有信令节点上通过设备 ID 连接。",
+            "请使用电脑首页的一次性密码。",
         ),
         "等待对方批准超时" => Some(
             "重试后，请让对方在轻舟的连接请求中选择「接受」。",
@@ -625,7 +601,7 @@ mod workspace_ui_tests {
         assert!(crate::store::data_dir().is_file());
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx);
-        let mut state = State { view: View::Home, mode: IdentityMode::Id, fixed_pwd_set: true, ..State::default() };
+        let mut state = State { view: View::Home, fixed_pwd_set: true, ..State::default() };
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 640.0));
         let frame = |state: &mut State, events| {
             ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
@@ -659,12 +635,7 @@ mod workspace_ui_tests {
 
         let home = frame(&mut state, vec![]);
         assert!(find_text(&home, "一次性密码 · 10 分钟有效").is_some());
-        let quick = click(&mut state, find_text(&home, "协助码").unwrap());
-        assert!(state.mode == IdentityMode::Quick);
-        assert!(find_text(&quick, "本机 ID").is_some());
-        assert!(find_text(&quick, "复制协助码").is_some());
-        let home = click(&mut state, find_text(&quick, "一次性密码").unwrap());
-        assert!(state.mode == IdentityMode::Id);
+        assert!(find_text(&home, "本机 ID").is_some());
         let entry = find_text(&home, "管理固定密码").expect("首页应显示固定密码入口");
         let editor = click(&mut state, entry);
         assert!(state.view == View::Settings);

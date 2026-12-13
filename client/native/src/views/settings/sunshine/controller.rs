@@ -4,7 +4,10 @@ use super::{bundle, management, probe};
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -16,6 +19,16 @@ pub(super) struct Status {
     pub message: String,
     pub form: Option<Arc<Mutex<management::Form>>>,
     pub report: Option<Arc<probe::Report>>,
+    pub pairing: Option<Arc<AtomicBool>>,
+}
+
+impl Status {
+    fn stop_pairing(&mut self) {
+        if let Some(alive) = self.pairing.take() {
+            alive.store(false, Ordering::Release);
+            super::pairing::stop_sharing();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -126,6 +139,9 @@ impl Controller {
     pub(super) fn set(&self, enabled: bool) {
         let mut status = self.status.lock().unwrap();
         if !status.busy && self.commands.send(enabled).is_ok() {
+            if !enabled {
+                status.stop_pairing();
+            }
             status.busy = true;
             status.message = if enabled {
                 "正在检查并启动…"
@@ -149,6 +165,7 @@ fn run(rx: mpsc::Receiver<bool>, shared: &Mutex<Status>) -> io::Result<()> {
     let directory = bundle::directory()?;
     let path = preference(&directory)?;
     let mut engine = None;
+    let mut safe_pairing_logs = false;
     let mut status = Status::default();
     let mut command = match opted_in(&path) {
         Ok(true) => {
@@ -164,6 +181,7 @@ fn run(rx: mpsc::Receiver<bool>, shared: &Mutex<Status>) -> io::Result<()> {
     loop {
         if let Some(enable) = command {
             if !enable {
+                status.stop_pairing();
                 engine = None;
                 status = Status::default();
                 if let Err(e) = remember(&path, false) {
@@ -171,6 +189,7 @@ fn run(rx: mpsc::Receiver<bool>, shared: &Mutex<Status>) -> io::Result<()> {
                     status.message = format!("进程已停止，取消下次启动失败，请重试关闭：{e}");
                 }
             } else if engine.is_none() {
+                safe_pairing_logs = management::safe_pairing_logs(&directory);
                 match start(&directory) {
                     Ok(child) => {
                         if status.enabled || remember(&path, true).is_ok() {
@@ -200,16 +219,21 @@ fn run(rx: mpsc::Receiver<bool>, shared: &Mutex<Status>) -> io::Result<()> {
                         form.lock().unwrap().clear_if_hidden();
                     }
                     if !report.responding {
+                        status.stop_pairing();
                         status.form = None;
                     } else if status.form.is_none() {
                         if let Some(port) = report.port {
                             status.form = management::Form::new(&directory, port + 1)
                                 .map(|form| Arc::new(Mutex::new(form)));
+                            if safe_pairing_logs && status.form.is_some() {
+                                status.pairing = Some(Arc::new(AtomicBool::new(true)));
+                            }
                         }
                     }
                     status.report = Some(Arc::new(report));
                 }
                 Ok(Some(code)) => {
+                    status.stop_pairing();
                     engine = None;
                     status.form = None;
                     status.report = None;
@@ -222,6 +246,7 @@ fn run(rx: mpsc::Receiver<bool>, shared: &Mutex<Status>) -> io::Result<()> {
                     };
                 }
                 Err(e) => {
+                    status.stop_pairing();
                     status.form = None;
                     status.report = None;
                     status.message = format!("无法检查进程状态：{e}");
@@ -247,6 +272,7 @@ fn run(rx: mpsc::Receiver<bool>, shared: &Mutex<Status>) -> io::Result<()> {
             Some(value)
         };
     }
+    status.stop_pairing();
     Ok(())
 }
 

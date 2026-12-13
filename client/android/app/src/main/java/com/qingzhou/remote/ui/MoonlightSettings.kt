@@ -60,20 +60,16 @@ internal fun MoonlightSettings(selectedHost: String? = null, hosts: List<String>
 
 @Composable
 internal fun MoonlightChannel(peer: String, path: String, policy: String, hosts: List<String>, handle: Long, disconnect: () -> Unit) {
+    val identity = LocalContext.current.moonlightPrefs().getString("identity", "").orEmpty()
     BackHandler(onBack = disconnect)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("桌面串流", style = MaterialTheme.typography.headlineSmall)
         Text(listOf(peer, path).filter(String::isNotBlank).joinToString(" · "))
         Text("电脑已批准串流。请保持轻舟运行。")
-        MoonlightSessionButton(handle, hosts, policy)
+        MoonlightLaunch(handle, hosts, policy, identity)
         OutlinedButton(onClick = disconnect, shape = ControlShape) { Text("断开通道") }
     }
-}
-
-@Composable
-internal fun MoonlightSessionButton(handle: Long, hosts: List<String>, policy: String) {
-    MoonlightLaunch(handle, hosts, policy, LocalContext.current.moonlightPrefs().getString("identity", "").orEmpty())
 }
 
 @Composable
@@ -87,6 +83,7 @@ private fun MoonlightLaunchContent(handle: Long, hosts: List<String>, policy: St
     var target by remember { mutableStateOf<StreamTarget?>(null) }
     var message by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    StreamQualityButton()
     if (!directAllowed(policy)) {
         Text("强制指定中继时无法使用桌面串流。")
         return
@@ -136,7 +133,7 @@ private fun MoonlightLaunchContent(handle: Long, hosts: List<String>, policy: St
     }
     target?.let {
         Text(if (it.address == BRIDGE) "已选择当前设备的串流网关" else "已选择 ${it.address}")
-        SelectedStream(it)
+        SelectedStream(it, handle)
     }
     if (message.isNotEmpty()) Text(message.streamMessage())
 }

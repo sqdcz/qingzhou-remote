@@ -30,6 +30,7 @@
 mod route_diagnostics;
 mod files;
 mod moonlight;
+mod shortcuts;
 mod signal;
 mod transport;
 mod viewer;
@@ -43,7 +44,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jintArray, jlong, jstring};
 use jni::JNIEnv;
 use qzoj_proto::directory::background::{self as directory, DirectoryRefresh};
 use qzoj_proto::*;
@@ -1433,6 +1434,20 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeKey<'l>(
 
 /// 直接输入文本（中文等 IME 场景）
 #[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeShortcutKeys(
+    env: JNIEnv,
+    _: JClass,
+    command: jint,
+) -> jintArray {
+    let keys = shortcuts::events(command);
+    let Ok(array) = env.new_int_array(keys.len() as jint) else { return std::ptr::null_mut() };
+    if env.set_int_array_region(&array, 0, &keys).is_err() {
+        return std::ptr::null_mut();
+    }
+    array.into_raw()
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeText<'l>(
     mut env: JNIEnv<'l>,
     _cls: JClass<'l>,
@@ -1468,6 +1483,41 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeControl<
         _ => {}
     }
 }
+
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeSupportsStreamPairing(
+    _env: JNIEnv, _cls: JClass, h: jlong,
+) -> jboolean {
+    viewer(h).is_some_and(|v| v.supports_stream_pairing()) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeCancelStreamPairing(
+    mut env: JNIEnv, _cls: JClass, h: jlong, token: JString,
+) {
+    let Ok(token) = env.get_string(&token).map(String::from) else { return };
+    if token.len() != 32 { return; }
+    let mut request = [0;16];
+    if hex::decode_to_slice(token, &mut request).is_ok() {
+        if let Some(v) = viewer(h) { v.cancel_stream_pairing(request); }
+    }
+}
+
+
+/// Blocking. The app calls this on its IO dispatcher while the host approves.
+#[no_mangle]
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeRequestStreamPairing(
+    mut env: JNIEnv, _cls: JClass, h: jlong,
+ ) -> jstring {
+    let result = viewer(h).ok_or_else(|| "需要已认证的会话".to_owned())
+        .and_then(|v| v.request_stream_pairing());
+    match result {
+        Ok((request,pin,certificate)) => env.new_string(format!("{}:{pin:04}:{}", hex::encode(request), hex::encode(certificate)))
+            .map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
+        Err(message) => { let _ = env.throw_new("java/io/IOException", message); std::ptr::null_mut() }
+    }
+}
+
 
 #[no_mangle]
 pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeStartSunshineStream<'l>(

@@ -110,6 +110,8 @@ private fun SettingsHome(directory: AccountDirectory, prefs: Prefs, plan: NodePl
                 ConnectionMethods(prefs, plan, activeServer, onApply)
                 RouteDiagnostics(prefs.lastPeer)
             }
+            SettingsHeading("画面")
+            OutlinedCard { StreamQualityButton() }
             SettingsHeading("账号与同步")
             ExpandableSection("账号管理", directory.account.ifBlank { "登录、上传与同步节点配置" }) {
                 AccountPanel(directory, plan, onApply)
