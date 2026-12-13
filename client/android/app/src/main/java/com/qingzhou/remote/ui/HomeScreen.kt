@@ -373,7 +373,7 @@ private fun ConnectForm(
                 onValueChange = onPwdChange,
                 label = { Text("临时密码") },
                 supportingText = if (direct) {
-                    { Text("使用电脑端当前显示的临时密码，并在电脑上批准请求。") }
+                    { Text("请输入电脑端的一次性密码或协助码。仅用固定密码时，请在电脑首页开启“本次局域网协助”。连接仍需电脑批准。") }
                 } else null,
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),

@@ -357,6 +357,32 @@ fn profile_scope_account_isolation_strict_fields_and_concurrent_revisions() {
 }
 
 #[test]
+fn client_refresh_is_bounded_and_cannot_revive_expired_or_revoked_sessions() {
+    let db = db::open(Path::new(":memory:"), false).unwrap();
+    let key = operator(&db, &["create", "alice"]).unwrap();
+    let auth = scoped_login(&db, "alice", &key, SYNC_SCOPE);
+    let at = now();
+    let age = |days: i64, remaining: i64| {
+        db.lock().unwrap().execute("UPDATE qz_read_sessions SET created_at=?1,expires=?2",
+            params![at - days * 86400, at + remaining]).unwrap();
+    };
+    let expiry = || db.lock().unwrap().query_row("SELECT expires FROM qz_read_sessions", [], |r| r.get::<_, i64>(0)).unwrap();
+    let refresh = || call(&db, "GET", "/account/devices", &auth, Value::Null).0;
+    age(2, 600);
+    assert_eq!(refresh(), 200);
+    assert!(expiry() >= at + CLIENT_IDLE);
+    age(88, 600);
+    assert_eq!(refresh(), 200);
+    assert_eq!(expiry(), at + 2 * 86400);
+    age(89, -1);
+    assert_eq!(refresh(), 401);
+    assert_eq!(expiry(), at - 1);
+    age(5, 600);
+    assert_eq!(call(&db, "POST", "/account/logout", &auth, json!({})).0, 200);
+    assert_eq!(refresh(), 401);
+}
+
+#[test]
 fn session_list_ids_are_public_only_to_the_owner_and_revoke_is_immediate() {
     let db = db::open(Path::new(":memory:"), false).unwrap();
     let alice = operator(&db, &["create", "alice"]).unwrap();
@@ -373,7 +399,7 @@ fn session_list_ids_are_public_only_to_the_owner_and_revoke_is_immediate() {
         assert_eq!(session["id"].as_str().unwrap().len(), 32);
         assert_eq!(
             session["expires_at"].as_i64().unwrap() - session["created_at"].as_i64().unwrap(),
-            SESSION_LIFETIME
+            CLIENT_IDLE
         );
     }
     let id = sessions.iter().find(|v| v["current"] == false).unwrap()["id"].clone();

@@ -591,7 +591,7 @@ pub fn try_direct_with_codecs(
     direct_with_failure(candidates, session, pwd, viewer_name, codecs).ok()
 }
 
-pub(crate) enum DirectFailure { Unreachable, Authentication }
+pub(crate) enum DirectFailure { Unreachable, Authentication, TemporaryDisabled }
 
 pub(crate) fn direct_with_failure(
     candidates: &[String],
@@ -611,9 +611,12 @@ pub(crate) fn direct_with_failure(
         let mut conn = Conn::adopt(stream, path);
         match handshake_viewer_with_codecs(&mut conn, session, pwd, viewer_name, codecs, Duration::from_millis(1500)) {
             Ok((w, h, codec)) => return Ok((conn, (w, h), codec, started)),
-            Err(_) => {
-                failure = DirectFailure::Authentication;
+            Err(reason) => {
                 conn.close();
+                if reason == qzoj_proto::lan_auth::LAN_TEMPORARY_DISABLED {
+                    return Err(DirectFailure::TemporaryDisabled);
+                }
+                failure = DirectFailure::Authentication;
             }
         }
     }

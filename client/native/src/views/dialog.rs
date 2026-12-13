@@ -29,7 +29,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
         };
         ui.label(RichText::new(target).color(pal.text_secondary));
         if direct {
-            ui.label("对方需启用一次性密码或协助短码，并在本机批准连接。");
+            ui.label("请使用一次性密码或协助码。若对方仅用固定密码，请对方在首页开启“本次局域网协助”并批准连接。");
         } else {
             ui.label("旧信令以明文传输连接密码。固定密码仅适合由双方信任的私有节点及网络，其他情况请用一次性密码或协助短码。");
         }

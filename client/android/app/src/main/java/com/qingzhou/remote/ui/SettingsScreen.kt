@@ -140,11 +140,7 @@ private fun AboutScreen(onBack: () -> Unit) {
         OutlinedCard {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("当前版本 $version" + if (debug) " · 调试版" else "", style = MaterialTheme.typography.bodyMedium)
-                Button(
-                    shape = ControlShape,
-                    onClick = { openPage(context, WEBSITE + "?installed=" + Uri.encode(version) + "#updates") },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("检查软件更新") }
+                AndroidUpdateSection(version)
                 OutlinedButton(shape = ControlShape, onClick = { openPage(context, WEBSITE) }, modifier = Modifier.fillMaxWidth()) {
                     Text("访问官网")
                 }
@@ -290,7 +286,7 @@ private fun NodeEditor(plan: NodePlan, activeServer: String, onApply: (NodePlan)
     } }
     OutlinedTextField(value = address, onValueChange = { address = it }, label = { Text("可信轻舟服务器 · 主机:端口") },
         singleLine = true, isError = address.isNotBlank() && endpoint == null, modifier = Modifier.fillMaxWidth())
-    Button(enabled = canSelectMore && endpoint != null && plan.nodes.none { it.address.equals(endpoint, ignoreCase = true) }, onClick = {
+    Button(shape = ControlShape, enabled = canSelectMore && endpoint != null && plan.nodes.none { it.address.equals(endpoint, ignoreCase = true) }, onClick = {
         endpoint?.let { onApply(plan.copy(nodes = plan.nodes + ServerNode(it, true))); address = "" }
     }) { Text("添加并勾选节点") }
     if (plan.selected.isNotEmpty()) {
@@ -298,7 +294,7 @@ private fun NodeEditor(plan: NodePlan, activeServer: String, onApply: (NodePlan)
         val relayEndpoint = serverEndpoint(relay, requirePort = true)
         OutlinedTextField(value = relay, onValueChange = { relay = it }, label = { Text("中继地址 · 主机:端口") },
             singleLine = true, modifier = Modifier.fillMaxWidth())
-        Button(enabled = plan.relays.size < 32 && relayEndpoint != null && relayEndpoint !in plan.relays, onClick = {
+        Button(shape = ControlShape, enabled = plan.relays.size < 32 && relayEndpoint != null && relayEndpoint !in plan.relays, onClick = {
             relayEndpoint?.let { onApply(plan.copy(relays = plan.relays + it)); relay = "" }
         }) { Text("添加中继") }
         Text("线路选择", style = MaterialTheme.typography.titleSmall)
@@ -330,7 +326,7 @@ private fun TailnetPanel(prefs: Prefs, plan: NodePlan) {
     plan.nodes.filter { it.address != Prefs.OFFICIAL_SERVER }.forEach { node ->
         TextButton(onClick = { address = node.address }) { Text(node.address) }
     }
-    Button(enabled = endpoint != null, onClick = {
+    Button(shape = ControlShape, enabled = endpoint != null, onClick = {
         if (launchOfficial(context, "com.tailscale.ipn", "Tailscale")) prefs.pendingTailnet = endpoint
     }) { Text("打开 Tailscale 并在返回后连接") }
     OutlinedButton(shape = ControlShape, onClick = { launchOfficial(context, "com.tailscale.ipn", "Tailscale") }) { Text("管理 Tailscale 登录和 VPN") }
@@ -344,7 +340,7 @@ private fun RustDeskPanel() {
     OutlinedTextField(value = peer, onValueChange = { value ->
         if (value.length <= 24 && value.all { it in '0'..'9' || it == ' ' }) peer = value
     }, label = { Text("RustDesk 数字设备 ID（可选）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-    Button(onClick = {
+    Button(shape = ControlShape, onClick = {
         val id = peer.replace(" ", "")
         if (id.isEmpty()) launchOfficial(context, "com.carriez.flutter_hbb", "RustDesk")
         else runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("rustdesk://" + id)).setPackage("com.carriez.flutter_hbb")) }

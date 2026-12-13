@@ -17,6 +17,7 @@ const MAX_RECTS: usize = 4;
 #[path = "adaptive_video.rs"]
 mod adaptive_video;
 use adaptive_video::AdaptiveVideo;
+pub(super) use adaptive_video::CapturePacer;
 
 pub struct Encoder {
     adaptive: Option<AdaptiveVideo>,

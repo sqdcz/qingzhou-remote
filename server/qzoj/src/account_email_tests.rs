@@ -253,7 +253,7 @@ fn direct_email_login_reuses_verified_owner_and_isolates_profiles() {
     assert_eq!(results[1], error(400, "invalid_email_code"));
     assert_eq!(alice_token["scope"], SYNC_SCOPE);
     assert_eq!(alice_token["token_type"], "Bearer");
-    assert_eq!(alice_token["expires_in"], crate::account::SESSION_LIFETIME);
+    assert_eq!(alice_token["expires_in"], crate::account::CLIENT_IDLE);
     assert_eq!(alice_token["account"], device_session["account"]);
     let bob_token = verify_login(&db, &login_verification(&bob)).unwrap().1;
     assert_ne!(bob_token["account"], alice_token["account"]);

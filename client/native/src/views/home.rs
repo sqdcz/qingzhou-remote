@@ -149,7 +149,7 @@ fn identity_card(ui: &mut Ui, st: &mut State) {
             local_id(ui, st);
             if st.allows_fixed_password() {
                 ui.label("仅自定义密码。请通过双方信任的私有信令节点使用设备 ID 连接。");
-                ui.label("当前模式下，局域网地址直连不可用。");
+                super::settings::lan_assist(ui, st);
             } else {
                 ui.label("请在设置中选择可用的接入密码模式。");
             }

@@ -199,12 +199,7 @@ pub struct Core {
     direct_rx: Option<Receiver<DirectResult>>,
     /// 当前直连是否来自局域网手动/发现连接（失败时不走中继）
     lan_mode: bool,
-    /// 直连前先等一会儿 DataPortAck：被控端会告诉我们它在内网的真实端口
-    direct_wait_until: Option<Instant>,
-    /// 对端回的直连地址（"ip:port"，空串表示它不接受直连）
-    peer_data_addr: Option<String>,
-    /// 直连等待期间暂存的候选地址
-    pending_cands: Vec<String>,
+    direct_plan: Option<qzoj_proto::endpoint::DirectPlan>,
     deadline: Option<Instant>,
 
     events: VecDeque<(bool, String)>,
@@ -261,9 +256,7 @@ impl Core {
             session: 0,
             direct_rx: None,
             lan_mode: false,
-            direct_wait_until: None,
-            peer_data_addr: None,
-            pending_cands: Vec::new(),
+            direct_plan: None,
             deadline: None,
             events: VecDeque::new(),
             sink,
@@ -519,13 +512,17 @@ impl Core {
             self.ev("failed", &format!("\"reason\":{}", jstr("直连地址须填写主机名或 IP 及端口")));
             return;
         }
+        let Some(code) = qzoj_proto::lan_auth::lan_code(pwd) else {
+            self.fail("局域网直连仅支持一次性密码或协助码。请让对方在首页开启本次局域网协助。");
+            return;
+        };
         self.session = new_session_id();
         self.peer_id = addr.clone();
         self.peer_name = addr.clone();
-        self.pwd = pwd.to_string();
+        self.pwd = code;
         self.phase = Phase::Direct;
         self.lan_mode = true;
-        self.direct_wait_until = None;
+        self.direct_plan = None;
         self.deadline = Some(Instant::now() + Duration::from_secs(10));
         self.ev("connecting", &format!("\"stage\":{}", jstr("正在通过局域网直连")));
 
@@ -541,6 +538,7 @@ impl Core {
                 let res = match transport::direct_with_failure(&addresses, sid, &pwd, &me, codec_pref()) {
                     Ok((conn, _, codec, _)) => DirectResult::Ok(conn, codec),
                     Err(transport::DirectFailure::Unreachable) => DirectResult::Fail("局域网地址不可达，请检查地址和防火墙".into()),
+                    Err(transport::DirectFailure::TemporaryDisabled) => DirectResult::Fail(qzoj_proto::lan_auth::ENABLE_HINT.into()),
                     Err(transport::DirectFailure::Authentication) => DirectResult::Fail("局域网认证未完成，请核对临时连接码并确认目标正在运行轻舟".into()),
                 };
                 let _ = tx.send(res);
@@ -592,12 +590,9 @@ impl Core {
         }
 
         self.phase = Phase::Direct;
-        self.peer_data_addr = None;
         self.direct_rx = None;
-        // 给对端 400ms 回话。等不到也不卡住，用信令给的候选照样试
-        self.direct_wait_until = Some(Instant::now() + Duration::from_millis(400));
+        self.direct_plan = Some(qzoj_proto::endpoint::DirectPlan::new(cands));
         self.deadline = Some(Instant::now() + Duration::from_secs(18));
-        self.pending_cands = cands;
         self.ev("connecting", &format!("\"stage\":{}", jstr("正在建立直连")));
     }
 
@@ -742,13 +737,11 @@ impl Core {
         self.session = 0;
         self.relay_rx = None;
         self.resume_used = false;
-        self.peer_data_addr = None;
         self.pwd.clear();
         self.phase = Phase::Idle;
         self.deadline = None;
         self.direct_rx = None;
-        self.direct_wait_until = None;
-        self.pending_cands.clear();
+        self.direct_plan = None;
         if let Some(v) = self.viewer.take() {
             v.outbox().try_send_bye();
             v.stop();
@@ -857,10 +850,7 @@ impl Core {
                     }
                 }
                 SignalEvent::DataPortAck(a) => {
-                    // 空串 = 对方不在监听（比如手机版被控端），不能当候选
-                    if self.phase == Phase::Direct && self.direct_wait_until.is_some() && !a.addr.trim().is_empty() {
-                        self.peer_data_addr = Some(a.addr);
-                    }
+                    if let Some(plan) = &mut self.direct_plan { plan.reply(a.addr); }
                 }
                 SignalEvent::AnswerBack(ab) => self.on_answer_back(ab),
                 SignalEvent::RelayGrant(g) => self.on_relay_grant(g),
@@ -956,30 +946,13 @@ impl Core {
             }
         }
 
-        // 3) 直连：先等 400ms 收集对端报的地址，再开线程试
+        // 3) 每次只认证一批，公网失败时仍可使用等待期间收到的内网地址。
         if self.phase == Phase::Direct {
-            // 3.1 起步：等待窗口到点了就真正开始
             if self.direct_rx.is_none() {
-                let ready = self.direct_wait_until.map(|t| Instant::now() >= t).unwrap_or(true);
-                if ready {
-                    self.direct_wait_until = None;
-                    let mut cands: Vec<String> = Vec::new();
-                    if let Some(a) = self.peer_data_addr.take() {
-                        // 对方回的可能是一串：内网地址在前，公网地址在后（逗号分隔）
-                        for one in a.split(',') {
-                            let one = one.trim();
-                            if !one.is_empty() {
-                                cands.push(one.to_string());
-                            }
-                        }
-                    }
-                    cands.extend(self.pending_cands.iter().cloned());
-                    // 去重：同一个地址试两次纯属浪费
-                    let mut seen = std::collections::HashSet::new();
-                    cands.retain(|c| seen.insert(c.clone()));
-                    // 内网地址优先：同网段第一个就命中，省掉两次 1.2 秒的失败拨号
-                    cands.sort_by_key(|c| if transport::is_private(c) { 0 } else { 1 });
-
+                if let Some(batch) = self.direct_plan.as_mut().and_then(|plan| plan.poll()) {
+                    info(&batch.diagnostic);
+                    if batch.finished { self.direct_plan = None; }
+                    let cands = batch.candidates;
                     let (tx, rx) = mpsc::channel();
                     self.direct_rx = Some(rx);
                     let sid = self.session;
@@ -1009,7 +982,11 @@ impl Core {
             if let Some(r) = got {
                 self.direct_rx = None;
                 match r {
-                    DirectResult::Ok(conn, codec) => self.open_viewer(conn, true, codec),
+                    DirectResult::Ok(conn, codec) => {
+                        self.direct_plan = None;
+                        self.open_viewer(conn, true, codec);
+                    }
+                    DirectResult::Fail(_) if self.direct_plan.is_some() => {}
                     DirectResult::Fail(e) => {
                         if self.lan_mode {
                             self.diagnostics.stage = if e.starts_with("局域网地址不可达") { "局域网拨号" } else { "局域网握手" };

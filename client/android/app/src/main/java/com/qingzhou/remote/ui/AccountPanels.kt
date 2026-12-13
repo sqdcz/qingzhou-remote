@@ -49,7 +49,10 @@ internal fun DirectoryEffects(directory: AccountDirectory) {
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(lifecycle, directory.token) {
         if (directory.token.isNotEmpty()) lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
-            directory.perform { directory.refresh() }
+            while (true) {
+                directory.perform { directory.refresh() }
+                kotlinx.coroutines.delay(6L * 60 * 60 * 1000)
+            }
         }
     }
 

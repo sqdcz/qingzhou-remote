@@ -47,7 +47,7 @@ pub fn resolve_direct(input: &str) -> Vec<String> {
 }
 
 /// Limits the work spawned for lists received over signaling or supplied by DNS.
-const MAX_DIRECT_CANDIDATES: usize = 8;
+pub const MAX_DIRECT_CANDIDATES: usize = 8;
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
 
 /// Tag a data-address advertisement when its listener can hold idle race sockets.
@@ -87,6 +87,69 @@ pub fn direct_network(ip: IpAddr) -> DirectNetwork {
             }
         }
     }
+}
+
+/// Keep accepting the host reply for one TCP timeout after the public head start.
+/// Poll only when no authentication is in flight. A final empty batch means relay.
+pub struct DirectPlan {
+    started: Instant,
+    public: Vec<String>,
+    attempted: HashSet<SocketAddr>,
+    reply: Option<String>,
+}
+
+impl DirectPlan {
+    const HEAD_START: Duration = Duration::from_millis(400);
+
+    pub fn new(public: Vec<String>) -> Self {
+        Self { started: Instant::now(), public, attempted: HashSet::new(), reply: None }
+    }
+
+    pub fn reply(&mut self, addresses: String) {
+        if self.reply.is_none() && self.started.elapsed() <= Self::HEAD_START + DIRECT_CONNECT_TIMEOUT {
+            self.reply = Some(addresses);
+        }
+    }
+
+    pub fn poll(&mut self) -> Option<DirectBatch> {
+        self.poll_at(self.started.elapsed())
+    }
+
+    fn poll_at(&mut self, elapsed: Duration) -> Option<DirectBatch> {
+        let replied = self.reply.is_some();
+        let expired = elapsed >= Self::HEAD_START + DIRECT_CONNECT_TIMEOUT;
+        if !replied && !expired && (elapsed < Self::HEAD_START || self.public.is_empty()) {
+            return None;
+        }
+        let late = !self.attempted.is_empty();
+        let reply = self.reply.take().unwrap_or_default();
+        let mut parallel = false;
+        let mut addresses = Vec::new();
+        let public = std::mem::take(&mut self.public);
+        for entry in reply.split(',').chain(public.iter().map(String::as_str)) {
+            let entry = entry.trim();
+            if entry == PARALLEL_DIRECT { parallel = true; continue; }
+            let Ok(addr) = entry.parse::<SocketAddr>() else { continue };
+            if addr.port() != 0 && self.attempted.len() < MAX_DIRECT_CANDIDATES && self.attempted.insert(addr) {
+                addresses.push(addr);
+            }
+        }
+        addresses.sort_by_key(|addr| direct_network(addr.ip()) != DirectNetwork::Lan);
+        let count = addresses.len();
+        let finished = replied || expired || self.attempted.len() == MAX_DIRECT_CANDIDATES;
+        if count == 0 && !finished { return None; }
+        let mut candidates: Vec<_> = addresses.iter().map(ToString::to_string).collect();
+        if parallel && count > 1 { candidates.push(PARALLEL_DIRECT.to_owned()); }
+        let stage = if late { "补试" } else if replied { "收到应答" } else { "等待超时" };
+        let diagnostic = format!("TCP 直连{stage}，耗时 {} ms，新增 {count}，累计 {}", elapsed.as_millis(), self.attempted.len());
+        Some(DirectBatch { candidates, finished, diagnostic })
+    }
+}
+
+pub struct DirectBatch {
+    pub candidates: Vec<String>,
+    pub finished: bool,
+    pub diagnostic: String,
 }
 
 /// Deliver successful TCP connections in completion order. The caller authenticates
@@ -236,6 +299,47 @@ mod tests {
         assert_eq!(legacy.version, hello.version);
         assert!(crate::hello_supports_relay_probe(&legacy, payload));
         assert!(!crate::hello_supports_relay_probe(&legacy, &crate::serialize(&legacy)));
+    }
+
+    #[test]
+    fn direct_plan_fast_reply_preserves_lan_priority_and_parallel_capability() {
+        let mut plan = DirectPlan::new(vec!["203.0.113.1:21118".into()]);
+        plan.reply(format!("bad,192.168.0.5:21118,192.168.0.5:21118,{PARALLEL_DIRECT}"));
+        let batch = plan.poll_at(Duration::ZERO).unwrap();
+        assert_eq!(batch.candidates, ["192.168.0.5:21118", "203.0.113.1:21118", PARALLEL_DIRECT]);
+        assert!(batch.finished);
+        assert!(!batch.diagnostic.contains("192.168"));
+    }
+
+    #[test]
+    fn direct_plan_late_reply_survives_slow_public_attempt() {
+        let public = "203.0.113.8:21118";
+        let mut plan = DirectPlan::new(vec![public.into()]);
+        assert!(plan.poll_at(Duration::from_millis(399)).is_none());
+        let first = plan.poll_at(Duration::from_millis(400)).unwrap();
+        assert_eq!(first.candidates, [public]);
+        assert!(!first.finished);
+        assert!(plan.poll_at(Duration::from_millis(600)).is_none());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let lan = listener.local_addr().unwrap().to_string();
+        plan.reply(format!("{public},{lan}"));
+        let retry = plan.poll_at(Duration::from_secs(2)).unwrap();
+        assert!(retry.finished);
+        assert_eq!(retry.candidates, [lan]);
+        let (stream, _) = direct_connections(&retry.candidates).next().unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
+    }
+
+    #[test]
+    fn direct_plan_bounds_wait_and_total_candidates() {
+        let mut empty = DirectPlan::new(vec![]);
+        assert!(empty.poll_at(Duration::from_millis(1599)).is_none());
+        let timeout = empty.poll_at(Duration::from_millis(1600)).unwrap();
+        assert!(timeout.finished && timeout.candidates.is_empty());
+        let mut plan = DirectPlan::new(vec!["203.0.113.1:21118".into()]);
+        assert!(!plan.poll_at(Duration::from_millis(500)).unwrap().finished);
+        plan.reply((1..=12).map(|n| format!("192.168.1.{n}:21118")).collect::<Vec<_>>().join(","));
+        assert_eq!(plan.poll().unwrap().candidates.len(), MAX_DIRECT_CANDIDATES - 1);
     }
 
     #[test]

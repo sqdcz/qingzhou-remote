@@ -18,6 +18,12 @@ const READ_SCOPE: &str = "devices:read";
 const SITE_SCOPE: &str = "devices:read account:name";
 const SYNC_SCOPE: &str = "devices:read profiles:sync";
 const SESSION_LIFETIME: i64 = 86_400;
+const CLIENT_IDLE: i64 = 30 * SESSION_LIFETIME;
+const CLIENT_MAX: i64 = 90 * SESSION_LIFETIME;
+
+fn lifetime(scope: &str) -> i64 {
+    if scope == SYNC_SCOPE { CLIENT_IDLE } else { SESSION_LIFETIME }
+}
 const MAX_ACTIVE_SESSIONS: i64 = 32;
 
 pub(crate) fn body_limit(path: &str) -> usize {
@@ -298,12 +304,12 @@ fn issue_session(
     let id = random::<16>().map_err(internal)?;
     tx.execute(
         "INSERT INTO qz_read_sessions(secret,owner,expires,id,created_at,scope) VALUES(?1,?2,?3,?4,?5,?6)",
-        params![digest(&token), owner, ts + SESSION_LIFETIME, id, ts, scope],
+        params![digest(&token), owner, ts + lifetime(scope), id, ts, scope],
     )
     .map_err(internal)?;
     Ok((
         200,
-        json!({"account":owner,"access_token":token,"expires_in":SESSION_LIFETIME,"scope":scope,"token_type":"Bearer"}),
+        json!({"account":owner,"access_token":token,"expires_in":lifetime(scope),"scope":scope,"token_type":"Bearer"}),
     ))
 }
 
@@ -437,8 +443,19 @@ pub(crate) fn route(
                 Ok((200, json!({"display_name":name})))
             }
             ("GET", "/account/devices") => {
-                let owner = authenticated(&conn, auth)?.owner;
+                let session = authenticated(&conn, auth)?;
+                let owner = session.owner;
                 let devices = owned_devices(&conn, &owner).map_err(internal)?;
+                // A client reads its directory on login, resume and refresh. Renew at most daily.
+                // Never extend a revoked or already expired grant, or a browser session.
+                if session.scope == SYNC_SCOPE {
+                    conn.execute(
+                        "UPDATE qz_read_sessions SET expires=min(?1,created_at+?2)
+                         WHERE id=?3 AND owner=?4 AND expires>?5 AND scope=?6
+                         AND expires<=?1-86400 AND expires<created_at+?2",
+                        params![ts + CLIENT_IDLE, CLIENT_MAX, session.id, owner, ts, SYNC_SCOPE],
+                    ).map_err(internal)?;
+                }
                 Ok((200, json!({"account":owner,"devices":devices})))
             }
             ("GET", "/account/sessions") => {

@@ -177,6 +177,7 @@ pub struct State {
     pub fixed_pwd: String,
     /// 是否已经设置过固定密码（从 store 读取）
     pub fixed_pwd_set: bool,
+    pub(crate) lan_pass: Option<crate::net_task::LanPass>,
     pub(crate) password_mode: std::io::Result<Option<crate::store::PasswordMode>>,
     /// 设置页是否正在编辑固定密码
     pub editing_fixed_pwd: bool,
@@ -366,6 +367,7 @@ impl State {
         }
         let had_temporary = self.allows_temporary_password();
         crate::store::save_password_mode(mode)?;
+        self.lan_pass = None;
         self.password_mode = Ok(Some(mode));
         if had_temporary != mode.allows_temporary() {
             crate::net_task::rotate_temporary(self);
@@ -456,6 +458,7 @@ impl Default for State {
             pwd_visible: true,
             fixed_pwd: String::new(),
             fixed_pwd_set: crate::store::has_fixed_pwd(),
+            lan_pass: None,
             password_mode: crate::store::load_password_mode(),
             editing_fixed_pwd: false,
             pwd_new: String::new(),
@@ -1358,6 +1361,23 @@ fn apply_system_theme(ctx: &egui::Context, t: Theme) {
     v.extreme_bg_color = p.bg_subtle;
     v.faint_bg_color = p.bg_subtle;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    // Keep stock egui fields and buttons consistent with custom controls.
+    for (visual, fill, border) in [
+        (&mut v.widgets.inactive, p.card, p.border_strong),
+        (&mut v.widgets.hovered, p.bg_hover, p.brand),
+        (&mut v.widgets.active, p.brand_subtle, p.brand),
+        (&mut v.widgets.open, p.bg_active, p.brand),
+    ] {
+        visual.corner_radius = CornerRadius::same(crate::theme::CONTROL_RADIUS);
+        visual.bg_fill = fill;
+        visual.weak_bg_fill = fill;
+        visual.bg_stroke = Stroke::new(crate::theme::OUTLINE_WIDTH, border);
+        visual.fg_stroke.color = p.text;
+        visual.expansion = 0.0;
+    }
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(crate::theme::CONTROL_RADIUS);
+    v.selection.bg_fill = p.brand_subtle;
+    v.selection.stroke.color = p.brand_text;
     v.override_text_color = Some(p.text);
     ctx.set_visuals(v);
 

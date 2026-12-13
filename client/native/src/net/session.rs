@@ -52,6 +52,7 @@ const INPUT_QUEUE_LIMIT: usize = 256;
 struct InputQueue {
     pending: Mutex<VecDeque<(Instant, InputKind)>>,
     ready: Condvar,
+    injected: AtomicBool,
 }
 
 fn pointer_move(event: &InputKind) -> bool {
@@ -63,7 +64,8 @@ impl InputQueue {
         let mut pending = self.pending.lock().unwrap();
         if pointer_move(&event) {
             // Collapse stale motion without crossing a click or key boundary.
-            if let Some((_, last)) = pending.back_mut().filter(|(_, e)| pointer_move(e)) {
+            if let Some((queued_at, last)) = pending.back_mut().filter(|(_, e)| pointer_move(e)) {
+                *queued_at = Instant::now();
                 *last = event;
                 return true;
             }
@@ -98,13 +100,54 @@ fn run_input_injector(
     while let Some((_, input)) = inputs.pop(stop) {
         if stop.load(Ordering::Acquire) { break; }
         match injector.inject(&input) {
-            Ok(()) => reported = false,
+            Ok(()) => {
+                inputs.injected.store(true, Ordering::Release);
+                reported = false;
+            }
             Err(e) if !reported => {
                 report_error(e);
                 reported = true;
             }
             Err(_) => {}
         }
+    }
+}
+
+/// Optional local stage timings. No clock synchronization or payload logging.
+struct VideoTimings {
+    since: Instant,
+    stages: &'static str,
+    count: u64,
+    total: [u128; 3],
+    peak: [u128; 3],
+    blocked: Duration,
+}
+
+impl VideoTimings {
+    fn enabled(stages: &'static str) -> Option<Self> {
+        (std::env::var("QZ_VIDEO_TIMINGS").as_deref() == Ok("1")).then(|| Self {
+            since: Instant::now(), stages, count: 0, total: [0; 3], peak: [0; 3], blocked: Duration::ZERO,
+        })
+    }
+
+    fn record(&mut self, durations: [Duration; 3]) {
+        self.count += 1;
+        for (i, duration) in durations.iter().enumerate() {
+            let us = duration.as_micros();
+            self.total[i] += us;
+            self.peak[i] = self.peak[i].max(us);
+        }
+        if self.since.elapsed() < Duration::from_secs(5) { return; }
+        crate::app::log_line(&format!(
+            "video stages={} samples={} mean_us={:?} max_us={:?} blocked_total_ms={}",
+            self.stages, self.count, self.total.map(|us| us / u128::from(self.count)),
+            self.peak, self.blocked.as_millis(),
+        ));
+        self.since = Instant::now();
+        self.count = 0;
+        self.total = [0; 3];
+        self.peak = [0; 3];
+        self.blocked = Duration::ZERO;
     }
 }
 
@@ -190,6 +233,7 @@ impl Host {
         let out = conn.outbox();
         let (other_tx, other_rx) = mpsc::channel();
         let peer_closed = Arc::new(AtomicBool::new(false));
+        let activity = inputs.clone();
         {
             let recv_stop = stop.clone();
             let geometry = geometry.clone();
@@ -228,6 +272,8 @@ impl Host {
                     let mut sec: Option<qzoj_proto::SecondaryArea> = None;
                     let mut force_key = true;
                     let mut next = Instant::now();
+                    let mut pacer = super::codec::CapturePacer::new(next);
+                    let mut timings = VideoTimings::enabled("capture_crop/encode/enqueue");
                     let mut recv_files = crate::file_transfer::Receiver::new(crate::file_transfer::progress_map());
 
                     while !stop.load(Ordering::Relaxed) {
@@ -270,15 +316,25 @@ impl Host {
                         let frame_gap = Duration::from_millis((1000 / enc.fps.max(10) as u64).max(1));
                         let now = Instant::now();
                         if force_key && !was_key_requested { next = now; }
-                        if now < next {
-                            thread::sleep((next - now).min(Duration::from_millis(8)));
+                        if force_key || activity.injected.swap(false, Ordering::AcqRel) {
+                            pacer.activate(now);
+                        }
+                        let deadline = pacer.deadline(next);
+                        if now < deadline {
+                            thread::sleep((deadline - now).min(Duration::from_millis(8)));
+                            continue;
+                        }
+                        // Check capacity before capture, never discard an encoded reference.
+                        let blocked = out.capture_backpressured();
+                        if pacer.sample_due(now, frame_gap) {
+                            force_key |= enc.observe_backpressure(blocked, now);
+                        }
+                        if blocked {
+                            thread::sleep(Duration::from_millis(4));
+                            if let Some(t) = &mut timings { t.blocked += now.elapsed(); }
                             continue;
                         }
                         next = now + frame_gap;
-                        // Skip before capture so codec references always match what was sent.
-                        let blocked = out.capture_backpressured();
-                        force_key |= enc.observe_backpressure(blocked, now);
-                        if blocked { continue; }
 
                         let (frame, origin) = match cap.grab() {
                             Ok(f) => match sec {
@@ -297,7 +353,10 @@ impl Host {
                         };
                         // 一帧可能要发多个矩形（多脏区），逐块发出去
                         let source = (frame.width, frame.height);
+                        let captured = timings.as_ref().map(|_| Instant::now());
                         let parts = enc.encode(frame, force_key);
+                        let encoded = captured.map(|_| Instant::now());
+                        pacer.after_frame(now, !parts.is_empty() || force_key);
                         if let Some((_, kbps)) = enc.custom {
                             // A forced IDR or JPEG refresh can exceed one frame's allocation.
                             // Charge its actual bytes before sampling the next desktop update.
@@ -321,6 +380,9 @@ impl Host {
                         if send_failed { break; }
                         *geometry.lock().unwrap() = new_geometry;
                         if let Some(mut current) = geometry_change { *current = new_geometry; }
+                        if let (Some(t), Some(a), Some(b)) = (&mut timings, captured, encoded) {
+                            t.record([a - now, b - a, b.elapsed()]);
+                        }
                         if cursor_pending && sent_refresh {
                             cursor_pending = false;
                             if let Err(e) = cursor::start_feedback(cursor_geometry.clone(), out.clone(), stop.clone()) {
@@ -919,6 +981,7 @@ impl Viewer {
                 .spawn(move || {
                     let mut got = 0u32;
                     let mut tiled_refresh = false;
+                    let mut timings = VideoTimings::enabled("decode/canvas_lock/canvas_write");
                     let mut last_stat = Instant::now();
                     // 解码器（特别是 H.264）必须一直活着：帧间参考靠它保存上一帧
                     let mut dec = super::videodec::Decoder::new(codec);
@@ -938,9 +1001,12 @@ impl Viewer {
                                     || vf.x.checked_add(vf.w).map_or(true, |r| r > vf.screen_w)
                                     || vf.y.checked_add(vf.h).map_or(true, |b| b > vf.screen_h) { continue; }
                                 // H.264 需要连续喂，解码器要在循环外持住
+                                let started = timings.as_ref().map(|_| Instant::now());
                                 let Ok(Some(img)) = dec.decode(&vf.data) else { continue };
                                 if img.width < vf.w || img.width > vf.w + 1 || img.height < vf.h || img.height > vf.h + 1 { continue; }
+                                let decoded = started.map(|_| Instant::now());
                                 let mut c = canvas.lock().unwrap();
+                                let locked = started.map(|_| Instant::now());
                                 if vf.x == 0 && vf.y == 0 && (img.width, img.height) == (vf.screen_w, vf.screen_h) {
                                     c.width = img.width;
                                     c.height = img.height;
@@ -964,6 +1030,10 @@ impl Viewer {
                                 c.version = c.version.wrapping_add(1);
                                 c.at = Instant::now();
                                 c.frames += 1;
+                                drop(c);
+                                if let (Some(t), Some(a), Some(b), Some(d)) = (&mut timings, started, decoded, locked) {
+                                    t.record([b - a, d - b, d.elapsed()]);
+                                }
                                 got += 1;
                             }
                             Some((Kind::Bye, _)) => {
@@ -1534,6 +1604,68 @@ mod session_e2e_tests {
     }
 
     include!("session/sunshine_tests.rs");
+
+    /// Run in release mode on a local desktop with --ignored --nocapture.
+    /// Hold the encoder result at unchanged to isolate capture and polling cost.
+    #[test]
+    #[ignore]
+    fn capture_idle_probe_benchmark() {
+        #[cfg(windows)]
+        fn process_cpu_ms() -> f64 {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetCurrentProcess() -> isize;
+                fn GetProcessTimes(process: isize, created: *mut u64, exited: *mut u64,
+                    kernel: *mut u64, user: *mut u64) -> i32;
+            }
+            let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
+            // FILETIME is two DWORDs in units of 100 ns. The process handle is borrowed.
+            unsafe {
+                assert_ne!(GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited,
+                    &mut kernel, &mut user), 0);
+            }
+            (kernel + user) as f64 / 10_000.0
+        }
+        let mut cap = platform::capturer();
+        for paced in [false, true, true, false] {
+            #[cfg(windows)]
+            let cpu = process_cpu_ms();
+            let start = Instant::now();
+            let mut pacer = super::super::codec::CapturePacer::new(start - Duration::from_secs(2));
+            let mut next = start;
+            let mut samples = Vec::new();
+            while start.elapsed() < Duration::from_secs(3) {
+                let now = Instant::now();
+                let due = pacer.deadline(next);
+                if now < due {
+                    thread::sleep((due - now).min(Duration::from_millis(8)));
+                    continue;
+                }
+                next = now + Duration::from_millis(16);
+                std::hint::black_box(cap.grab().unwrap());
+                samples.push(now.elapsed().as_micros());
+                if paced { pacer.after_frame(now, false); }
+            }
+            #[cfg(windows)]
+            eprintln!("process_cpu_ms={} wall_ms={}", process_cpu_ms() - cpu, start.elapsed().as_millis());
+            samples.sort_unstable();
+            let n = samples.len();
+            eprintln!("capture {:?} paced={paced} n={n} p50_us={} p95_us={} total_grab_us={}",
+                cap.size(), samples[n / 2], samples[n * 95 / 100], samples.iter().sum::<u128>());
+        }
+    }
+
+    #[test]
+    fn latest_pointer_move_reports_its_own_queue_time() {
+        let q = InputQueue::default();
+        let mouse = |x| InputKind::Mouse { x, y: 0, action: MouseKind::Move };
+        q.pending.lock().unwrap().push_back((Instant::now() - Duration::from_secs(1), mouse(1)));
+        let before = Instant::now();
+        assert!(q.push(mouse(2)));
+        let (when, event) = q.pop(&AtomicBool::new(false)).unwrap();
+        assert!(when >= before);
+        assert!(matches!(event, InputKind::Mouse { x: 2, .. }));
+    }
 
     struct RecordingInjector(Sender<InputKind>);
 

@@ -78,7 +78,7 @@ internal fun AccountEmailLogin(directory: AccountDirectory) {
 
     val sent = challenge
     if (sent == null) {
-        Button(enabled = !directory.busy && origin.isNotBlank() && email.isNotBlank(), onClick = {
+        Button(shape = ControlShape, enabled = !directory.busy && origin.isNotBlank() && email.isNotBlank(), onClick = {
             val base = runCatching { accountOrigin(origin) }.getOrNull()
             if (base == null) {
                 status = "请输入有效的 HTTPS 网关地址。"
@@ -104,7 +104,7 @@ internal fun AccountEmailLogin(directory: AccountDirectory) {
     } else {
         OutlinedTextField(code, { code = it }, Modifier.fillMaxWidth(), enabled = !directory.busy, singleLine = true,
             label = { Text("邮件验证码") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii))
-        Button(enabled = !directory.busy && code.isNotBlank(), onClick = {
+        Button(shape = ControlShape, enabled = !directory.busy && code.isNotBlank(), onClick = {
             scope.launch {
                 directory.perform({ status = it }) {
                     try {

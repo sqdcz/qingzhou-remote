@@ -32,6 +32,7 @@ pub mod sunshine_stream;
 
 /// 局域网设备发现（UDP 广播，不依赖信令服务器）
 pub mod lan;
+pub mod lan_auth;
 
 /// 用户输入的信令地址和手动直连地址。
 pub mod endpoint;

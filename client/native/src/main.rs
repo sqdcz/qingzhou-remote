@@ -28,6 +28,8 @@ mod tailscale;
 mod term;
 mod theme;
 mod tray;
+#[cfg(windows)]
+mod update;
 mod video_settings;
 mod views;
 mod widgets;

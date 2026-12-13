@@ -116,7 +116,12 @@ fn about(ui: &mut Ui, pal: &Palette) -> bool {
     page_head(ui, pal, "关于轻舟远程", &format!("当前版本 {}", env!("CARGO_PKG_VERSION")));
     card_ret(ui, pal, Margin::same(16), |ui| {
         ui.horizontal_wrapped(|ui| {
+            #[cfg(windows)]
+            crate::update::show(ui, pal);
+            #[cfg(not(windows))]
             link_button(ui, pal, "检查软件更新", UPDATES_URL, BtnKind::Primary, 114.0);
+            #[cfg(windows)]
+            link_button(ui, pal, "官网更新页", UPDATES_URL, BtnKind::Ghost, 104.0);
             link_button(ui, pal, "访问官网", WEBSITE, BtnKind::Ghost, 90.0);
         });
         ui.add_space(6.0);
@@ -218,6 +223,36 @@ fn sub_switch(
     }
 }
 
+pub(super) fn lan_assist(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
+    let Some(pass) = &st.lan_pass else {
+        ui.small("仅供局域网地址直连，10 分钟内可用一次，仍需本机批准。");
+        if button(ui, &pal, "开启本次局域网协助", BtnKind::Ghost, vec2(170.0, 32.0)).clicked() {
+            crate::net_task::LanPass::open(st);
+        }
+        return;
+    };
+    let seconds = pass.remaining().as_secs();
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+    let mut close = false;
+    ui.horizontal_wrapped(|ui| {
+        if let Some(code) = &pass.code {
+            ui.label(format!("局域网一次性密码 · {}:{:02}", seconds / 60, seconds % 60));
+            ui.label(egui::RichText::new(code).monospace().size(20.0).color(pal.brand_text));
+            if ui.button("复制").clicked() {
+                ui.ctx().copy_text(code.clone());
+            }
+        } else {
+            ui.label("一次性密码已使用，等待本机批准。");
+        }
+        close = ui.button("关闭本次协助").clicked();
+    });
+    if close {
+        st.lan_pass = None;
+        st.toast("本次局域网协助已关闭");
+    }
+}
+
 fn fixed_password_card(ui: &mut Ui, st: &mut State, open_editor: bool) {
     let pal = st.pal();
     let feedback_id = ui.make_persistent_id("fixed-password-feedback");
@@ -254,13 +289,16 @@ fn fixed_password_card(ui: &mut Ui, st: &mut State, open_editor: bool) {
         });
         let description = match st.password_mode() {
             Some(PasswordMode::Custom) if !st.fixed_pwd_set => "请设置固定密码或选择其他模式以恢复接入。",
-            Some(PasswordMode::Custom) => "对方可通过设备 ID 使用固定密码。当前模式下，局域网地址直连和协助码不可用。",
+            Some(PasswordMode::Custom) => "设备 ID 连接只接受固定密码。需要局域网直连时，可单独生成一次性密码。",
             Some(PasswordMode::OneTime) => "接入使用一次性密码或协助码，两者均可用于局域网地址直连。",
             Some(PasswordMode::Mixed) if !st.fixed_pwd_set => "一次性密码和协助码可用。设置固定密码后即可在此模式中使用。",
             Some(PasswordMode::Mixed) => "设备 ID 连接可使用固定密码、一次性密码或协助码。局域网地址直连仅支持临时代码。",
             None => "无法读取接入密码模式，请重新选择。",
         };
         ui.add(egui::Label::new(description).wrap());
+        if st.password_mode() == Some(PasswordMode::Custom) && st.fixed_pwd_set {
+            lan_assist(ui, st);
+        }
         ui.add(egui::Label::new(egui::RichText::new("每次接入都需要本机批准。固定密码也用于客户端解锁。旧信令以明文传输密码，固定密码仅在双方信任的私有节点和网络中使用。公开节点请用一次性密码或协助码。").small().color(pal.text_secondary)).wrap());
         ui.add_space(6.0);
 
@@ -321,6 +359,7 @@ fn pwd_editor(ui: &mut Ui, st: &mut State, pal: &Palette) -> Option<(String, boo
         if let Err(error) = crate::store::set_fixed_pwd(password) {
             return Some((format!("固定密码保存失败，请检查本地数据目录是否可写（{error}）。"), false));
         }
+        st.lan_pass = None;
         st.fixed_pwd_set = true;
         crate::store::audit("设置固定密码", "设置页");
         "固定密码已保存。"
@@ -328,6 +367,7 @@ fn pwd_editor(ui: &mut Ui, st: &mut State, pal: &Palette) -> Option<(String, boo
         if let Err(error) = crate::store::set_fixed_pwd("") {
             return Some((format!("固定密码清除失败，请检查本地数据目录是否可写（{error}）。"), false));
         }
+        st.lan_pass = None;
         st.fixed_pwd_set = false;
         st.locked = false;
         if st.lock_on {
@@ -852,7 +892,9 @@ mod layout_tests {
         assert!(find(&about, "GitHub 仓库").is_some());
         assert!(find(&about, &format!("当前版本 {}", env!("CARGO_PKG_VERSION"))).is_some());
         assert_eq!(UPDATES_URL, format!("{WEBSITE}?installed={}#updates", env!("CARGO_PKG_VERSION")));
-        for (label, url) in [("访问官网", WEBSITE), ("检查软件更新", UPDATES_URL)] {
+        assert!(find(&about, "检查软件更新").is_some());
+        let web_update = if cfg!(windows) { "官网更新页" } else { "检查软件更新" };
+        for (label, url) in [("访问官网", WEBSITE), (web_update, UPDATES_URL)] {
             let (released, next) = click(find(&about, label).unwrap());
             assert!(released.platform_output.commands.iter().any(|command| {
                 matches!(command, egui::OutputCommand::OpenUrl(open) if open.url == url)

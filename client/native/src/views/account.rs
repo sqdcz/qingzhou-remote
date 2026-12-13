@@ -51,6 +51,7 @@ pub struct AccountPanel {
     origin: String,
     restore: bool,
     signed_in: bool,
+    refresh_at: Option<std::time::Instant>,
     select_official: bool,
     list: Option<DeviceList>,
     tailscale: Option<TailscaleList>,
@@ -83,6 +84,7 @@ impl AccountPanel {
                 origin
             },
             signed_in: false,
+            refresh_at: None,
             select_official: false,
             list: None,
             tailscale: None,
@@ -204,6 +206,11 @@ impl AccountPanel {
     fn poll(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.restore) {
             self.start(ctx, Request::Restore);
+        } else if self.signed_in && self.pending.is_none()
+            && self.refresh_at.is_some_and(|due| std::time::Instant::now() >= due)
+        {
+            self.refresh_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(6 * 3600));
+            self.start(ctx, Request::Refresh);
         }
         while let Some(rx) = self.pending.as_ref() {
             match rx.try_recv() {
@@ -214,6 +221,7 @@ impl AccountPanel {
                 }
                 Ok(Event::HasToken(signed_in)) => {
                     self.signed_in = signed_in;
+                    self.refresh_at = signed_in.then(|| std::time::Instant::now() + std::time::Duration::from_secs(6 * 3600));
                     if signed_in {
                         self.email.clear();
                         self.email_challenge = None;

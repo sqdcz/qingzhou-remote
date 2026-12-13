@@ -721,17 +721,21 @@ impl Signal {
             live.get(&req.session).filter(|session| {
                 session.from == from && session.to == req.target && session.started.elapsed() < RELAY_GRANT_WINDOW
                     && !session.resumed && Arc::ptr_eq(peer, &session.peers[0])
-            }).map(|session| (session.survey.clone(), session.peers[1].clone()))
+            }).map(|session| (session.survey.clone(), session.peers[1].clone(), session.started.elapsed()))
         };
+        // This includes signaling and scheduling, not just TCP connection time.
+        if let Some((_, _, elapsed)) = &survey {
+            log::debug(&format!("会话 {} 从接受到请求中继 {} ms", req.session, elapsed.as_millis()));
+        }
         match survey {
-            Some((Some(survey), _)) if Arc::ptr_eq(peer, &survey.peers[0]) => {
+            Some((Some(survey), _, _)) if Arc::ptr_eq(peer, &survey.peers[0]) => {
                 if survey.start_routing() {
                     let signal = self.clone();
                     let from = from.to_owned();
                     tokio::spawn(async move { signal.route_relay(from, req, survey).await });
                 }
             }
-            Some((None, host_peer)) => {
+            Some((None, host_peer, _)) => {
                 let peers = self.peers.lock().unwrap();
                 if !peers.get(from).is_some_and(|p| Arc::ptr_eq(p, peer)) || !peers.get(&req.target).is_some_and(|p| Arc::ptr_eq(p, &host_peer)) { Self::reject_relay(peer, req.session); return; }
                 let token = crate::make_relay_token(&self.cfg.secret, req.session);

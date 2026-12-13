@@ -156,6 +156,58 @@ impl FirstAddr for str {
    IPv6：有公网 v6 就不用穿透
    ========================================================================== */
 
+/// GetIpAddrTable returns a DWORD count and MIB_IPADDRROW records (5 DWORDs,
+/// then two WORDs). Keep the buffer aligned, and ignore deleted/disconnected rows.
+#[cfg(windows)]
+fn interface_ipv4() -> Vec<Ipv4Addr> {
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetIpAddrTable(table: *mut u32, size: *mut u32, order: i32) -> u32;
+    }
+    let mut words = vec![0u32; 1 + 6 * 64];
+    for _ in 0..2 {
+        let mut size = (words.len() * 4) as u32;
+        // SAFETY: the API writes at most size bytes into this DWORD-aligned allocation.
+        match unsafe { GetIpAddrTable(words.as_mut_ptr(), &mut size, 0) } {
+            0 => return words[1..].chunks_exact(6).take(words[0] as usize)
+                .filter(|row| (row[5] >> 16) & (0x08 | 0x40) == 0)
+                .map(|row| Ipv4Addr::from(row[0].to_ne_bytes())).collect(),
+            122 if size <= 1024 * 1024 => words.resize((size as usize + 3) / 4, 0),
+            _ => break,
+        }
+    }
+    Vec::new()
+}
+
+pub fn add_lan_candidates(list: &mut String, port: u16) {
+    #[cfg(windows)]
+    append_private(list, port, interface_ipv4());
+    #[cfg(not(windows))]
+    let _ = (list, port);
+}
+
+#[cfg(any(windows, test))]
+fn append_private(list: &mut String, port: u16, ips: Vec<Ipv4Addr>) {
+    if port == 0 { return; }
+    let mut count = list.split(',').filter_map(|s| s.parse::<SocketAddr>().ok()).count();
+    for ip in ips.into_iter().filter(Ipv4Addr::is_private) {
+        if count >= qzoj_proto::endpoint::MAX_DIRECT_CANDIDATES { break; }
+        let address = SocketAddr::from((ip, port)).to_string();
+        if list.split(',').any(|s| s == address) { continue; }
+        if !list.is_empty() { list.push(','); }
+        list.push_str(&address);
+        count += 1;
+    }
+}
+
+#[test]
+fn multi_adapter_candidates_preserve_existing_routes_and_port() {
+    let mut list = "192.168.1.9:21118,[2001:db8::1]:21118,qz-direct-race-v1".to_owned();
+    let ips = ["127.0.0.1", "192.168.1.9", "10.0.0.3", "169.254.1.2", "203.0.113.1", "10.0.0.3"];
+    append_private(&mut list, 21118, ips.map(|ip| ip.parse().unwrap()).to_vec());
+    assert_eq!(list, "192.168.1.9:21118,[2001:db8::1]:21118,qz-direct-race-v1,10.0.0.3:21118");
+}
+
 /// 本机的全局 IPv6 地址（拿不到就 `None`）。
 ///
 /// std 没有枚举网卡的接口，这里用 UDP connect 让内核挑出口网卡——
