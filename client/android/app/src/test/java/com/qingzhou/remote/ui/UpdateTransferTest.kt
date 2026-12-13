@@ -133,7 +133,7 @@ class UpdateTransferTest {
             try {
                 val range = exchange.requestHeaders.getFirst("Range")
                 requests.add(range ?: "full")
-                val etag = ""release""
+                val etag = "\"release\""
                 when {
                     range == null || ignoreRange -> {
                         val body = if (corruptFull) corrupted(bytes) else bytes
@@ -148,7 +148,7 @@ class UpdateTransferTest {
                     else -> {
                         beforePart()
                         val (first, last) = range.removePrefix("bytes=").split("-").map(String::toInt)
-                        exchange.responseHeaders.set("ETag", if (badHeader == "ETag") ""different"" else etag)
+                        exchange.responseHeaders.set("ETag", if (badHeader == "ETag") "\"different\"" else etag)
                         val total = if (badHeader == "Content-Range") bytes.size + 1 else bytes.size
                         exchange.responseHeaders.set("Content-Range", "bytes $first-$last/$total")
                         val body = bytes.copyOfRange(first, last + 1)
