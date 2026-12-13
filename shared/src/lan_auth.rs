@@ -2,7 +2,12 @@
 
 // 保留旧版本的拒绝文案作为协议兼容标记。
 pub const LAN_TEMPORARY_DISABLED: &str = "对方已关闭临时密码，无法通过局域网地址直连";
-pub const ENABLE_HINT: &str = "请对方在首页开启“本次局域网协助”，再用新的一次性密码直连。";
+pub const ENABLE_HINT: &str = "请使用电脑首页当前的一次性密码，并确认两台设备处于同一局域网。";
+
+/// Bind a direct device proof to the actual listening socket reached by the viewer.
+pub fn device_context(addr: std::net::SocketAddr) -> String {
+    format!("lan/{}", std::net::SocketAddr::new(addr.ip().to_canonical(), addr.port()))
+}
 
 pub fn lan_code(offered: &str) -> Option<String> {
     let offered = offered.trim();
@@ -19,6 +24,14 @@ pub fn lan_code(offered: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_context_normalizes_mapped_addresses_and_binds_port() {
+        let context = |addr: &str| device_context(addr.parse().unwrap());
+        assert_eq!(context("127.0.0.1:21118"), context("[::ffff:127.0.0.1]:21118"));
+        assert_ne!(context("127.0.0.1:21118"), context("127.0.0.1:21119"));
+        assert_ne!(context("127.0.0.1:21118"), context("127.0.0.2:21118"));
+    }
 
     #[test]
     fn normalize_temporary_codes() {

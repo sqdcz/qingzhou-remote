@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const TCP: &[u16] = &[47984, 47989, 48010];
+pub const HTTP_PORT: u16 = 47989;
+const TCP: &[u16] = &[47984, HTTP_PORT, 48010];
 const UDP: &[u16] = &[47998, 47999, 48000, 48002, 48010];
 const LOOP: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const HELLO: u8 = 1;

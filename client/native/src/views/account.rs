@@ -60,6 +60,7 @@ pub struct AccountPanel {
     sessions: Option<Vec<AccountSession>>,
     notice: &'static str,
     pending: Option<mpsc::Receiver<Event>>,
+    logging_out: bool,
     email: String,
     email_challenge: Option<EmailChallenge>,
     email_code: String,
@@ -93,6 +94,7 @@ impl AccountPanel {
             sessions: None,
             notice: "",
             pending: None,
+            logging_out: false,
             email: String::new(),
             email_challenge: None,
             email_code: String::new(),
@@ -108,7 +110,7 @@ impl AccountPanel {
     }
 
     pub(crate) fn signed_identity(&self) -> Option<(String, String)> {
-        if !self.signed_in || self.pending.is_some() { return None; }
+        if !self.signed_in || self.logging_out { return None; }
         let owner = self.list.as_ref()?.account.clone();
         (!owner.is_empty()).then(|| (self.origin.trim().to_owned(), owner))
     }
@@ -121,6 +123,7 @@ impl AccountPanel {
         self.notice = "";
         let origin = self.origin.trim().to_owned();
         let (tx, rx) = mpsc::channel();
+        self.logging_out = matches!(request, Request::Logout);
         self.pending = Some(rx);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -146,8 +149,7 @@ impl AccountPanel {
                         client.verify_email(&challenge, &code)?;
                         emit(Event::HasToken(true));
                         if is_official_origin(&origin) { emit(Event::OfficialSignIn); }
-                        emit(Event::Devices(client.devices()?));
-                        let _ = client.register_installation();
+                        emit(Event::Devices(client.refresh_devices()?));
                         Ok(())
                     }
                     Request::Logout => {
@@ -193,6 +195,7 @@ impl AccountPanel {
                         client.revoke(&id)?;
                         emit(Event::Revoked(id));
                         emit(Event::Notice("所选账号会话已撤销"));
+                        emit(Event::Devices(client.devices()?));
                         Ok(())
                     }
                     Request::Refresh | Request::Restore | Request::SelectOfficial => {
@@ -203,8 +206,7 @@ impl AccountPanel {
                         emit(Event::HasToken(present));
                         if present && matches!(request, Request::SelectOfficial) { emit(Event::OfficialSignIn); }
                         if present {
-                            emit(Event::Devices(client.devices()?));
-                            let _ = client.register_installation();
+                            emit(Event::Devices(client.refresh_devices()?));
                         }
                         Ok(())
                     }
@@ -264,11 +266,13 @@ impl AccountPanel {
                 Ok(Event::Finished(result)) => {
                     self.error = result.err().unwrap_or_default();
                     self.pending = None;
+                    self.logging_out = false;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.error = "账号请求意外结束，请重试".into();
                     self.pending = None;
+                    self.logging_out = false;
                 }
             }
         }
@@ -474,6 +478,20 @@ fn request_status(ui: &mut egui::Ui, account: &AccountPanel) {
 mod account_ui_tests {
     use super::*;
     use crate::account_client::Device;
+
+    #[test]
+    fn account_identity_survives_device_refresh_but_is_hidden_during_logout() {
+        let mut account = AccountPanel::from_origin(OFFICIAL_ORIGIN.into());
+        account.fixture_identity("test-user");
+        let (_sender, receiver) = mpsc::channel();
+        account.pending = Some(receiver);
+        assert_eq!(
+            account.signed_identity(),
+            Some((OFFICIAL_ORIGIN.into(), "test-user".into()))
+        );
+        account.logging_out = true;
+        assert_eq!(account.signed_identity(), None);
+    }
 
     #[test]
     fn official_and_self_hosted_gateways_offer_email_login() {
@@ -766,8 +784,8 @@ pub fn devices(ui: &mut egui::Ui, st: &mut State) {
             });
             if let Some(list) = &account.list {
                 if list.devices.is_empty() {
-                    ui.strong("已登录。此账号还没有管理员分配的设备。");
-                    ui.label("需要核对分配记录时，可向管理员提供本机设备 ID。");
+                    ui.strong("此账号暂无设备。");
+                    ui.label("请在其他设备登录同一账号，或刷新列表重试。需要核对时可复制本机设备 ID。");
                     if ui.button("复制本机设备 ID").clicked() {
                         ui.ctx().copy_text(st.id.clone());
                         account.notice = "已复制本机设备 ID";
@@ -783,14 +801,23 @@ pub fn devices(ui: &mut egui::Ui, st: &mut State) {
                             ui.strong(&d.name);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.weak(format!("{} · {}", d.id, d.platform));
+                                ui.weak(&d.id);
+                                if !d.platform.is_empty() {
+                                    ui.weak(&d.platform);
+                                }
                                 ui.colored_label(
                                     if d.online {
                                         pal.success
                                     } else {
                                         pal.text_secondary
                                     },
-                                    if d.online { "在线" } else { "离线" },
+                                    if d.online {
+                                        "在线"
+                                    } else if d.last_seen > 0 {
+                                        "离线"
+                                    } else {
+                                        "此网关尚无信令记录"
+                                    },
                                 );
                                 if d.id == st.id {
                                     ui.small("本机");
@@ -806,7 +833,7 @@ pub fn devices(ui: &mut egui::Ui, st: &mut State) {
             }
         } else {
             ui.label(
-                egui::RichText::new("登录后可查看管理员分配给你的设备。").color(pal.text_secondary),
+                egui::RichText::new("登录后可查看此账号的设备。").color(pal.text_secondary),
             );
             ui.add_space(6.0);
             login_form(ui, account);

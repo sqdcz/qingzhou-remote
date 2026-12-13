@@ -85,7 +85,17 @@ fn check_status(status: &controller::Status) -> Result<(), String> {
         }
         .into());
     }
-    if !status.report.as_ref().is_some_and(|r| r.responding) {
+    let report = status
+        .report
+        .as_ref()
+        .ok_or("主机串流服务尚未就绪，请稍后重试。")?;
+    if let Some(port) = report.port {
+        let bridge_port = qzoj_proto::sunshine_stream::HTTP_PORT;
+        if port != bridge_port {
+            return Err(format!("主机串流服务使用端口 {port}，轻舟会话需要端口 {bridge_port}。请在电脑端将串流端口改回默认值并重启本机共享。"));
+        }
+    }
+    if !report.responding {
         return Err("主机串流服务尚未就绪，请稍后重试。".into());
     }
     Ok(())
@@ -239,6 +249,10 @@ mod tests {
             management_listening: false,
         }));
         assert!(check_status(&status).is_ok());
+        Arc::get_mut(status.report.as_mut().unwrap()).unwrap().port = Some(55989);
+        let wrong_port = check_status(&status).unwrap_err();
+        assert!(wrong_port.contains("55989") && wrong_port.contains("47989"));
+        Arc::get_mut(status.report.as_mut().unwrap()).unwrap().port = Some(47989);
         status.busy = true;
         assert!(check_status(&status).is_err());
         status.busy = false;

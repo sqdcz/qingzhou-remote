@@ -234,6 +234,7 @@ pub struct Conn {
     closer: Arc<AtomicBool>,
     pub path: Path,
     pub peer: String,
+    pub local: Option<SocketAddr>,
     /// 已经发出去 / 收进来的字节数，用来算码率
     pub sent: Arc<AtomicCounter>,
     pub recv: Arc<AtomicCounter>,
@@ -245,6 +246,7 @@ impl Conn {
     /// 返回的第二个值是"发送端"，可以克隆给别的线程用。
     pub fn adopt(stream: TcpStream, path: Path) -> Self {
         stream.set_nodelay(true).ok();
+        let local = stream.local_addr().ok();
         let peer = stream
             .peer_addr()
             .map(|a| a.to_string())
@@ -365,6 +367,7 @@ impl Conn {
             closer,
             path,
             peer,
+            local,
             sent,
             recv,
             closed: false,

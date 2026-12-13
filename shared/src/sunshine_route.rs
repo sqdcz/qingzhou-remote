@@ -1,5 +1,8 @@
 //! GameStream /serverinfo only identifies a candidate. Moonlight verifies its paired TLS certificate.
-use crate::endpoint::{self, DirectNetwork};
+use crate::{
+    endpoint::{self, DirectNetwork},
+    sunshine_stream::HTTP_PORT,
+};
 use std::{
     collections::VecDeque,
     io::Read,
@@ -11,6 +14,7 @@ use xml::reader::{EventReader, XmlEvent};
 
 pub const BRIDGE: &str = "127.0.0.1:47989";
 const TIMEOUT: Duration = Duration::from_millis(1400);
+const BRIDGE_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_XML: usize = 64 * 1024;
 
 fn identity(xml: &[u8]) -> Result<String, String> {
@@ -62,22 +66,62 @@ fn identity(xml: &[u8]) -> Result<String, String> {
         .ok_or_else(|| "Sunshine 未返回成功状态和有效的主机标识".into())
 }
 
-pub fn probe(host: &str) -> Result<String, String> {
-    probe_endpoint(host, TIMEOUT).map(|(id, _)| id)
+#[derive(Debug)]
+pub enum ProbeError {
+    Transport(&'static str),
+    Response(String),
 }
 
-fn probe_endpoint(host: &str, timeout: Duration) -> Result<(String, DirectNetwork), String> {
-    let (name, port) = endpoint::parse(host, Some(47989)).ok_or("Sunshine 主机地址无效")?;
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(message) => f.write_str(message),
+            Self::Response(message) => f.write_str(message),
+        }
+    }
+}
+
+pub fn probe(host: &str) -> Result<String, String> {
+    let timeout = if host == BRIDGE {
+        BRIDGE_TIMEOUT
+    } else {
+        TIMEOUT
+    };
+    probe_endpoint(host, timeout)
+        .map(|(id, _)| id)
+        .map_err(|e| e.to_string())
+}
+
+pub fn probe_local(port: u16) -> Result<String, ProbeError> {
+    probe_endpoint(&format!("127.0.0.1:{port}"), TIMEOUT).map(|(id, _)| id)
+}
+
+pub fn probe_bridge() -> Result<String, ProbeError> {
+    probe_endpoint(BRIDGE, BRIDGE_TIMEOUT).map(|(id, _)| id)
+}
+
+fn probe_endpoint(host: &str, timeout: Duration) -> Result<(String, DirectNetwork), ProbeError> {
+    let (name, port) = endpoint::parse(host, Some(HTTP_PORT))
+        .ok_or_else(|| ProbeError::Response("Sunshine 主机地址无效".into()))?;
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(timeout)
         .build();
     let response = agent
         .get(&format!("http://{name}:{port}/serverinfo"))
+        .set("Connection", "close")
         .call()
-        .map_err(|_| "无法读取 Sunshine 主机信息")?;
+        .map_err(|error| match error {
+            ureq::Error::Status(status, _) => {
+                ProbeError::Response(format!("Sunshine 返回 HTTP {status}"))
+            }
+            ureq::Error::Transport(_) => ProbeError::Transport("无法读取 Sunshine 主机信息"),
+        })?;
     if response.status() != 200 {
-        return Err("Sunshine 响应状态无效".into());
+        return Err(ProbeError::Response(format!(
+            "Sunshine 返回 HTTP {}",
+            response.status()
+        )));
     }
     let network = endpoint::direct_network(response.remote_addr().ip());
     let mut bytes = Vec::new();
@@ -85,15 +129,16 @@ fn probe_endpoint(host: &str, timeout: Duration) -> Result<(String, DirectNetwor
         .into_reader()
         .take((MAX_XML + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(|_| "Sunshine 响应不完整")?;
+        .map_err(|_| ProbeError::Transport("Sunshine 响应不完整"))?;
     if bytes.len() > MAX_XML {
-        return Err("Sunshine 响应过大".into());
+        return Err(ProbeError::Response("Sunshine 响应过大".into()));
     }
-    Ok((identity(&bytes)?, network))
+    let id = identity(&bytes).map_err(ProbeError::Response)?;
+    Ok((id, network))
 }
 
 fn lan(host: &str) -> bool {
-    endpoint::parse(host, Some(47989)).is_some_and(|(name, _)| {
+    endpoint::parse(host, Some(HTTP_PORT)).is_some_and(|(name, _)| {
         let addr = name.trim_matches(['[', ']']);
         addr.parse::<IpAddr>()
             .map(|ip| endpoint::direct_network(ip) == DirectNetwork::Lan)
@@ -118,7 +163,7 @@ pub fn direct(hosts: &[String], mode: &str, expected: &str) -> Option<String> {
     let mut targets: Vec<_> = hosts
         .iter()
         .take(16)
-        .filter(|s| endpoint::parse(s, Some(47989)).is_some())
+        .filter(|s| endpoint::parse(s, Some(HTTP_PORT)).is_some())
         .cloned()
         .collect();
     if !ordered {
@@ -126,7 +171,7 @@ pub fn direct(hosts: &[String], mode: &str, expected: &str) -> Option<String> {
         // the probe pool. Keep the original spelling of the first match.
         let mut seen = std::collections::HashSet::new();
         targets.retain(|host| {
-            endpoint::parse(host, Some(47989))
+            endpoint::parse(host, Some(HTTP_PORT))
                 .is_some_and(|(name, port)| seen.insert((name.to_ascii_lowercase(), port)))
         });
         targets.sort_by_key(|host| !lan(host));

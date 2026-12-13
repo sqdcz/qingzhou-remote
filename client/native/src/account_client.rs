@@ -334,7 +334,7 @@ impl AccountClient {
         }
     }
     // Registration is additive. Older gateways keep working with manual approval.
-    pub fn register_installation(&self) -> Result<(), String> {
+    fn register_installation(&self) -> Result<(), String> {
         let token = self.token()?.ok_or("尚未登录")?;
         let (id, _, _) = crate::identity::load_or_create();
         let proof = crate::identity::sign_challenge(&qzoj_proto::crypto::random_secret())
@@ -355,6 +355,13 @@ impl AccountClient {
     pub fn devices(&self) -> Result<DeviceList, String> {
         self.get("/account/devices")
     }
+
+    pub fn refresh_devices(&self) -> Result<DeviceList, String> {
+        // Older gateways and read-only sessions may reject registration but still list devices.
+        let _ = self.register_installation();
+        self.devices()
+    }
+
     pub fn tailscale_devices(&self) -> Result<TailscaleList, String> {
         self.get("/account/tailscale/devices")
     }

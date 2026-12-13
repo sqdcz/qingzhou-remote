@@ -22,6 +22,13 @@ use crate::widgets::{button, draw_icon, text, BtnKind, Icon};
 // 之前 208 时信任行底 = top+166，按钮顶 = top+160，重叠 6px，视觉上「拒绝」压在信任文字下。
 const DIALOG: Vec2 = Vec2::new(400.0, 338.0);
 
+pub(super) fn trust_label(id: &str) -> String {
+    match id.strip_prefix("lan-") {
+        Some(key) => format!("局域网设备 {}", key.get(..12).unwrap_or(key)),
+        None => crate::widgets::fmt_id(id),
+    }
+}
+
 pub(super) fn permission_fields(ui: &mut egui::Ui, p: &mut qzoj_proto::permissions::HostPermissions) -> bool {
     ui.horizontal_wrapped(|ui| {
         p.input = false;
@@ -124,7 +131,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                 &p,
                 pos2(lx, rect.top() + 82.0),
                 Align2::LEFT_CENTER,
-                format!("ID {}", crate::widgets::fmt_id(&req.from)),
+                if req.from.starts_with("lan-") { trust_label(&req.from) } else { format!("ID {}", req.from) },
                 theme::FONT_SMALL,
                 pal.text_tertiary,
             );

@@ -129,8 +129,8 @@ fn identity_card(ui: &mut Ui, st: &mut State) {
                 IdentityMode::Quick => quick_block(ui, st),
             }
         } else if st.allows_fixed_password() {
-            ui.label("仅自定义密码。请通过双方信任的私有信令节点使用设备 ID 连接。");
-            super::settings::lan_assist(ui, st);
+            ui.label("设备 ID 使用固定密码，以下一次性密码供局域网直连。");
+            temporary_password(ui, st);
         } else {
             ui.label("请在设置中选择可用的接入密码模式。");
         }

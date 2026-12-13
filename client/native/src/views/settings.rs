@@ -276,36 +276,6 @@ fn sub_switch(
     }
 }
 
-pub(super) fn lan_assist(ui: &mut Ui, st: &mut State) {
-    let pal = st.pal();
-    let Some(pass) = &st.lan_pass else {
-        ui.small("仅供局域网地址直连，10 分钟内可用一次，仍需本机批准。");
-        if button(ui, &pal, "开启本次局域网协助", BtnKind::Ghost, vec2(170.0, 32.0)).clicked() {
-            crate::net_task::LanPass::open(st);
-        }
-        return;
-    };
-    let seconds = pass.remaining().as_secs();
-    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-    let mut close = false;
-    ui.horizontal_wrapped(|ui| {
-        if let Some(code) = &pass.code {
-            ui.label(format!("局域网一次性密码 · {}:{:02}", seconds / 60, seconds % 60));
-            ui.label(egui::RichText::new(code).monospace().size(20.0).color(pal.brand_text));
-            if ui.button("复制").clicked() {
-                ui.ctx().copy_text(code.clone());
-            }
-        } else {
-            ui.label("一次性密码已使用，等待本机批准。");
-        }
-        close = ui.button("关闭本次协助").clicked();
-    });
-    if close {
-        st.lan_pass = None;
-        st.toast("本次局域网协助已关闭");
-    }
-}
-
 fn fixed_password_card(ui: &mut Ui, st: &mut State, open_editor: bool) {
     let pal = st.pal();
     let feedback_id = ui.make_persistent_id("fixed-password-feedback");
@@ -342,16 +312,13 @@ fn fixed_password_card(ui: &mut Ui, st: &mut State, open_editor: bool) {
         });
         let description = match st.password_mode() {
             Some(PasswordMode::Custom) if !st.fixed_pwd_set => "请设置固定密码或选择其他模式以恢复接入。",
-            Some(PasswordMode::Custom) => "设备 ID 连接只接受固定密码。需要局域网直连时，可单独生成一次性密码。",
+            Some(PasswordMode::Custom) => "设备 ID 连接使用固定密码；局域网直连使用首页的一次性密码。",
             Some(PasswordMode::OneTime) => "接入使用一次性密码或协助码，两者均可用于局域网地址直连。",
             Some(PasswordMode::Mixed) if !st.fixed_pwd_set => "一次性密码和协助码可用。设置固定密码后即可在此模式中使用。",
             Some(PasswordMode::Mixed) => "设备 ID 连接可使用固定密码、一次性密码或协助码。局域网地址直连仅支持临时代码。",
             None => "无法读取接入密码模式，请重新选择。",
         };
         ui.add(egui::Label::new(description).wrap());
-        if st.password_mode() == Some(PasswordMode::Custom) && st.fixed_pwd_set {
-            lan_assist(ui, st);
-        }
         ui.add(egui::Label::new(egui::RichText::new("白名单外的设备需要本机批准。固定密码也用于客户端解锁。旧信令以明文传输密码，固定密码仅在双方信任的私有节点和网络中使用。公开节点请用一次性密码或协助码。").small().color(pal.text_secondary)).wrap());
         ui.add_space(6.0);
 
@@ -412,7 +379,6 @@ fn pwd_editor(ui: &mut Ui, st: &mut State, pal: &Palette) -> Option<(String, boo
         if let Err(error) = crate::store::set_fixed_pwd(password) {
             return Some((format!("固定密码保存失败，请检查本地数据目录是否可写（{error}）。"), false));
         }
-        st.lan_pass = None;
         st.fixed_pwd_set = true;
         crate::store::audit("设置固定密码", "设置页");
         "固定密码已保存。"
@@ -420,7 +386,6 @@ fn pwd_editor(ui: &mut Ui, st: &mut State, pal: &Palette) -> Option<(String, boo
         if let Err(error) = crate::store::set_fixed_pwd("") {
             return Some((format!("固定密码清除失败，请检查本地数据目录是否可写（{error}）。"), false));
         }
-        st.lan_pass = None;
         st.fixed_pwd_set = false;
         st.locked = false;
         if st.lock_on {
@@ -860,7 +825,7 @@ fn security(ui: &mut Ui, st: &mut State) {
                     ui.painter(),
                     pos2(ui.cursor().min.x + 4.0, ui.cursor().min.y + 10.0),
                     egui::Align2::LEFT_TOP,
-                    "首次接受设备 ID 连接时，可勾选「以后自动批准」。",
+                    "首次接受连接时，可勾选「以后自动批准」。",
                     theme::FONT_SMALL,
                     pal.text_tertiary,
                 );
@@ -874,7 +839,7 @@ fn security(ui: &mut Ui, st: &mut State) {
                         ui.painter(),
                         pos2(r.left() + 4.0, r.center().y),
                         egui::Align2::LEFT_CENTER,
-                        format!("{} · {}", widgets::fmt_id(id), if crate::store::account_bound(id) { "同账号验证" } else if crate::store::automatic_grant(id).is_some() { "自动批准" } else if *verified { "已验证，需确认" } else { "需确认" }),
+                        format!("{} · {}", super::incoming::trust_label(id), if crate::store::account_bound(id) { "同账号验证" } else if crate::store::automatic_grant(id).is_some() { "自动批准" } else if *verified { "已验证，需确认" } else { "需确认" }),
                         theme::FONT_SMALL,
                         pal.text_secondary,
                     );

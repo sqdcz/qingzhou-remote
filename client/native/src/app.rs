@@ -177,7 +177,6 @@ pub struct State {
     pub fixed_pwd: String,
     /// 是否已经设置过固定密码（从 store 读取）
     pub fixed_pwd_set: bool,
-    pub(crate) lan_pass: Option<crate::net_task::LanPass>,
     pub(crate) password_mode: std::io::Result<Option<crate::store::PasswordMode>>,
     /// 设置页是否正在编辑固定密码
     pub editing_fixed_pwd: bool,
@@ -360,6 +359,10 @@ impl State {
         self.password_mode().is_some_and(crate::store::PasswordMode::allows_temporary)
     }
 
+    pub(crate) fn allows_lan_password(&self) -> bool {
+        self.allows_temporary_password() || self.allows_fixed_password()
+    }
+
     pub(crate) fn allows_fixed_password(&self) -> bool {
         self.fixed_pwd_set && self.password_mode().is_some_and(crate::store::PasswordMode::allows_fixed)
     }
@@ -370,7 +373,6 @@ impl State {
         }
         let had_temporary = self.allows_temporary_password();
         crate::store::save_password_mode(mode)?;
-        self.lan_pass = None;
         self.password_mode = Ok(Some(mode));
         if had_temporary != mode.allows_temporary() {
             crate::net_task::rotate_temporary(self);
@@ -461,7 +463,6 @@ impl Default for State {
             pwd_visible: true,
             fixed_pwd: String::new(),
             fixed_pwd_set: crate::store::has_fixed_pwd(),
-            lan_pass: None,
             password_mode: crate::store::load_password_mode(),
             editing_fixed_pwd: false,
             pwd_new: String::new(),

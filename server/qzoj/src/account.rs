@@ -1,4 +1,4 @@
-//! Self-hosted account authorization. Device ownership is assigned by a local operator.
+//! Self-hosted account authorization and account device directory.
 #[path = "account_credentials.rs"]
 mod credentials;
 #[path = "account_email.rs"]
@@ -159,7 +159,7 @@ pub(crate) fn provision(db: &Db, args: &[String]) -> Result<String, String> {
                 .optional()
                 .map_err(|err| err.to_string())?
                 .ok_or("没有找到该已验证邮箱的账号")?;
-            let devices = owned_devices(&conn, &owner).map_err(|err| err.to_string())?;
+            let devices = directory_devices(&conn, &owner, now()).map_err(|err| err.to_string())?;
             return Ok(json!({"account":owner,"email":address,"devices":devices}).to_string());
         }
     }
@@ -203,12 +203,23 @@ pub(crate) fn provision(db: &Db, args: &[String]) -> Result<String, String> {
     }
 }
 
-fn owned_devices(conn: &Connection, owner: &str) -> rusqlite::Result<Vec<Value>> {
+fn directory_devices(conn: &Connection, owner: &str, ts: i64) -> rusqlite::Result<Vec<Value>> {
     let mut stmt = conn.prepare(
-        "SELECT d.id,d.name,d.platform,d.online,d.last_seen FROM devices d
-         JOIN qz_owned_devices o ON o.device=d.id WHERE o.owner=?1 ORDER BY d.id",
+        "WITH directory(id) AS (
+             SELECT device FROM qz_owned_devices WHERE owner=?1
+             UNION
+             SELECT r.device_id FROM qz_read_sessions s
+             JOIN qz_session_devices r ON r.session_id=s.id
+             WHERE s.owner=?1 AND s.expires>?2 AND s.scope=?3
+               AND NOT EXISTS (
+                   SELECT 1 FROM qz_owned_devices o WHERE o.device=r.device_id AND o.owner<>s.owner
+               )
+         )
+         SELECT directory.id,coalesce(d.name,directory.id),coalesce(d.platform,''),
+                coalesce(d.online,0),coalesce(d.last_seen,0)
+         FROM directory LEFT JOIN devices d ON d.id=directory.id ORDER BY directory.id",
     )?;
-    let rows = stmt.query_map([owner], |row| {
+    let rows = stmt.query_map(params![owner, ts, SYNC_SCOPE], |row| {
         Ok(json!({
             "id": row.get::<_, String>(0)?, "name": row.get::<_, String>(1)?,
             "platform": row.get::<_, String>(2)?, "online": row.get::<_, bool>(3)?,
@@ -468,8 +479,7 @@ pub(crate) fn route(
                 {
                     return Err(error(400, "invalid_request"));
                 }
-                // Login does not confer directory ownership. Only identical registrations
-                // for this account can coexist across live sessions.
+                // Only identical registrations for this account can coexist across live sessions.
                 let conflict: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM qz_owned_devices WHERE device=?1 AND owner<>?3)
                          OR EXISTS(SELECT 1 FROM qz_session_devices d
@@ -493,7 +503,7 @@ pub(crate) fn route(
             ("GET", "/account/devices") => {
                 let session = authenticated(&conn, auth)?;
                 let owner = session.owner;
-                let devices = owned_devices(&conn, &owner).map_err(internal)?;
+                let devices = directory_devices(&conn, &owner, ts).map_err(internal)?;
                 // A client reads its directory on login, resume and refresh. Renew at most daily.
                 // Never extend a revoked or already expired grant, or a browser session.
                 if session.scope == SYNC_SCOPE {
