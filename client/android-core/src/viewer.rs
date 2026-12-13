@@ -563,6 +563,44 @@ mod device_identity_tests {
     use std::net::{TcpListener, TcpStream};
 
     #[test]
+    fn pairing_uses_only_the_current_approved_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let viewer_tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (host_tcp, _) = listener.accept().unwrap();
+        let viewer_conn = Conn::adopt(viewer_tcp, Path::Lan);
+        let host = Conn::adopt(host_tcp, Path::Lan);
+        let key = [51; 32];
+        viewer_conn.enable_e2ee(&key, true);
+        host.enable_e2ee(&key, false);
+        let files = Files::new(std::env::temp_dir(), Default::default());
+        let viewer = Viewer::start(viewer_conn, None, CODEC_SUNSHINE, files, None);
+        let send = |control| host.send_raw(Kind::Control, &serialize(&control)).unwrap();
+        assert!(viewer.request_stream_pairing().is_err());
+        send(Control::HostPermissions(permissions::HostPermissions { sunshine_stream: true, ..Default::default() }));
+        send(Control::StreamPairingAvailable);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !viewer.supports_stream_pairing() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (done, result) = mpsc::channel();
+        let worker = thread::spawn(move || done.send(viewer.request_stream_pairing()).unwrap());
+        let (request, pin) = loop {
+            let (kind, bytes) = host.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+            if kind == Kind::Control {
+                if let Ok(Control::RequestStreamPairing { request, pin }) = decode(&bytes) { break (request, pin); }
+            }
+        };
+        let mut other = request;
+        other[0] ^= 1;
+        send(Control::StreamPairingReady { request: other, certificate_sha256: [9; 32] });
+        assert!(matches!(result.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)));
+        send(Control::StreamPairingReady { request, certificate_sha256: [7; 32] });
+        assert_eq!(result.recv_timeout(Duration::from_secs(3)).unwrap(), Ok((request, pin, [7; 32])));
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn encrypted_viewer_proves_its_installation_key() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let viewer_tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
