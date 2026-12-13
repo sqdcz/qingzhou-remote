@@ -180,6 +180,58 @@ fn sunshine_only_handshake_and_tools_without_a_display() {
     host.shutdown();
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_pairing_consumes_only_the_active_encrypted_reply() {
+    let (client, host) = pair();
+    let key = crypto::random_secret();
+    client.enable_e2ee(&key, true);
+    host.enable_e2ee(&key, false);
+    let viewer = Viewer::start(client, (0, 0), CODEC_SUNSHINE, Arc::new(AtomicBool::new(false)));
+    let send = |control| host.send(&Msg::Control(control)).unwrap();
+    assert!(!viewer.supports_app_pairing());
+    send(Control::StreamPairingAvailable);
+    send(Control::HostPermissions(HostPermissions { sunshine_stream: true, ..Default::default() }));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while viewer.host_permissions().is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!viewer.supports_app_pairing());
+    send(Control::StreamPairingAvailable);
+    while !viewer.supports_app_pairing() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let start = viewer.pairing_starter();
+    let (done, result) = mpsc::channel();
+    let handle = thread::spawn(move || done.send(start()).ok());
+    let (request, pin) = loop {
+        let (_, body) = host.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+        if let Ok(Control::RequestStreamPairing { request, pin }) = decode(&body) {
+            break (request, pin);
+        }
+    };
+    let mut other = request;
+    other[0] ^= 1;
+    send(Control::StreamPairingReady { request: other, certificate_sha256: [2; 32] });
+    assert!(matches!(result.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)));
+    send(Control::StreamPairingReady { request, certificate_sha256: [3; 32] });
+    let ticket = result.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    assert_eq!((ticket.request, ticket.pin, ticket.certificate), (request, pin, [3; 32]));
+    drop(ticket);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (_, body) = host.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+        if matches!(decode::<Control>(&body), Ok(Control::CancelStreamPairing { request: id }) if id == request) {
+            break;
+        }
+    }
+    handle.join().unwrap();
+    viewer.stop();
+}
+
+
 #[test]
 fn sunshine_only_rejects_legacy_or_nonzero_screen_ack() {
     const SID: SessionId = 309;
