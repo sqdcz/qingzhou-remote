@@ -1925,7 +1925,14 @@ mod tests {
 
                 assert_eq!(kind, Kind::DataPortQuery);
                 assert_eq!(decode::<DataPortQuery>(&bytes).unwrap().id, request.target);
-                let (mut kind, mut bytes) = conn.recv_timeout(timeout).unwrap();
+                let next_request = || {
+                    let until = Instant::now() + timeout;
+                    loop {
+                        let frame = conn.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap();
+                        if frame.0 != Kind::Heartbeat { break frame; }
+                    }
+                };
+                let (mut kind, mut bytes) = next_request();
                 if automatic {
                     assert_eq!(kind, Kind::RelayRequest);
                     let hint = decode::<PinnedRelayRequest>(&bytes).unwrap();
@@ -1935,7 +1942,7 @@ mod tests {
                         session: request.session, ok: false, as_host: false, reason: "unavailable".into(),
                         relay: String::new(), token: String::new(),
                     })).unwrap();
-                    (kind, bytes) = conn.recv_timeout(timeout).unwrap();
+                    (kind, bytes) = next_request();
                 }
                 assert_eq!(kind, Kind::RelayRequest);
                 assert!(decode::<PinnedRelayRequest>(&bytes).is_err());
@@ -2026,8 +2033,9 @@ mod tests {
             })).unwrap();
             (conn, auth.session)
         };
-        core.begin_connect(&endpoint, "incorrect");
-        let (_rejected, first) = accept("incorrect", false);
+        core.begin_connect(&endpoint, "wrong234");
+        assert!(core.direct_rx.is_some(), "test credential must reach the LAN handshake");
+        let (_rejected, first) = accept("wrong234", false);
         let deadline = Instant::now() + timeout;
         while core.phase != Phase::Idle {
             assert!(Instant::now() < deadline, "first handshake did not fail");
@@ -2038,8 +2046,9 @@ mod tests {
         assert!(core.viewer.get().is_none());
 
         // Retry before the UI has drained the failed attempt's event batch.
-        core.begin_connect(&endpoint, "correct");
-        let (host, second) = accept("correct", true);
+        core.begin_connect(&endpoint, "right234");
+        assert!(core.direct_rx.is_some(), "retry must reach the LAN handshake");
+        let (host, second) = accept("right234", true);
         assert_ne!(first, second);
         core.on_answer_back(AnswerBack { session: first, accept: false, reason: "late".into(),
             peer_name: String::new(), peer_platform: Platform::Android, candidates: vec![] });
