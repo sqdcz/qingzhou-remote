@@ -1,15 +1,10 @@
 package com.qingzhou.remote.ui
 
-import com.sun.net.httpserver.HttpExchange
-import com.sun.net.httpserver.HttpServer
-import java.io.IOException
 import java.net.HttpURLConnection
-import java.net.InetSocketAddress
 import java.net.URI
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -126,60 +121,61 @@ class UpdateTransferTest {
         test: suspend (UpdateTransfer, ConcurrentLinkedQueue<String>) -> Unit,
     ) {
         val requests = ConcurrentLinkedQueue<String>()
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        val executor = Executors.newFixedThreadPool(5)
-        server.executor = executor
-        server.createContext("/update.apk") { exchange ->
-            try {
-                val range = exchange.requestHeaders.getFirst("Range")
-                requests.add(range ?: "full")
-                val etag = "\"release\""
-                when {
-                    range == null || ignoreRange -> {
-                        val body = if (corruptFull) corrupted(bytes) else bytes
-                        exchange.send(200, body)
-                    }
-                    range == "bytes=0-0" -> {
-                        exchange.responseHeaders.set("ETag", etag)
-                        exchange.responseHeaders.set("Content-Range", "bytes 0-0/${bytes.size}")
-                        exchange.send(206, byteArrayOf(bytes[0]))
-                    }
-                    exchange.requestHeaders.getFirst("If-Range") != etag -> exchange.send(412, byteArrayOf(0))
-                    else -> {
-                        beforePart()
-                        val (first, last) = range.removePrefix("bytes=").split("-").map(String::toInt)
-                        exchange.responseHeaders.set("ETag", if (badHeader == "ETag") "\"different\"" else etag)
-                        val total = if (badHeader == "Content-Range") bytes.size + 1 else bytes.size
-                        exchange.responseHeaders.set("Content-Range", "bytes $first-$last/$total")
-                        val body = bytes.copyOfRange(first, last + 1)
-                        exchange.send(206, if (corruptRanges) corrupted(body) else body)
+        val url = URI("https://updates.example.test/update.apk").toURL()
+        val etag = "release".quoted()
+        val transfer = UpdateTransfer {
+            object : HttpURLConnection(url) {
+                private val response by lazy {
+                    val range = getRequestProperty("Range")
+                    requests.add(range ?: "full")
+                    when {
+                        range == null || ignoreRange -> {
+                            val body = if (corruptFull) corrupted(bytes) else bytes
+                            Response(HTTP_OK, body)
+                        }
+                        range == "bytes=0-0" -> Response(
+                            HTTP_PARTIAL, byteArrayOf(bytes[0]), etag, "bytes 0-0/${bytes.size}",
+                        )
+                        else -> {
+                            assertEquals(etag, getRequestProperty("If-Range"))
+                            beforePart()
+                            val (first, last) = range.removePrefix("bytes=").split("-").map(String::toInt)
+                            val total = if (badHeader == "Content-Range") bytes.size + 1 else bytes.size
+                            val body = bytes.copyOfRange(first, last + 1)
+                            Response(
+                                HTTP_PARTIAL,
+                                if (corruptRanges) corrupted(body) else body,
+                                if (badHeader == "ETag") "different".quoted() else etag,
+                                "bytes $first-$last/$total",
+                            )
+                        }
                     }
                 }
-            } catch (_: IOException) {
-                // The client can close a rejected or cancelled range before the server finishes writing.
-            } finally {
-                exchange.close()
+
+                override fun connect() = Unit
+                override fun disconnect() = Unit
+                override fun usingProxy() = false
+                override fun getResponseCode() = response.code
+                override fun getInputStream() = response.body.inputStream()
+                override fun getHeaderField(name: String): String? = when (name) {
+                    "ETag" -> response.etag
+                    "Content-Range" -> response.range
+                    "Content-Length" -> response.body.size.toString()
+                    else -> null
+                }
             }
         }
-        server.start()
-        try {
-            val url = URI("http://127.0.0.1:${server.address.port}/update.apk").toURL()
-            test(UpdateTransfer {
-                (url.openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 2_000
-                    readTimeout = 12_000
-                }
-            }, requests)
-        } finally {
-            server.stop(0)
-            executor.shutdownNow()
-        }
+        test(transfer, requests)
     }
 
-    private fun HttpExchange.send(status: Int, body: ByteArray) {
-        sendResponseHeaders(status, body.size.toLong())
-        responseBody.use { it.write(body) }
-    }
+    private data class Response(
+        val code: Int,
+        val body: ByteArray,
+        val etag: String? = null,
+        val range: String? = null,
+    )
+
+    private fun String.quoted() = '"' + this + '"'
 
     private fun corrupted(bytes: ByteArray): ByteArray = bytes.copyOf().apply { this[0] = 127 }
 }
