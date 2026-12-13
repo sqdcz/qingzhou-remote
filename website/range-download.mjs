@@ -1,7 +1,7 @@
 import { Sha256 } from './sha256.mjs';
 
 const parallelRequests = 4;
-const maxChunkSize = 2 * 1024 * 1024;
+const maxChunkSize = 512 * 1024;
 const maxManifestSize = 64 * 1024;
 const packagePath = /(?:^|\/)(?:releases|previews)\/v\d+\.\d+\.\d+(?:-[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?\/(QingzhouRemote-[A-Za-z0-9.-]+\.(?:exe|apk|zip))$/;
 const strongETag = /^"[\x21\x23-\x7e\x80-\xff]*"$/;
@@ -125,7 +125,7 @@ export async function saveRanges(entry, handle, signal, onProgress) {
   try {
     signal.throwIfAborted();
     const { size, etag } = await readRange(entry.url, 0, 0, entry.size, null, controller.signal);
-    const chunkSize = Math.min(maxChunkSize, Math.ceil(size / parallelRequests));
+    const chunkSize = Math.min(size <= 4 * 1024 * 1024 ? 128 * 1024 : maxChunkSize, Math.ceil(size / parallelRequests));
     writable = await handle.createWritable();
     const sha256 = new Sha256();
     let written = 0;
@@ -137,7 +137,7 @@ export async function saveRanges(entry, handle, signal, onProgress) {
     onProgress(downloaded, size);
 
     // A bounded sliding window keeps fast workers busy behind one slow chunk.
-    // At most eight 2 MiB chunks are in flight or awaiting ordered verification.
+    // At most eight 512 KiB chunks are in flight or awaiting ordered verification.
     const chunkCount = Math.ceil(size / chunkSize);
     const ready = new Map();
     let next = 0;

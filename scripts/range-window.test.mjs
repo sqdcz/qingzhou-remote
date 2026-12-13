@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { saveRanges } from "../website/range-download.mjs";
 
-const chunk = 2 * 1024 * 1024;
+const chunk = 512 * 1024;
 const data = Buffer.alloc(chunk * 9 + 321);
 for (let n = 0; n < data.length; n += chunk) data[n] = n / chunk;
 const entry = { url: "https://fixture.invalid/test.exe", size: data.length, sha256: createHash("sha256").update(data).digest("hex") };
