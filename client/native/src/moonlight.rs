@@ -211,7 +211,7 @@ impl Settings {
 }
 
 pub(crate) fn settings(ui: &mut egui::Ui, hosts: &[String], mode: &str, video: VideoSettings) {
-    let id = ui.make_persistent_id("moonlight_settings");
+    let id = egui::Id::new("moonlight_settings");
     let mut state = ui.data(|d| d.get_temp::<Settings>(id)).unwrap_or_else(|| {
         let mut settings = Settings::load();
         if settings.host.is_empty() {
@@ -276,6 +276,15 @@ pub(crate) fn settings(ui: &mut egui::Ui, hosts: &[String], mode: &str, video: V
             }
         }
     }
+    let preset_id = id.with("stream-preset");
+    let mut preset = ui.data(|d| d.get_temp::<usize>(preset_id)).unwrap_or(1);
+    ui.horizontal_wrapped(|ui| {
+        for (i, label) in ["沿用轻舟", "局域网 1080p60", "公网 720p60"].iter().enumerate() {
+            if ui.selectable_label(preset == i, *label).clicked() { preset = i; }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(preset_id, preset));
+    let video = video.streaming_preset(preset);
     let (edge, kbps, fps, _, _) = video.limits();
     ui.label(format!(
         "串流目标：{} · {} Kbps · {} fps",
@@ -308,11 +317,10 @@ pub(crate) fn settings(ui: &mut egui::Ui, hosts: &[String], mode: &str, video: V
                     continue;
                 }
                 let settings = state.clone();
-                let candidates = if hosts.is_empty() {
-                    vec![state.host.clone()]
-                } else {
-                    hosts.to_vec()
-                };
+                let mut candidates = hosts.to_vec();
+                if valid_host(state.host.trim()) && !candidates.iter().any(|addr| addr == state.host.trim()) {
+                    candidates.insert(0, state.host.trim().to_owned());
+                }
                 let mode = mode.to_owned();
                 state.start(ui, move || {
                     let host = if settings.identity.is_empty()
@@ -354,6 +362,15 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.contains("强制指定中继"));
+    }
+    #[test]
+    fn streaming_presets_do_not_mutate_remote_desktop_settings() {
+        let original = VideoSettings::default();
+        let (edge, kbps, fps, ..) = original.streaming_preset(1).limits();
+        assert_eq!((dimensions(edge, None), kbps, fps), ("1920x1080".into(), 20_000, 60));
+        let (edge, kbps, fps, ..) = original.streaming_preset(2).limits();
+        assert_eq!((dimensions(edge, None), kbps, fps), ("1280x720".into(), 5_000, 60));
+        assert_eq!(original.streaming_preset(0).limits(), VideoSettings::default().limits());
     }
     #[test]
     fn cli_resolution_preserves_source_aspect_and_even_dimensions() {

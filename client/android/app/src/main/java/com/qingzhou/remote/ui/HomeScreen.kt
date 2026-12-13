@@ -170,24 +170,40 @@ internal fun HomeScreen(
         ) {
             when (page) {
                 HomePage.Connect -> {
-                    ConnectForm(peer, onPeerChange, pwd, onPwdChange, connecting, method, ::selectMethod,
-                        hasNode, error, requestedFocus, { requestedFocus = null }, onConnect)
-                    if (method == ConnectionMethod.LanAddress) {
-                        TargetRow(Icons.Default.Wifi, "查找局域网设备", "查看已发现的设备") { onPageChange(HomePage.Devices) }
-                    }
-                    LocalDevice(deviceId, online, connecting, server, plan, onOpenSettings)
-                    if (recent.isNotBlank()) {
-                        DeviceCard("最近连接") {
-                            TargetRow(Icons.Default.History, recent, "填入连接信息") { fillTarget(recent) }
+                    var streaming by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("轻舟远控", "高性能串流").forEachIndexed { index, label ->
+                            androidx.compose.material3.FilterChip(
+                                selected = streaming == (index == 1),
+                                onClick = { streaming = index == 1 },
+                                label = { Text(label) }, shape = ControlShape,
+                            )
                         }
                     }
-                    MoonlightSessionButton(0L, plan.sunshineHosts, plan.mode)
-                    if (plan.lockedSignal.isEmpty() && plan.forcedRelay.isEmpty()) {
-                        TextButton(onClick = {
-                            openMoonlight(context).onFailure {
-                                Toast.makeText(context, it.message, Toast.LENGTH_LONG).show()
+                    if (streaming) {
+                        DeviceCard("Sunshine + Moonlight") {
+                            Text("在电脑上打开 Sunshine，填写主机地址并核对标识。在 Moonlight 中完成 PIN 配对后选择桌面或游戏。")
+                            MoonlightSettings(hosts = plan.sunshineHosts, policy = plan.mode)
+                            if (plan.forcedRelay.isEmpty()) {
+                                TextButton(onClick = {
+                                    openMoonlight(context).onFailure {
+                                        Toast.makeText(context, it.message, Toast.LENGTH_LONG).show()
+                                    }
+                                }) { Text("打开已配对的 Moonlight") }
                             }
-                        }) { Text("打开本机 Moonlight") }
+                        }
+                    } else {
+                        ConnectForm(peer, onPeerChange, pwd, onPwdChange, connecting, method, ::selectMethod,
+                            hasNode, error, requestedFocus, { requestedFocus = null }, onConnect)
+                        if (method == ConnectionMethod.LanAddress) {
+                            TargetRow(Icons.Default.Wifi, "查找局域网设备", "查看已发现的设备") { onPageChange(HomePage.Devices) }
+                        }
+                        LocalDevice(deviceId, online, connecting, server, plan, onOpenSettings)
+                        if (recent.isNotBlank()) {
+                            DeviceCard("最近连接") {
+                                TargetRow(Icons.Default.History, recent, "填入连接信息") { fillTarget(recent) }
+                            }
+                        }
                     }
                 }
                 HomePage.Devices -> {

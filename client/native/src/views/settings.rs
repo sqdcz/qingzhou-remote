@@ -110,6 +110,29 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     security(ui, st);
 }
 
+#[cfg(windows)]
+pub(super) fn streaming_home(ui: &mut Ui, st: &mut State) {
+    let pal = st.pal();
+    let id = egui::Id::new("streaming-home-role");
+    let mut role = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+    ui.label("使用 Sunshine 采集和编码，由 Moonlight 播放和控制。首次连接需要在被控机确认 PIN。");
+    let width = ((ui.available_width() - 4.0) / 2.0).clamp(1.0, 154.0);
+    if widgets::segmented_w(ui, &pal, &["连接电脑", "共享本机"], &mut role, width) {
+        ui.data_mut(|d| d.insert_temp(id, role));
+    }
+    ui.add_space(8.0);
+    if role == 1 {
+        sunshine::show(ui, &pal);
+    } else {
+        let (hosts, mode) = st.profiles.streaming();
+        card_ret(ui, &pal, Margin::same(14), |ui| {
+            crate::moonlight::settings(ui, hosts, mode, st.video_settings);
+        });
+    }
+    ui.label("未安装引擎时，请解压 Windows 串流套件并运行其中的轻舟。普通设备 ID 连接可切回轻舟远控。");
+    link_button(ui, &pal, "官网串流套件", UPDATES_URL, BtnKind::Ghost, 130.0);
+}
+
 fn about(ui: &mut Ui, pal: &Palette) -> bool {
     let back = button(ui, pal, "返回设置", BtnKind::Ghost, vec2(92.0, 32.0)).clicked();
     ui.add_space(8.0);

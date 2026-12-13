@@ -106,6 +106,15 @@ impl VideoSettings {
         self.mode
     }
 
+    #[cfg(windows)]
+    pub(crate) fn streaming_preset(self, choice: usize) -> Self {
+        match choice {
+            1 => Self { max_edge: 1920, bitrate_kbps: 20_000, fps: 60, ..self },
+            2 => Self { max_edge: 1280, bitrate_kbps: 5_000, fps: 60, ..self },
+            _ => self,
+        }
+    }
+
     pub fn limits(self) -> (u16, u32, u8, u8, u8) {
         (
             self.max_edge,

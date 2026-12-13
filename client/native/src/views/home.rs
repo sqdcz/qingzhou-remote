@@ -10,6 +10,20 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     workspace_header(ui, st);
     ui.add_space(12.0);
+    #[cfg(windows)]
+    {
+        let id = egui::Id::new("home-connection-engine");
+        let mut engine = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+        let width = ((ui.available_width() - 4.0) / 2.0).clamp(1.0, 154.0);
+        if widgets::segmented_w(ui, &pal, &["轻舟远控", "高性能串流"], &mut engine, width) {
+            ui.data_mut(|d| d.insert_temp(id, engine));
+        }
+        ui.add_space(10.0);
+        if engine == 1 {
+            super::settings::streaming_home(ui, st);
+            return;
+        }
+    }
 
     responsive_pair(ui, 480.0, |ui, left| {
         if left {

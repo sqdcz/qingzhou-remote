@@ -68,7 +68,8 @@ internal fun MoonlightSettings(selectedHost: String? = null, hosts: List<String>
             Button(shape = ControlShape, onClick = { identity = pending; prefs.edit().putString("identity", identity).putString("host", host.trim()).apply(); pending = ""; message = "主机已绑定" }) { Text("确认并绑定此主机") }
         }
         Text("已核对 Moonlight Android 12.1 和 12.2 的启动入口。首次连接请在 Moonlight 点 + 粘贴主机地址，点选主机，将显示的 PIN 输入被控机 Sunshine，再选择应用开始串流。分辨率、码率和帧率请在 Moonlight 设置中调整。")
-        MoonlightLaunch(0L, hosts.ifEmpty { listOf(host.trim()) }, policy, identity)
+        val targets = (listOf(host.trim()) + hosts).filter(String::isNotBlank).distinct()
+        MoonlightLaunch(0L, targets, policy, identity)
         if (message.isNotEmpty()) Text(message)
     }
 }
