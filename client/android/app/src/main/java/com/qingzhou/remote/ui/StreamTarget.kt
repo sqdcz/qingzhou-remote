@@ -10,13 +10,18 @@ internal suspend fun awaitStreamHost(
     pause: suspend (Long) -> Unit = { delay(it) },
 ): String {
     val waits = longArrayOf(300, 600, 1000, 1500, 2000, 2000)
+    val transientStatuses = setOf("Sunshine 返回 HTTP 502", "Sunshine 返回 HTTP 503", "Sunshine 返回 HTTP 504")
     var attempt = 0
     while (true) {
         try {
             return probe()
-        } catch (e: IOException) {
+        } catch (e: Exception) {
+            // The bridge reports invalid XML and identity errors separately.
+            // Temporary HTTP failures still fall within the readiness retry window.
+            val transientHttp = e is IllegalArgumentException && e.message in transientStatuses
+            if (e !is IOException && !transientHttp) throw e
             if (attempt == waits.size) {
-                throw IllegalStateException("串流网关已连接，但未收到完整的主机信息。请确认电脑端显示「共享服务已就绪」，再重试通道。", e)
+                throw IllegalStateException("串流网关已连接，但未收到完整的主机信息。请确认电脑端串流服务已就绪，再重试通道。", e)
             }
             pause(waits[attempt++])
         }

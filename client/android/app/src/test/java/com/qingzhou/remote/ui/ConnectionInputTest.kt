@@ -12,7 +12,10 @@ class ConnectionInputTest {
         val waits = mutableListOf<Long>()
         var calls = 0
         val actual = awaitStreamHost({
-            if (++calls < 3) throw IOException()
+            when (++calls) {
+                1 -> throw IOException()
+                2 -> throw IllegalArgumentException("Sunshine 返回 HTTP 503")
+            }
             "host-a"
         }, { waits.add(it) })
         assertEquals("host-a", actual)
