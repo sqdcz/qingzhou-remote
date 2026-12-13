@@ -1,0 +1,480 @@
+diff --git a/app/app.pro b/app/app.pro
+--- a/app/app.pro
++++ b/app/app.pro
+@@ -1,5 +1,11 @@
+ QT += core quick network quickcontrols2 svg
+ CONFIG += c++17
++
++QINGZHOU_PAIR_HELPER = $$(QINGZHOU_PAIR_HELPER)
++win32:equals(QINGZHOU_PAIR_HELPER, 1) {
++    DEFINES += MOONLIGHT_QINGZHOU_PAIR_HELPER
++    SOURCES += cli/qingzhoupair.cpp
++}
+ 
+ unix:!macx {
+     TARGET = moonlight
+diff --git a/app/main.cpp b/app/main.cpp
+--- a/app/main.cpp
++++ b/app/main.cpp
+@@ -418,6 +418,10 @@
+ 
+ #endif
+ 
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++int runQingzhouPairing();
++#endif
++
+ int main(int argc, char *argv[])
+ {
+     SDL_SetMainReady();
+@@ -444,6 +448,13 @@
+         // Initialize paths for standard installation
+         Path::initialize(false);
+     }
++
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++    if (argc == 2 && QByteArray(argv[1]) == "qz-pair-stdin") {
++        QCoreApplication app(argc, argv);
++        return runQingzhouPairing();
++    }
++#endif
+ 
+     // Override the default QML cache directory with the one we chose
+     if (qEnvironmentVariableIsEmpty("QML_DISK_CACHE_PATH")) {
+diff --git a/app/backend/nvpairingmanager.h b/app/backend/nvpairingmanager.h
+--- a/app/backend/nvpairingmanager.h
++++ b/app/backend/nvpairingmanager.h
+@@ -22,7 +22,12 @@
+     ~NvPairingManager();
+ 
+     PairState
+-    pair(QString appVersion, QString pin, QSslCertificate& serverCert);
++    pair(QString appVersion, QString pin, QSslCertificate& serverCert
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++         , const QByteArray& requestId = {}, const QByteArray& certificateSha256 = {},
++         const QString& expectedUuid = {}
++#endif
++         );
+ 
+ private:
+     QByteArray
+diff --git a/app/backend/nvpairingmanager.cpp b/app/backend/nvpairingmanager.cpp
+--- a/app/backend/nvpairingmanager.cpp
++++ b/app/backend/nvpairingmanager.cpp
+@@ -8,6 +8,9 @@
+ #include <openssl/pem.h>
+ #include <openssl/x509.h>
+ #include <openssl/evp.h>
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++#include <openssl/crypto.h>
++#endif
+ 
+ #define REQUEST_TIMEOUT_MS 5000
+ 
+@@ -204,8 +207,25 @@
+ }
+ 
+ NvPairingManager::PairState
+-NvPairingManager::pair(QString appVersion, QString pin, QSslCertificate& serverCert)
+-{
++NvPairingManager::pair(QString appVersion, QString pin, QSslCertificate& serverCert
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++                       , const QByteArray& requestId, const QByteArray& certificateSha256,
++                       const QString& expectedUuid
++#endif
++                       )
++{
++    QByteArray deviceName = QByteArrayLiteral("roth");
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++    const bool approved = !expectedUuid.isEmpty() || !requestId.isEmpty() || !certificateSha256.isEmpty();
++    if (approved) {
++        if (requestId.size() != 16 || certificateSha256.size() != 32 || expectedUuid.isEmpty()) {
++            return PairState::FAILED;
++        }
++        m_Http.restrictToApprovedBridge();
++        deviceName = QByteArrayLiteral("qz-") + requestId.toHex();
++    }
++#endif
++    const QByteArray deviceQuery = QByteArrayLiteral("devicename=") + deviceName + QByteArrayLiteral("&updateState=1&");
+     int serverMajorVersion = NvHTTP::parseQuad(appVersion).at(0);
+     qInfo() << "Pairing with server generation:" << serverMajorVersion;
+ 
+@@ -229,12 +249,21 @@
+ 
+     QByteArray aesKey = QCryptographicHash::hash(saltedPin, hashAlgo).constData();
+     aesKey.truncate(16);
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++    if (approved) {
++        OPENSSL_cleanse(saltedPin.data(), size_t(saltedPin.size()));
++    }
++#endif
+ 
+     QString getCert = m_Http.openConnectionToString(m_Http.m_BaseUrlHttp,
+                                                     "pair",
+-                                                    "devicename=roth&updateState=1&phrase=getservercert&salt=" +
++                                                    deviceQuery + "phrase=getservercert&salt=" +
+                                                     salt.toHex() + "&clientcert=" + IdentityManager::get()->getCertificate().toHex(),
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++                                                    approved ? 20000 : 0);
++#else
+                                                     0);
++#endif
+     NvHTTP::verifyResponseStatus(getCert);
+     if (NvHTTP::getXmlString(getCert, "paired") != "1")
+     {
+@@ -257,6 +286,13 @@
+         m_Http.openConnectionToString(m_Http.m_BaseUrlHttp, "unpair", nullptr, REQUEST_TIMEOUT_MS);
+         return PairState::FAILED;
+     }
++
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++    // Do not advance the PIN challenge with a certificate outside the approved session.
++    if (approved && unverifiedServerCert.digest(QCryptographicHash::Sha256) != certificateSha256) {
++        return PairState::FAILED;
++    }
++#endif
+ 
+     // Pin this cert for TLS until pairing is complete. If successful, we will propagate
+     // the cert into the NvComputer object and persist it.
+@@ -266,7 +302,7 @@
+     QByteArray encryptedChallenge = encrypt(randomChallenge, aesKey);
+     QString challengeXml = m_Http.openConnectionToString(m_Http.m_BaseUrlHttp,
+                                                          "pair",
+-                                                         "devicename=roth&updateState=1&clientchallenge=" +
++                                                         deviceQuery + "clientchallenge=" +
+                                                          encryptedChallenge.toHex(),
+                                                          REQUEST_TIMEOUT_MS);
+     NvHTTP::verifyResponseStatus(challengeXml);
+@@ -297,7 +333,7 @@
+     QByteArray encryptedChallengeResponseHash = encrypt(paddedHash, aesKey);
+     QString respXml = m_Http.openConnectionToString(m_Http.m_BaseUrlHttp,
+                                                     "pair",
+-                                                    "devicename=roth&updateState=1&serverchallengeresp=" +
++                                                    deviceQuery + "serverchallengeresp=" +
+                                                     encryptedChallengeResponseHash.toHex(),
+                                                     REQUEST_TIMEOUT_MS);
+     NvHTTP::verifyResponseStatus(respXml);
+@@ -344,7 +380,7 @@
+ 
+     QString secretRespXml = m_Http.openConnectionToString(m_Http.m_BaseUrlHttp,
+                                                           "pair",
+-                                                          "devicename=roth&updateState=1&clientpairingsecret=" +
++                                                          deviceQuery + "clientpairingsecret=" +
+                                                           clientPairingSecret.toHex(),
+                                                           REQUEST_TIMEOUT_MS);
+     NvHTTP::verifyResponseStatus(secretRespXml);
+@@ -357,7 +393,7 @@
+ 
+     QString pairChallengeXml = m_Http.openConnectionToString(m_Http.m_BaseUrlHttps,
+                                                              "pair",
+-                                                             "devicename=roth&updateState=1&phrase=pairchallenge",
++                                                             deviceQuery + "phrase=pairchallenge",
+                                                              REQUEST_TIMEOUT_MS);
+     NvHTTP::verifyResponseStatus(pairChallengeXml);
+     if (NvHTTP::getXmlString(pairChallengeXml, "paired") != "1")
+@@ -367,6 +403,19 @@
+         return PairState::FAILED;
+     }
+ 
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++    if (approved) {
++        // Query the pinned TLS endpoint directly. getServerInfo() allows an HTTP fallback.
++        QString info = m_Http.openConnectionToString(m_Http.m_BaseUrlHttps, "serverinfo", nullptr,
++                                                      REQUEST_TIMEOUT_MS, NvHTTP::NVLL_NONE);
++        NvHTTP::verifyResponseStatus(info);
++        if (NvHTTP::getXmlString(info, "uniqueid").compare(expectedUuid, Qt::CaseInsensitive) != 0 ||
++                NvHTTP::getXmlString(info, "PairStatus") != QStringLiteral("1")) {
++            return PairState::FAILED;
++        }
++    }
++#endif
++
+     serverCert = std::move(unverifiedServerCert);
+     return PairState::PAIRED;
+ }
+diff --git a/app/backend/computermanager.h b/app/backend/computermanager.h
+--- a/app/backend/computermanager.h
++++ b/app/backend/computermanager.h
+@@ -232,6 +232,11 @@
+     QString generatePinString();
+ 
+     void pairHost(NvComputer* computer, QString pin);
++
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++    bool pairApprovedBridge(const QString& expectedUuid, const QString& pin,
++                            const QByteArray& requestId, const QByteArray& certificateSha256);
++#endif
+ 
+     void quitRunningApp(NvComputer* computer);
+ 
+diff --git a/app/backend/computermanager.cpp b/app/backend/computermanager.cpp
+--- a/app/backend/computermanager.cpp
++++ b/app/backend/computermanager.cpp
+@@ -10,6 +10,9 @@
+ #include <QThreadPool>
+ #include <QCoreApplication>
+ #include <QRandomGenerator>
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++#include <memory>
++#endif
+ 
+ #define SER_HOSTS "hosts"
+ #define SER_HOSTS_BACKUP "hostsbackup"
+@@ -641,6 +644,55 @@
+     QThreadPool::globalInstance()->start(pairing);
+ }
+ 
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++bool ComputerManager::pairApprovedBridge(const QString& expectedUuid, const QString& pin,
++                                         const QByteArray& requestId, const QByteArray& certificateSha256)
++{
++    // This entry point owns a fresh manager without background host discovery.
++    // Refuse an ambiguous profile or any attempt to overwrite a paired certificate.
++    if (m_KnownHosts.size() > 1) {
++        return false;
++    }
++    NvComputer* previous = m_KnownHosts.isEmpty() ? nullptr : m_KnownHosts.first();
++    if (previous && (previous->uuid.compare(expectedUuid, Qt::CaseInsensitive) != 0 ||
++                     !previous->serverCert.isNull())) {
++        return false;
++    }
++
++    // The approved Qingzhou session owns this fixed loopback bridge.
++    const NvAddress bridge(QStringLiteral("127.0.0.1"), DEFAULT_HTTP_PORT);
++    NvHTTP http(bridge, 0, QSslCertificate(), false);
++    http.restrictToApprovedBridge();
++    QString info = http.getServerInfo(NvHTTP::NVLL_NONE, true);
++    if (http.httpsPort() != DEFAULT_HTTPS_PORT ||
++            NvHTTP::getXmlString(info, "uniqueid").compare(expectedUuid, Qt::CaseInsensitive) != 0) {
++        return false;
++    }
++
++    auto computer = std::make_unique<NvComputer>(http, info);
++    if (computer->isNvidiaServerSoftware || computer->appVersion.isEmpty() ||
++            computer->pairState == NvComputer::PS_PAIRED) {
++        return false;
++    }
++    computer->manualAddress = bridge;
++    NvPairingManager manager(computer.get());
++    if (manager.pair(computer->appVersion, pin, computer->serverCert, requestId,
++                     certificateSha256, expectedUuid) != NvPairingManager::PAIRED) {
++        return false;
++    }
++
++    if (previous) {
++        m_KnownHosts.remove(previous->uuid);
++        delete previous;
++    }
++    computer->pairState = NvComputer::PS_PAIRED;
++    const QString uuid = computer->uuid;
++    m_KnownHosts.insert(uuid, computer.release());
++    saveHosts();
++    return true;
++}
++#endif
++
+ class PendingQuitTask : public QObject, public QRunnable
+ {
+     Q_OBJECT
+diff --git a/app/backend/nvhttp.h b/app/backend/nvhttp.h
+--- a/app/backend/nvhttp.h
++++ b/app/backend/nvhttp.h
+@@ -142,6 +142,9 @@
+                            NvLogLevel logLevel = NvLogLevel::NVLL_VERBOSE);
+ 
+     void setServerCert(QSslCertificate serverCert);
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++    void restrictToApprovedBridge() { m_ApprovedBridge = true; }
++#endif
+     void setAddress(NvAddress address);
+     void setHttpsPort(uint16_t port);
+     void setTrueUid(bool useTrueUid);
+@@ -199,4 +202,7 @@
+     QNetworkAccessManager* m_Nam;
+     QSslCertificate m_ServerCert;
+     bool m_UseTrueUid;
+-};
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++    bool m_ApprovedBridge = false;
++#endif
++};
+diff --git a/app/backend/nvhttp.cpp b/app/backend/nvhttp.cpp
+--- a/app/backend/nvhttp.cpp
++++ b/app/backend/nvhttp.cpp
+@@ -498,6 +498,12 @@
+                  ((arguments != nullptr) ? ("&" + arguments) : ""));
+ 
+     QNetworkRequest request(url);
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++    if (m_ApprovedBridge) {
++        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
++        logLevel = NvLogLevel::NVLL_NONE;
++    }
++#endif
+ 
+     // Add our client certificate
+     request.setSslConfiguration(IdentityManager::get()->getSslConfig());
+@@ -570,5 +576,17 @@
+         }
+     }
+ 
++#ifdef MOONLIGHT_QINGZHOU_PAIR_HELPER
++    if (m_ApprovedBridge && reply->attribute(QNetworkRequest::RedirectionTargetAttribute).isValid()) {
++        delete reply;
++        throw GfeHttpResponseException(403, "Unexpected redirect from approved bridge");
++    }
++    if (m_ApprovedBridge && url.scheme() == QStringLiteral("https") &&
++            (m_ServerCert.isNull() || reply->sslConfiguration().peerCertificate() != m_ServerCert)) {
++        delete reply;
++        throw GfeHttpResponseException(403, "Approved bridge certificate mismatch");
++    }
++#endif
++
+     return reply;
+ }
+diff --git a/app/cli/qingzhoupair.cpp b/app/cli/qingzhoupair.cpp
+new file mode 100644
+--- /dev/null
++++ b/app/cli/qingzhoupair.cpp
+@@ -0,0 +1,141 @@
++#include "backend/computermanager.h"
++#include "backend/identitymanager.h"
++
++#include <QByteArrayView>
++#include <QCoreApplication>
++#include <QCryptographicHash>
++#include <QElapsedTimer>
++#include <QFileInfo>
++#include <QLockFile>
++#include <QNetworkProxyFactory>
++#include <QRegularExpression>
++#include <qt_windows.h>
++#include <openssl/crypto.h>
++
++#include <exception>
++
++namespace {
++
++constexpr DWORD MaxFrame = 4 + 4 + 16 + 32 + 128;
++constexpr DWORD HeaderSize = 4 + 4 + 16 + 32;
++
++struct PairingFrame {
++    ~PairingFrame() { OPENSSL_cleanse(bytes, sizeof(bytes)); }
++    char bytes[MaxFrame] = {};
++    DWORD size = 0;
++};
++
++bool readFrame(PairingFrame& frame)
++{
++    HANDLE pipe = GetStdHandle(STD_INPUT_HANDLE);
++    if (pipe == nullptr || pipe == INVALID_HANDLE_VALUE || GetFileType(pipe) != FILE_TYPE_PIPE) {
++        return false;
++    }
++
++    // The launcher must pass a dedicated pipe in its explicit inherited handle list.
++    // Clear inheritability and detach it from stdin before any asynchronous work.
++    if (!SetHandleInformation(pipe, HANDLE_FLAG_INHERIT, 0) ||
++            !SetStdHandle(STD_INPUT_HANDLE, INVALID_HANDLE_VALUE)) {
++        CloseHandle(pipe);
++        return false;
++    }
++
++    QElapsedTimer deadline;
++    deadline.start();
++    bool complete = false;
++    while (deadline.elapsed() < 3000) {
++        DWORD available = 0;
++        if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) {
++            complete = GetLastError() == ERROR_BROKEN_PIPE;
++            break;
++        }
++        if (available == 0) {
++            Sleep(10);
++            continue;
++        }
++        if (available > MaxFrame - frame.size) {
++            break;
++        }
++        DWORD count = 0;
++        if (!ReadFile(pipe, frame.bytes + frame.size, available, &count, nullptr) || count == 0) {
++            break;
++        }
++        frame.size += count;
++    }
++    CloseHandle(pipe);
++    return complete && frame.size > HeaderSize && QByteArrayView(frame.bytes, 4) == QByteArrayView("QZP1", 4);
++}
++
++bool pairingWasSaved(const QString& uuid, const QByteArray& certificateSha256)
++{
++    QSettings settings;
++    settings.setFallbacksEnabled(false);
++    settings.sync();
++    if (settings.status() != QSettings::NoError ||
++            settings.value(QStringLiteral("certificate")).toByteArray().isEmpty() ||
++            settings.value(QStringLiteral("key")).toByteArray().isEmpty()) {
++        return false;
++    }
++
++    // Match ComputerManager’s recovery order and require an unambiguous profile.
++    int count = settings.beginReadArray(QStringLiteral("hostsbackup"));
++    if (count == 0) {
++        settings.endArray();
++        count = settings.beginReadArray(QStringLiteral("hosts"));
++    }
++    bool saved = false;
++    if (count == 1) {
++        settings.setArrayIndex(0);
++        QSslCertificate cert(settings.value(QStringLiteral("srvcert")).toByteArray());
++        saved = !cert.isNull() && cert.digest(QCryptographicHash::Sha256) == certificateSha256 &&
++                settings.value(QStringLiteral("uuid")).toString().compare(uuid, Qt::CaseInsensitive) == 0;
++    }
++    settings.endArray();
++    return saved;
++}
++
++} // namespace
++
++int runQingzhouPairing()
++{
++    // Use only the explicit portable profile selected by the launcher.
++    if (!QFileInfo(QStringLiteral("portable.dat")).isFile() || QSettings::defaultFormat() != QSettings::IniFormat) {
++        return 2;
++    }
++    QLockFile lock(QStringLiteral("qingzhou-pair.lock"));
++    if (!lock.tryLock(0)) {
++        return 2;
++    }
++
++    PairingFrame frame;
++    if (!readFrame(frame)) {
++        return 2;
++    }
++    for (int i = 4; i < 8; ++i) {
++        if (frame.bytes[i] < '0' || frame.bytes[i] > '9') {
++            return 2;
++        }
++    }
++    const QByteArray requestId(frame.bytes + 8, 16);
++    const QByteArray certificateSha256(frame.bytes + 24, 32);
++    const QString uuid = QString::fromLatin1(frame.bytes + HeaderSize, frame.size - HeaderSize);
++    if (requestId == QByteArray(16, '\0') || certificateSha256 == QByteArray(32, '\0') ||
++            !QRegularExpression(QStringLiteral("\\A[A-Za-z0-9-]{1,128}\\z")).match(uuid).hasMatch()) {
++        return 2;
++    }
++    QString pin = QString::fromLatin1(frame.bytes + 4, 4);
++    OPENSSL_cleanse(frame.bytes, sizeof(frame.bytes));
++
++    QNetworkProxyFactory::setUseSystemConfiguration(false);
++    IdentityManager::get();
++    bool paired = false;
++    try {
++        ComputerManager manager(StreamingPreferences::get());
++        paired = manager.pairApprovedBridge(uuid, pin, requestId, certificateSha256);
++        // Manager destruction joins its pending QSettings flush before the read-back.
++    } catch (const std::exception&) {
++        // Only the exit status crosses the process boundary.
++    }
++    OPENSSL_cleanse(pin.data(), size_t(pin.size()) * sizeof(QChar));
++    return paired && pairingWasSaved(uuid, certificateSha256) ? 0 : 1;
++}

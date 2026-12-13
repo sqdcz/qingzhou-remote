@@ -10,6 +10,7 @@ use crate::{
 struct LaunchState {
     scope: String,
     attempted: bool,
+    app_pairing: bool,
     status: String,
     identity: Option<String>,
 }
@@ -49,12 +50,13 @@ fn launch(
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 ui.spinner();
-                ui.label("正在核对主机并选择线路…");
+                ui.label(if state.app_pairing { "请在被控电脑的轻舟会话中确认本次配对" } else { "正在核对主机并选择线路…" });
                 return;
             }
             Err(_) => Err("线路检查已中断，请重试".into()),
         };
         let pair = *pair;
+        state.app_pairing = false;
         st.stream_launch = None;
         state.attempted = true;
         state.identity = None;
@@ -91,12 +93,13 @@ fn launch(
     if state.status.starts_with("本机串流端口不可用") {
         super::settings::sunshine::stop_sharing(ui);
     }
+    let can_pair_inside = viewer.supports_app_pairing() && moonlight::app_pairing_available();
     let mut request = (!state.attempted).then_some(false);
     ui.horizontal_wrapped(|ui| {
         if ui.button("开始串流").clicked() {
             request = Some(false);
         }
-        if ui.button("配对此设备").clicked() {
+        if ui.button(if can_pair_inside { "请求电脑确认" } else { "配对此设备" }).clicked() {
             request = Some(true);
         }
     });
@@ -116,13 +119,22 @@ fn launch(
         let device = state.scope.clone();
         let hosts = st.profiles.streaming().0.to_vec();
         let bridge = viewer.sunshine_starter();
+        let app_pairing = pair && can_pair_inside;
+        state.app_pairing = app_pairing;
+        let request_pairing = viewer.pairing_starter();
+        let live = viewer.pairing_alive();
         let (tx, rx) = std::sync::mpsc::channel();
-        st.stream_launch = Some((started, pair, rx));
+        st.stream_launch = Some((started, pair && !app_pairing, rx));
         let repaint = ui.ctx().clone();
         std::thread::spawn(move || {
-            let _ = tx.send(moonlight::select_target(
-                &device, &hosts, mode, pair, bridge,
-            ));
+            let result = moonlight::select_target(&device, &hosts, mode, pair, bridge).and_then(|target| {
+                if app_pairing {
+                    let selected = serde_json::from_str(&target).map_err(|_| "无法读取线路信息")?;
+                    moonlight::pair_approved_target(&device, &selected, live, request_pairing)?;
+                }
+                Ok(target)
+            });
+            let _ = tx.send(result);
             repaint.request_repaint();
         });
     }

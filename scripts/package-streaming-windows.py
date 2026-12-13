@@ -117,8 +117,14 @@ def main():
     parser.add_argument('--engine-cache', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--stage-dir', type=Path, help='New directory for the installer payload and include files')
+    parser.add_argument('--pair-helper-archive', type=Path, help='Windows x64 deployment ZIP built with the pinned pairing helper patch')
+    parser.add_argument('--pair-helper-sha256', help='Verified SHA-256 of the pairing helper ZIP')
     parser.add_argument('--fetch', action='store_true')
     args = parser.parse_args()
+    if bool(args.pair_helper_archive) != bool(args.pair_helper_sha256):
+        parser.error('pairing helper archive and SHA-256 must be provided together')
+    if args.pair_helper_archive and digest(args.pair_helper_archive) != args.pair_helper_sha256.lower():
+        parser.error('pairing helper archive SHA-256 mismatch')
     if args.output.suffix.lower() != '.zip':
         parser.error('output must be a .zip file')
     if args.stage_dir and args.stage_dir.exists():
@@ -144,6 +150,14 @@ def main():
                 add_file(output, repo / 'deploy/windows/streaming-licenses' / license_name, 'licenses/' + license_name)
                 sources.append(f'{provider} {version}\n{release_url}\nSHA-256 {sha}\n'
                                f'Source: git clone --recursive --branch {version} {source_url}.git\n')
+            if args.pair_helper_archive:
+                patch = 'moonlight-v6.2.0-qingzhou-pair-helper.patch'
+                add_engine(output, args.pair_helper_archive, 'MoonlightPairHelper', 'Moonlight.exe')
+                add_file(output, repo / 'deploy/windows' / patch, 'sources/' + patch)
+                sources.append('Moonlight Qt v6.2.0, Qingzhou pairing helper\n'
+                               f'SHA-256 {args.pair_helper_sha256.lower()}\n'
+                               'Source: https://github.com/moonlight-stream/moonlight-qt/tree/v6.2.0\n'
+                               f'Patch: sources/{patch}\n')
             with output.open('UPSTREAM-SOURCES.txt', 'w') as manifest:
                 manifest.write('\n'.join(sources).encode('utf-8'))
         with ZipFile(tmp) as check:

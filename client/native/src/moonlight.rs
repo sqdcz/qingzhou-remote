@@ -8,6 +8,8 @@ use std::{
 
 use qzoj_proto::{endpoint, sunshine_route};
 
+mod pair_helper;
+
 #[derive(Clone, Default)]
 struct Settings {
     host: String,
@@ -766,6 +768,32 @@ pub(crate) fn launch_session(
         player,
         Some(started),
     )
+}
+
+pub(crate) fn app_pairing_available() -> bool { pair_helper::available() }
+
+pub(crate) fn pair_approved_target(
+    device: &str,
+    target: &Target,
+    live: impl Fn() -> bool,
+    request: impl FnOnce() -> Result<crate::net::session::PairingTicket, String>,
+) -> Result<(), String> {
+    if target.address != sunshine_route::BRIDGE || !live() || !app_pairing_available() {
+        return Err("应用内配对需要当前已获批的串流通道".into());
+    }
+    let profile = session_profile(device, &target.identity, true)?;
+    if has_pairing(&profile, &target.identity) { return Ok(()); }
+    fs::create_dir_all(&profile).and_then(|_| fs::OpenOptions::new()
+        .create(true).append(true).open(profile.join("portable.dat")))
+        .map_err(|err| format!("无法准备本地配对目录：{err}"))?;
+    let ticket = request()?;
+    pair_helper::run(&profile, &target.identity, ticket.request, ticket.pin, ticket.certificate,
+        || live() && Instant::now() < ticket.deadline)?;
+    if !live() || !has_pairing(&profile, &target.identity) {
+        return Err("串流通道已断开或配对记录未保存".into());
+    }
+    ticket.complete();
+    Ok(())
 }
 
 fn check_identity(expected: &str, identity: &str) -> Result<(), String> {

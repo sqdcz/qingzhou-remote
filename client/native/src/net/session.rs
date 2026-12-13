@@ -918,9 +918,42 @@ pub struct ViewerStats {
     pub frames: u64,
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+struct PairingState {
+    available: bool,
+    pending: Option<([u8; 16], mpsc::SyncSender<Option<[u8; 32]>>)>,
+}
+
+#[cfg(windows)]
+pub(crate) struct PairingTicket {
+    pub request: [u8; 16],
+    pub pin: u16,
+    pub certificate: [u8; 32],
+    pub deadline: Instant,
+    outbox: super::transport::Outbox,
+    active: bool,
+}
+
+#[cfg(windows)]
+impl PairingTicket {
+    pub fn complete(mut self) { self.active = false; }
+}
+
+#[cfg(windows)]
+impl Drop for PairingTicket {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.outbox.try_send_raw(Kind::Control, &serialize(&Control::CancelStreamPairing { request: self.request }));
+        }
+    }
+}
+
 pub struct Viewer {
     pub(crate) peer_closed: Arc<AtomicBool>,
     sunshine: sunshine_stream::Endpoint,
+    #[cfg(windows)]
+    pairing: Arc<Mutex<PairingState>>,
     host_permissions: Arc<Mutex<Option<HostPermissions>>>,
     stop: Arc<AtomicBool>,
     #[cfg(test)]
@@ -956,6 +989,61 @@ impl Viewer {
         move || endpoint.start().recv_timeout(Duration::from_secs(4)).map_err(|_| "串流启动超时或会话结束".to_string())?
     }
 
+    #[cfg(windows)]
+    pub(crate) fn supports_app_pairing(&self) -> bool {
+        self.pairing.lock().unwrap().available
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn pairing_alive(&self) -> impl Fn() -> bool + Clone + Send + 'static {
+        let stop = self.stop.clone();
+        let grants = self.host_permissions.clone();
+        move || !stop.load(Ordering::Acquire) && grants.lock().unwrap().is_some_and(|p| p.sunshine_stream)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn pairing_starter(&self) -> impl FnOnce() -> Result<PairingTicket, String> + Send + 'static {
+        let state = self.pairing.clone();
+        let outbox = self.outbox();
+        let live = self.pairing_alive();
+        move || {
+            if !live() { return Err("请先连接并获得电脑端授权".into()); }
+            let request = qzoj_proto::crypto::random_secret()[..16].try_into().unwrap();
+            let pin = loop {
+                let candidate = u16::from_be_bytes(qzoj_proto::crypto::random_secret()[..2].try_into().unwrap());
+                if candidate < 60000 { break candidate % 10000; }
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            {
+                let mut state = state.lock().unwrap();
+                if !state.available || state.pending.is_some() { return Err("当前无法发起应用内配对".into()); }
+                state.pending = Some((request, tx));
+            }
+            let result = (|| {
+                let payload = zeroize::Zeroizing::new(serialize(&Control::RequestStreamPairing { request, pin }));
+                outbox.try_send_raw(Kind::Control, &payload)?;
+                let deadline = Instant::now() + Duration::from_secs(48);
+                while live() && Instant::now() < deadline {
+                    match rx.recv_timeout(Duration::from_millis(150)) {
+                        Ok(Some(certificate)) if live() => return Ok(PairingTicket {
+                            request, pin, certificate, deadline: Instant::now() + Duration::from_secs(20),
+                            outbox: outbox.clone(), active: true,
+                        }),
+                        Ok(_) => return Err("电脑端取消了配对或共享未就绪".into()),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+                Err("等待电脑端确认配对超时或通道已断开".into())
+            })();
+            state.lock().unwrap().pending.take();
+            if result.is_err() {
+                let _ = outbox.try_send_raw(Kind::Control, &serialize(&Control::CancelStreamPairing { request }));
+            }
+            result
+        }
+    }
+
     /// 起一个主控端会话。`conn` 已经建好（P2P 或中继都行）。
     #[cfg(test)]
     pub fn start(conn: Conn, screen: (u32, u32), codec: u8, stop: Arc<AtomicBool>) -> Viewer {
@@ -986,6 +1074,8 @@ impl Viewer {
         let input_fault = Arc::new(AtomicBool::new(false));
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<Control>();
         let host_permissions = Arc::new(Mutex::new(None::<HostPermissions>));
+        #[cfg(windows)]
+        let pairing = Arc::new(Mutex::new(PairingState::default()));
         let peer_closed = Arc::new(AtomicBool::new(false));
         let stream_out = conn.outbox();
         let sunshine = sunshine_stream::Endpoint::new(false, stop.clone(), move |p| stream_out.send_sunshine(p));
@@ -1097,6 +1187,8 @@ impl Viewer {
             #[cfg(test)]
             let mut video_bytes = 0u64;
             let grants = host_permissions.clone();
+            #[cfg(windows)]
+            let pairing_state = pairing.clone();
             let closed = peer_closed.clone();
             let ping_sent_rcv = ping_sent.clone();
             let rtt_rcv = rtt.clone();
@@ -1173,6 +1265,25 @@ impl Viewer {
                             }
                             Some((Kind::Control, payload)) => {
                                 let control = decode::<Control>(&payload);
+                                #[cfg(windows)]
+                                if grants.lock().unwrap().is_some_and(|p| p.sunshine_stream) {
+                                    match &control {
+                                        Ok(Control::StreamPairingAvailable) => pairing_state.lock().unwrap().available = true,
+                                        Ok(Control::StreamPairingReady { request, certificate_sha256 }) => {
+                                            let guard = pairing_state.lock().unwrap();
+                                            if let Some((_, tx)) = guard.pending.as_ref().filter(|(id, _)| id == request) {
+                                                let _ = tx.try_send(Some(*certificate_sha256));
+                                            }
+                                        }
+                                        Ok(Control::StreamPairingFailed { request }) => {
+                                            let guard = pairing_state.lock().unwrap();
+                                            if let Some((_, tx)) = guard.pending.as_ref().filter(|(id, _)| id == request) {
+                                                let _ = tx.try_send(None);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 if matches!(control, Ok(Control::Disconnect)) {
                                     closed.store(true, Ordering::Release);
                                     break;
@@ -1294,6 +1405,8 @@ impl Viewer {
             peer_closed,
             sunshine,
             host_permissions,
+            #[cfg(windows)]
+            pairing,
             stop,
             #[cfg(test)]
             inputs,

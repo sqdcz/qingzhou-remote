@@ -1,0 +1,65 @@
+name: Build Windows pairing helper
+permissions:
+  contents: read
+on:
+  workflow_dispatch:
+  push:
+    branches: [ui30]
+    paths:
+      - ".github/workflows/build-pair-helper.yml"
+      - "deploy/windows/moonlight-v6.2.0-qingzhou-pair-helper.patch"
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/checkout@v5
+      with:
+        repository: moonlight-stream/moonlight-qt
+        ref: de2467e433821664cdd2224aad8c89a625be1ad9
+        path: moonlight-qt
+        submodules: recursive
+        persist-credentials: false
+    - name: Apply the pinned patch
+      working-directory: moonlight-qt
+      run: |
+        $patch = "${{ github.workspace }}/deploy/windows/moonlight-v6.2.0-qingzhou-pair-helper.patch"
+        git apply --check --whitespace=error-all $patch
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        git apply --whitespace=error-all $patch
+    - name: Download the upstream build dependencies
+      working-directory: moonlight-qt
+      run: powershell ./setup-deps.ps1
+    - uses: jurplel/install-qt-action@v4
+      with:
+        version: "6.12.0"
+        arch: win64_msvc2022_64
+        tools: tools_qtcreator_gui
+        cache: true
+        set-env: false
+        add-tools-to-path: false
+        aqtsource: 'git+https://github.com/miurahr/aqtinstall.git@073e34d7c2ab4ae6961ed7cca690b3abd5ba5a7e'
+    - name: Build the pairing helper
+      working-directory: moonlight-qt
+      shell: cmd
+      env:
+        QINGZHOU_PAIR_HELPER: "1"
+        QT_PATH: ${{ runner.workspace }}\Qt\6.12.0\msvc2022_64\bin
+      run: |
+        set "PATH=%QT_PATH%;%PATH%"
+        scripts\build-arch.bat Release x64
+    - name: Archive the x64 deployment
+      run: |
+        $dir = "moonlight-qt/build/deploy-x64-release"
+        if (!(Test-Path "$dir/Moonlight.exe")) { throw "Missing pairing helper executable" }
+        Compress-Archive "$dir/*" MoonlightPairHelper-x64.zip
+        $sha = (Get-FileHash MoonlightPairHelper-x64.zip).Hash.ToLowerInvariant()
+        "$sha  MoonlightPairHelper-x64.zip" | Set-Content -Encoding ascii SHA256SUMS.txt
+    - uses: actions/upload-artifact@v6
+      with:
+        name: Windows-x64-pairing-helper
+        path: |
+          MoonlightPairHelper-x64.zip
+          SHA256SUMS.txt
+        if-no-files-found: error
