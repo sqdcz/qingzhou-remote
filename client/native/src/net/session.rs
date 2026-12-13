@@ -1,25 +1,26 @@
-//! 会话两端。
-//!
-//! - [`Host`]：被控端。抓屏、编码、发；收输入、注入。
-//! - [`Viewer`]：主控端。收帧、解码、合成画布；把自己的输入发过去。
-//!
-//! 两者共用同一条 [`Conn`]，都在后台线程里跑，通过 channel 和 UI 通信。
-//! UI 线程只做两件事：每帧取一张最新的画布（`Viewer::take_image`）、
-//! 把鼠标键盘事件塞进队列（`Viewer::input`）。
+//! 设备 ID 会话负责加密、授权、Sunshine 桥接和辅助工具。
+//! 旧画面和输入路径只用于历史回归测试。
 
+#[cfg(test)]
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::Condvar;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use qzoj_proto::*;
 
+#[cfg(test)]
 use super::codec::Encoder;
+#[cfg(test)]
 use super::jpegdec;
 use super::transport::Conn;
-use crate::platform::{self, Capturer, Injector};
+use crate::platform;
+#[cfg(test)]
+use crate::platform::{Capturer, Injector};
 
 mod cursor;
 pub use cursor::RemoteCursor;
@@ -46,8 +47,10 @@ pub struct Canvas {
 
 use qzoj_proto::permissions::HostPermissions;
 
+#[cfg(test)]
 const INPUT_QUEUE_LIMIT: usize = 256;
 
+#[cfg(test)]
 #[derive(Default)]
 struct InputQueue {
     pending: Mutex<VecDeque<(Instant, InputKind)>>,
@@ -55,10 +58,12 @@ struct InputQueue {
     injected: AtomicBool,
 }
 
+#[cfg(test)]
 fn pointer_move(event: &InputKind) -> bool {
     matches!(event, InputKind::Mouse { action: MouseKind::Move, .. })
 }
 
+#[cfg(test)]
 impl InputQueue {
     fn push(&self, event: InputKind) -> bool {
         let mut pending = self.pending.lock().unwrap();
@@ -90,6 +95,7 @@ impl InputQueue {
     }
 }
 
+#[cfg(test)]
 fn run_input_injector(
     injector: &mut dyn Injector,
     inputs: &InputQueue,
@@ -113,6 +119,7 @@ fn run_input_injector(
     }
 }
 
+#[cfg(test)]
 /// Optional local stage timings. No clock synchronization or payload logging.
 struct VideoTimings {
     since: Instant,
@@ -123,6 +130,7 @@ struct VideoTimings {
     blocked: Duration,
 }
 
+#[cfg(test)]
 impl VideoTimings {
     fn enabled(stages: &'static str) -> Option<Self> {
         (std::env::var("QZ_VIDEO_TIMINGS").as_deref() == Ok("1")).then(|| Self {
@@ -187,21 +195,34 @@ struct FrameGeometry {
 }
 
 impl Host {
-    /// 起一个被控端会话
-    ///
-    /// `quality` 0/1/2；`on_denied` 在上层已经校验过密码，这里只负责跑
-    pub fn start(conn: Conn, quality: u8, codec: u8, stop: Arc<AtomicBool>, permissions: HostPermissions) -> Host {
+    pub fn start(conn: Conn, quality: u8, codec: u8, stop: Arc<AtomicBool>, mut permissions: HostPermissions) -> Host {
+        let stream_only = codec == CODEC_SUNSHINE;
+        #[cfg(not(test))]
+        let _ = quality;
+        if stream_only { permissions.input = false; }
         let outbox = conn.outbox();
         let _ = outbox.send_raw(Kind::Control, &serialize(&Control::HostPermissions(permissions)));
-        let mut cap0 = platform::capturer();
-        let screen = cap0.size();
-        let backend = (cap0.backend().to_string(), platform::injector().backend().to_string());
+        let (screen, backend) = if stream_only {
+            ((0, 0), ("Sunshine".into(), "Moonlight".into()))
+        } else {
+            #[cfg(not(test))]
+            unreachable!("unsupported session negotiated");
+            #[cfg(test)]
+            {
+                let mut cap0 = platform::capturer();
+                let screen = cap0.size();
+                (screen, (cap0.backend().to_string(), platform::injector().backend().to_string()))
+            }
+        };
         let status = Arc::new(Mutex::new(String::new()));
         let input_error = Arc::new(Mutex::new(None));
-        let inputs = Arc::new(InputQueue::default());
+        #[cfg(test)]
+        let inputs = (!stream_only).then(|| Arc::new(InputQueue::default()));
+        #[cfg(test)]
         let geometry = Arc::new(Mutex::new(FrameGeometry { origin: (0, 0), source: screen, encoded: screen }));
 
-        if permissions.input {
+        #[cfg(test)]
+        if let Some(inputs) = inputs.as_ref().filter(|_| permissions.input) {
             let inject_stop = stop.clone();
             let inject_inputs = inputs.clone();
             let inject_error = input_error.clone();
@@ -220,8 +241,7 @@ impl Host {
         // 接收线程持有连接，其余线程各自保留发送端。
         let clip_out = conn.outbox();
 
-        // 远程终端与端口转发的共享状态。
-        // 放在采集线程外面：终端要在会话结束后仍能关掉，不能跟着采集线程一起没。
+        // 工具和串流共用会话停止标志，分别处理数据。
         let term_slot: Arc<Mutex<Option<crate::term::Terminal>>> = Arc::new(Mutex::new(None));
         let tunnels: Arc<Mutex<std::collections::HashMap<u32, std::net::TcpStream>>> =
             Arc::new(Mutex::new(std::collections::HashMap::new()));
@@ -229,34 +249,60 @@ impl Host {
         let term_for_cap = term_slot.clone();
         let tunnels_for_cap = tunnels.clone();
 
-        // ---- 采集 + 发送线程 ----
+        // 收包线程不等待工具 I/O。
         let out = conn.outbox();
         let (other_tx, other_rx) = mpsc::channel();
         let peer_closed = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
         let activity = inputs.clone();
         {
             let recv_stop = stop.clone();
+            #[cfg(test)]
             let geometry = geometry.clone();
+            #[cfg(test)]
             let input_error = input_error.clone();
             let closed = peer_closed.clone();
             let receiver = thread::Builder::new().name("qz-host-recv".into()).spawn(move || {
+                #[cfg(test)]
                 let deliver = |event| {
-                    if inputs.push(event) { return true; }
+                    if inputs.as_ref().is_some_and(|queue| queue.push(event)) { return true; }
                     *input_error.lock().unwrap() = Some("键鼠积压，已结束会话以释放按键".into());
                     false
                 };
-                if route_host_packets(conn, permissions, &recv_stop, &geometry, deliver, &other_tx) { closed.store(true, Ordering::Release); }
+                if route_host_packets(
+                    conn, permissions, &recv_stop,
+                    #[cfg(test)] &geometry,
+                    #[cfg(test)] deliver,
+                    &other_tx,
+                ) { closed.store(true, Ordering::Release); }
                 recv_stop.store(true, Ordering::Relaxed);
             });
             if let Err(e) = receiver {
-                *status.lock().unwrap() = format!("输入接收线程启动失败：{e}");
+                *status.lock().unwrap() = format!("会话接收线程启动失败：{e}");
                 stop.store(true, Ordering::Relaxed);
             }
         }
-        let status_cap = status.clone();
-        {
+        if stream_only {
+            let done = stop.clone();
+            let worker = thread::Builder::new().name("qz-host-tools".into()).spawn(move || {
+                let mut files = crate::file_transfer::Receiver::new(crate::file_transfer::progress_map());
+                while let Ok((kind, payload)) = other_rx.recv() {
+                    if done.load(Ordering::Acquire) { break; }
+                    dispatch_tools(kind, payload, &out, &mut files, &term_for_cap, &tunnels_for_cap, &done);
+                }
+            });
+            if let Err(e) = worker {
+                *status.lock().unwrap() = format!("辅助工具线程启动失败：{e}");
+                stop.store(true, Ordering::Release);
+            }
+        } else {
+            #[cfg(test)]
+            let activity = activity.expect("legacy input queue");
+            #[cfg(test)]
             let stop = stop.clone();
-            let status = status_cap.clone();
+            #[cfg(test)]
+            let status = status.clone();
+            #[cfg(test)]
             thread::Builder::new()
                 .name("qz-capture".into())
                 .spawn(move || {
@@ -479,8 +525,8 @@ fn route_host_packets(
     mut conn: Conn,
     permissions: HostPermissions,
     stop: &Arc<AtomicBool>,
-    geometry: &Mutex<FrameGeometry>,
-    mut deliver_input: impl FnMut(InputKind) -> bool,
+    #[cfg(test)] geometry: &Mutex<FrameGeometry>,
+    #[cfg(test)] mut deliver_input: impl FnMut(InputKind) -> bool,
     others: &Sender<(Kind, Vec<u8>)>,
 ) -> bool {
     let mut peer_closed = false;
@@ -505,6 +551,7 @@ fn route_host_packets(
             }
             Ok((kind, _)) if !permissions.allows(kind) => continue,
             Ok((Kind::SunshineStream, payload)) => { if let Some(s) = &sunshine { s.receive(payload); } }
+            #[cfg(test)]
             Ok((Kind::Input, payload)) => {
                 if let Ok(mut event) = decode::<InputEvent>(&payload) {
                     if let InputKind::Mouse { x, y, .. } = &mut event.kind {
@@ -519,7 +566,11 @@ fn route_host_packets(
             Ok((Kind::Control, payload)) => match decode::<Control>(&payload) {
                 Ok(Control::Disconnect) => { peer_closed = true; break; }
                 Ok(Control::Ping(t)) => { let _ = replies.try_send(Msg::Control(Control::Pong(t))); }
-                Ok(_) => if others.send((Kind::Control, payload)).is_err() { break; },
+                #[cfg(test)]
+                Ok(_) if geometry.lock().unwrap().source != (0, 0) => {
+                    if others.send((Kind::Control, payload)).is_err() { break; }
+                }
+                Ok(_) => {}
                 Err(_) => {}
             },
             Ok(packet) => if others.send(packet).is_err() { break; },
@@ -531,11 +582,7 @@ fn route_host_packets(
     peer_closed
 }
 
-/// 被控端：处理一条从主控端发来的报文（输入、控制、文件、终端、转发）。
-///
-/// 单独抽成函数，而不是留在一个巨型 `match` 里，是为了让采集线程的主循环
-/// 保持"取报文 → 抓屏 → 发送"三段清楚。终端/转发会在里面 spawn 线程、加锁，
-/// 混在抓屏循环里很容易写出"某一路出错整条会话停摆"的代码。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_to_host(
     kind: Kind,
@@ -597,6 +644,20 @@ fn dispatch_to_host(
                 }
             }
         }
+        _ => dispatch_tools(kind, payload, out, recv_files, term_slot, tunnels, stop),
+    }
+}
+
+fn dispatch_tools(
+    kind: Kind,
+    payload: Vec<u8>,
+    out: &super::transport::Outbox,
+    recv_files: &mut crate::file_transfer::Receiver,
+    term_slot: &Arc<Mutex<Option<crate::term::Terminal>>>,
+    tunnels: &Arc<Mutex<std::collections::HashMap<u32, std::net::TcpStream>>>,
+    stop: &Arc<AtomicBool>,
+) {
+    match kind {
         Kind::Clipboard => {
             if let Ok(msg) = decode::<ClipboardMsg>(&payload) {
                 if !msg.text.is_empty() {
@@ -819,11 +880,12 @@ pub struct Viewer {
     sunshine: sunshine_stream::Endpoint,
     host_permissions: Arc<Mutex<Option<HostPermissions>>>,
     stop: Arc<AtomicBool>,
-    inputs: Arc<InputQueue>,
+    #[cfg(test)]
+    inputs: Option<Arc<InputQueue>>,
     input_fault: Arc<AtomicBool>,
     /// 控制指令（画质/关键帧/断开）走这里，与输入事件分开
     control_tx: Sender<Control>,
-    canvas: Arc<Mutex<Canvas>>,
+    canvas: Option<Arc<Mutex<Canvas>>>,
     fps: Arc<AtomicU32>,
     kbps: Arc<AtomicU32>,
     sent: Arc<super::transport::AtomicCounter>,
@@ -840,6 +902,8 @@ pub struct Viewer {
 }
 
 impl Viewer {
+    pub fn is_stream_only(&self) -> bool { self.canvas.is_none() }
+
     pub fn start_sunshine_stream_async(&self) -> mpsc::Receiver<Result<(),String>> { self.sunshine.start() }
     pub fn start_sunshine_stream(&self) -> Result<(),String> {
         self.start_sunshine_stream_async().recv_timeout(Duration::from_secs(4)).map_err(|_| "串流启动超时或会话结束".to_string())?
@@ -856,7 +920,14 @@ impl Viewer {
     }
 
     pub fn start_for_peer(conn: Conn, screen: (u32, u32), codec: u8, stop: Arc<AtomicBool>, host_id: String, session: SessionId) -> Viewer {
-        let canvas = Arc::new(Mutex::new(Canvas {
+        #[cfg(test)]
+        let stream_only = codec == CODEC_SUNSHINE;
+        #[cfg(not(test))]
+        debug_assert_eq!(codec, CODEC_SUNSHINE);
+        #[cfg(not(test))]
+        let canvas: Option<Arc<Mutex<Canvas>>> = None;
+        #[cfg(test)]
+        let canvas = (!stream_only).then(|| Arc::new(Mutex::new(Canvas {
             cursor_embedded: false,
             cursor: RemoteCursor::default(),
             width: screen.0.max(1),
@@ -866,8 +937,9 @@ impl Viewer {
             at: Instant::now(),
             frames: 0,
             keys: 0,
-        }));
-        let inputs = Arc::new(InputQueue::default());
+        })));
+        #[cfg(test)]
+        let inputs = (!stream_only).then(|| Arc::new(InputQueue::default()));
         let input_fault = Arc::new(AtomicBool::new(false));
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<Control>();
         let host_permissions = Arc::new(Mutex::new(None::<HostPermissions>));
@@ -880,11 +952,15 @@ impl Viewer {
         let sent = conn.sent.clone();
         let recv = conn.recv.clone();
         let out = conn.outbox();
-        let _ = out.send_raw(Kind::Control, &serialize(&Control::CursorSubscribe));
+        #[cfg(test)]
+        if !stream_only {
+            let _ = out.send_raw(Kind::Control, &serialize(&Control::CursorSubscribe));
+        }
         let rtt = Arc::new(AtomicU32::new(u32::MAX));
         let ping_sent = Arc::new(AtomicU64::new(0));
+        #[cfg(test)]
         let (input_delay_tx, input_delay_rx) = mpsc::sync_channel::<(Duration, Duration)>(1);
-        crate::app::log_line("远程画面接收启动");
+        crate::app::log_line("会话接收启动");
 
         // ---- 控制指令发送线程：定期 Ping 测延迟 ----
         {
@@ -898,6 +974,7 @@ impl Viewer {
                     while !ping_stop.load(Ordering::Relaxed) {
                         if last.elapsed() >= Duration::from_secs(1) {
                             last = Instant::now();
+                            #[cfg(test)]
                             if let Ok((input_wait, outbox_wait)) = input_delay_rx.try_recv() {
                                 crate::app::log_line(&format!(
                                     "输入发送积压：本地队列 {} ms，发件箱提交 {} ms",
@@ -963,14 +1040,18 @@ impl Viewer {
                 .ok();
         }
 
-        // ---- 收帧线程 ----
+        // ---- 会话接收线程 ----
         {
+            #[cfg(test)]
             let canvas = canvas.clone();
             let stop = stop.clone();
+            #[cfg(test)]
             let kbps = kbps.clone();
             let stream_rx = sunshine.clone();
             let mut conn = conn;
+            #[cfg(test)]
             let fps = fps.clone();
+            #[cfg(test)]
             let mut video_bytes = 0u64;
             let grants = host_permissions.clone();
             let closed = peer_closed.clone();
@@ -979,12 +1060,16 @@ impl Viewer {
             thread::Builder::new()
                 .name("qz-view-recv".into())
                 .spawn(move || {
+                    #[cfg(test)]
                     let mut got = 0u32;
+                    #[cfg(test)]
                     let mut tiled_refresh = false;
-                    let mut timings = VideoTimings::enabled("decode/canvas_lock/canvas_write");
+                    #[cfg(test)]
+                    let mut timings = if stream_only { None } else { VideoTimings::enabled("decode/canvas_lock/canvas_write") };
+                    #[cfg(test)]
                     let mut last_stat = Instant::now();
-                    // 解码器（特别是 H.264）必须一直活着：帧间参考靠它保存上一帧
-                    let mut dec = super::videodec::Decoder::new(codec);
+                    #[cfg(test)]
+                    let mut dec = (!stream_only).then(|| super::videodec::Decoder::new(codec));
                     let mut recv_files = crate::file_transfer::Receiver::new(crate::file_transfer::progress_map());
                     let file_out = conn.outbox();
                     let tools_tx = tools_tx.clone();
@@ -994,7 +1079,9 @@ impl Viewer {
                         }
                         match conn.recv_timeout(Duration::from_millis(50)).ok() {
                             Some((Kind::SunshineStream, payload)) => stream_rx.receive(payload),
+                            #[cfg(test)]
                             Some((Kind::Video, payload)) => {
+                                let (Some(dec), Some(canvas)) = (&mut dec, &canvas) else { continue };
                                 let Ok(vf) = decode::<VideoFrame>(&payload) else { continue };
                                 video_bytes += vf.data.len() as u64;
                                 if !valid_video_size(vf.screen_w, vf.screen_h) || vf.w == 0 || vf.h == 0
@@ -1043,23 +1130,33 @@ impl Viewer {
                             }
                             Some((Kind::Control, payload)) => {
                                 let control = decode::<Control>(&payload);
-                                if matches!(control, Ok(Control::Disconnect)) { break; }
+                                if matches!(control, Ok(Control::Disconnect)) {
+                                    closed.store(true, Ordering::Release);
+                                    break;
+                                }
                                 if let Ok(Control::DeviceChallenge(challenge)) = control {
                                     let bound = qzoj_proto::crypto::bound_device_challenge(&challenge, &host_id, session);
                                     if let Ok(proof) = crate::identity::sign_challenge(&bound) {
                                         let _ = file_out.send_raw(Kind::Control, &serialize(&proof));
-                                        let _ = file_out.send_raw(Kind::Control, &serialize(&Control::CursorSubscribe));
+                                        #[cfg(test)]
+                                        if !stream_only {
+                                            let _ = file_out.send_raw(Kind::Control, &serialize(&Control::CursorSubscribe));
+                                        }
                                     }
                                 } else if let Ok(Control::HostPermissions(p)) = control {
                                     *grants.lock().unwrap() = Some(p);
-                                } else if matches!(control, Ok(Control::CursorEmbedded)) {
-                                    let mut c = canvas.lock().unwrap();
-                                    c.cursor_embedded = true;
-                                    c.cursor = RemoteCursor::default();
-                                } else if let Ok(Control::CursorFeedback(update)) = control {
-                                    let mut c = canvas.lock().unwrap();
-                                    let version = c.version;
-                                    if c.cursor.apply(update, version) { c.cursor_embedded = false; }
+                                } else if let Ok(Control::CursorEmbedded | Control::CursorFeedback(_)) = &control {
+                                    #[cfg(test)]
+                                    if let Some(canvas) = &canvas {
+                                        let mut c = canvas.lock().unwrap();
+                                        if let Ok(Control::CursorFeedback(update)) = control {
+                                            let version = c.version;
+                                            if c.cursor.apply(update, version) { c.cursor_embedded = false; }
+                                        } else {
+                                            c.cursor_embedded = true;
+                                            c.cursor = RemoteCursor::default();
+                                        }
+                                    }
                                 } else if let Ok(Control::Pong(t)) = control {
                                     let sent_at = ping_sent_rcv.load(Ordering::Relaxed);
                                     if t <= sent_at && sent_at - t < 30_000 {
@@ -1099,9 +1196,9 @@ impl Viewer {
                             }
                             None => {}
                         }
-                        // 每秒统计一次
-                        let el = last_stat.elapsed();
-                        if el >= Duration::from_secs(1) {
+                        #[cfg(test)]
+                        if !stream_only && last_stat.elapsed() >= Duration::from_secs(1) {
+                            let el = last_stat.elapsed();
                             let f = got as f32 / el.as_secs_f32();
                             fps.store((f * 10.0) as u32, Ordering::Relaxed);
                             let bytes = std::mem::take(&mut video_bytes);
@@ -1111,13 +1208,15 @@ impl Viewer {
                         }
                     }
                     conn.close();
-                    canvas.lock().unwrap().cursor = RemoteCursor::default();
+                    #[cfg(test)]
+                    if let Some(canvas) = canvas { canvas.lock().unwrap().cursor = RemoteCursor::default(); }
                     stop.store(true, Ordering::Relaxed);
                 })
                 .ok();
         }
         // ---- 发输入线程 ----
-        {
+        #[cfg(test)]
+        if let Some(inputs) = &inputs {
             let send_stop = stop.clone();
             let out = out.clone();
             let send_inputs = inputs.clone();
@@ -1153,6 +1252,7 @@ impl Viewer {
             sunshine,
             host_permissions,
             stop,
+            #[cfg(test)]
             inputs,
             input_fault,
             control_tx: ctrl_tx,
@@ -1190,8 +1290,10 @@ impl Viewer {
     }
 
     pub fn input(&self, event: InputKind) {
-        if self.stop.load(Ordering::Acquire) { return; }
-        if !self.inputs.push(event) {
+        #[cfg(not(test))]
+        let _ = event;
+        #[cfg(test)]
+        if !self.expired() && self.inputs.as_ref().is_some_and(|queue| !queue.push(event)) {
             self.input_fault.store(true, Ordering::Release);
             self.stop.store(true, Ordering::Release);
         }
@@ -1203,6 +1305,7 @@ impl Viewer {
 
     /// 发控制指令（画质、关键帧等）
     pub fn control(&self, c: Control) {
+        if self.is_stream_only() && !matches!(c, Control::Disconnect | Control::Ping(_) | Control::Pong(_)) { return; }
         let _ = self.control_tx.send(c);
     }
 
@@ -1214,7 +1317,7 @@ impl Viewer {
 
     /// 取画布副本（只有版本变了才需要调用方重传纹理）
     pub fn snapshot(&self) -> Option<(u64, u32, u32, Vec<u8>)> {
-        let c = self.canvas.lock().ok()?;
+        let c = self.canvas.as_ref()?.lock().ok()?;
         if c.pixels.is_empty() {
             return None;
         }
@@ -1222,12 +1325,12 @@ impl Viewer {
     }
 
     pub fn version(&self) -> u64 {
-        self.canvas.lock().map(|c| c.version).unwrap_or(0)
+        self.with_canvas(|c| c.version).unwrap_or(0)
     }
 
     /// 直接读画布，不拷贝。用完要尽快放手（持锁期间别做重活）
     pub fn with_canvas<R>(&self, f: impl FnOnce(&Canvas) -> R) -> Option<R> {
-        self.canvas.lock().ok().map(|c| f(&c))
+        self.canvas.as_ref()?.lock().ok().map(|c| f(&c))
     }
 
     pub fn video_bitrate_kbps(&self) -> u64 {
@@ -1235,7 +1338,7 @@ impl Viewer {
     }
 
     pub fn stats(&self) -> ViewerStats {
-        let (frames, _keys) = self.canvas.lock().map(|c| (c.frames, c.keys)).unwrap_or((0, 0));
+        let frames = self.with_canvas(|c| c.frames).unwrap_or(0);
         ViewerStats {
             fps: self.fps.load(Ordering::Relaxed) as f32 / 10.0,
             kbps: self.kbps.load(Ordering::Relaxed) as f32,
@@ -1259,6 +1362,7 @@ impl Viewer {
 }
 
 
+#[cfg(test)]
 /// 把解码出来的小图贴到大画布上
 fn blit(c: &mut Canvas, img: &jpegdec::Decoded, x0: u32, y0: u32) {
     let cw = c.width;
@@ -1288,7 +1392,11 @@ pub fn auth_digest(pwd: &str, session: SessionId) -> [u8; 32] {
     qzoj_proto::crypto::auth_digest(pwd, session)
 }
 
-/// 主控端握手：证明"我知道这次会话的密码"，顺便拿到被控端真实屏幕尺寸。
+fn legacy_fixture(codecs: u8) -> bool {
+    cfg!(test) && matches!(codecs, CODEC_JPEG | CODEC_H264 | CODEC_ALL)
+}
+
+/// 主控端握手：认证并确认纯桥接协议，旧编码仅供测试夹具。
 ///
 /// 这一步是**假直连的唯一可靠判据**。只验证 TCP 能不能连上是不够的：
 /// 服务端给的公网地址在 NAT 后面，端口往往指向别人家的设备，
@@ -1301,8 +1409,10 @@ pub fn handshake_viewer(
     codecs: u8,
     timeout: Duration,
 ) -> Result<(u32, u32, u8), String> {
-    // 先装加密器再发 Auth：被控端一通过校验就会立刻发加密帧，
-    // 等 UI 线程回头再装就晚了，头几帧会被当成解密失败丢掉。
+    if codecs != CODEC_SUNSHINE && !legacy_fixture(codecs) {
+        return Err("仅支持 Sunshine 纯桥接会话".into());
+    }
+    // 认证通过后对方可能立即发送加密控制报文。
     let key = qzoj_proto::crypto::derive_key(pwd, session);
     conn.enable_e2ee(&key, true);
 
@@ -1311,7 +1421,7 @@ pub fn handshake_viewer(
         digest: auth_digest(pwd, session),
         viewer_name: viewer_name.to_string(),
         viewer_platform: Platform::current(),
-        // 老实报出本方会解哪些编码，被控端挑一个能解的
+        // 纯桥接是独立模式，不与旧编码位混用。
         codecs,
     }))?;
 
@@ -1331,12 +1441,17 @@ pub fn handshake_viewer(
                         ack.reason
                     });
                 }
-                let codec = if ack.codec == qzoj_proto::CODEC_H264 {
-                    qzoj_proto::CODEC_H264
-                } else {
-                    qzoj_proto::CODEC_JPEG
-                };
-                return Ok((ack.screen.0, ack.screen.1, codec));
+                if codecs == CODEC_SUNSHINE {
+                    if ack.codec != CODEC_SUNSHINE || ack.screen != (0, 0) {
+                        return Err("对方不支持 Sunshine 纯桥接，请升级被控端".into());
+                    }
+                    return Ok((0, 0, CODEC_SUNSHINE));
+                }
+                #[cfg(test)]
+                if matches!(ack.codec, CODEC_JPEG | CODEC_H264) && codecs & ack.codec != 0 {
+                    return Ok((ack.screen.0, ack.screen.1, ack.codec));
+                }
+                return Err("对方返回了不兼容的会话模式".into());
             }
             Ok((Kind::Bye, _)) => return Err("对方已断开".into()),
             // 握手期间混进来的其他报文直接丢掉，不能当成功
@@ -1434,21 +1549,23 @@ fn handshake_host_with_passwords(
     let key = qzoj_proto::crypto::derive_key(pwd, auth.session);
     conn.enable_e2ee(&key, false);
 
-    // 顺手把真实屏幕尺寸告诉主控端（由调用方传入，测试里可以塞假值）。
-    // 主控端原来硬编码 1920×1080，非 1080p 的被控机上首帧会被按错尺寸建纹理，画面糊成一片。
-    // 编码协商：主控端说它支持什么，这里挑一个双方都能用的。
-    // 之所以要协商而不是直接换 H.264——不协商的话，老客户端收到 H.264 码流
-    // 会解码失败，表现就是"连上了但全黑"。
-    let codec = if auth.codecs & qzoj_proto::CODEC_H264 != 0 {
-        qzoj_proto::CODEC_H264
+    let (codec, screen) = if auth.codecs == CODEC_SUNSHINE {
+        (CODEC_SUNSHINE, (0, 0))
+    } else if legacy_fixture(auth.codecs) {
+        let codec = if auth.codecs & CODEC_H264 != 0 { CODEC_H264 } else { CODEC_JPEG };
+        (codec, screen())
     } else {
-        qzoj_proto::CODEC_JPEG
+        let reason = "仅支持 Sunshine 纯桥接，请升级主控端";
+        conn.send(&Msg::AuthAck(AuthAck {
+            ok: false, reason: reason.into(), screen: (0, 0), codec: CODEC_SUNSHINE,
+        }))?;
+        return Err(reason.into());
     };
 
     conn.send(&Msg::AuthAck(AuthAck {
         ok: true,
         reason: String::new(),
-        screen: screen(),
+        screen,
         codec,
     }))?;
     Ok((codec, auth))
@@ -1481,7 +1598,7 @@ pub fn try_direct_with_progress(
         let Ok(peer) = stream.peer_addr() else { continue };
         let mut conn = Conn::adopt(stream, super::transport::Path::direct(peer.ip()));
         on_tcp();
-        match handshake_viewer(&mut conn, session, pwd, viewer_name, qzoj_proto::CODEC_ALL, Duration::from_millis(1500)) {
+        match handshake_viewer(&mut conn, session, pwd, viewer_name, CODEC_SUNSHINE, Duration::from_millis(1500)) {
             Ok((w, h, codec)) => return Ok((conn, (w, h), codec, started)),
             Err(e) => {
                 crate::app::log_line(&format!("{peer} 握手未通过（{e}），丢弃这条候选"));

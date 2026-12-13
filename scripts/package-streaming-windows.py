@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make a portable Qingzhou + Sunshine + Moonlight Windows x64 bundle.
+"""Build the integrated Windows x64 ZIP and optional NSIS/Inno staging directory.
 
 Provide the two unchanged upstream downloads in --engine-cache. --fetch will
 retrieve missing files from the pinned release URLs. No installer or service is run.
@@ -79,13 +79,50 @@ def add_engine(output, archive, provider, exe):
                 shutil.copyfileobj(src, dst)
 
 
+def stage_installer(bundle, stage):
+    # Generate explicit compile-time lists. Runtime-created pairing data,
+    # certificates and configuration files never enter the uninstall list.
+    install = ['!macro InstallSuite']
+    remove = ['!macro RemoveSuite']
+    inno = []
+    directories = set()
+    previous = None
+    with ZipFile(bundle) as archive:
+        for name in sorted(archive.namelist()):
+            path = PurePosixPath(name)
+            if any(c in name for c in '"${}\r\n'):
+                raise ValueError('Unsupported installer path: ' + name)
+            member = name.replace('/', '\\')
+            directory = ''.join('\\' + part for part in path.parent.parts)
+            if directory != previous:
+                install.append(f'SetOutPath "$INSTDIR{directory}"')
+                previous = directory
+            install.append(f'File "${{PAYLOAD_DIR}}\\files\\{member}"')
+            remove.append(f'Delete "$INSTDIR\\{member}"')
+            inno.append(f'Source: "{{#PayloadDir}}\\files\\{member}"; DestDir: "{{app}}{directory}"; Flags: ignoreversion')
+            directories.update(path.parents)
+            archive.extract(name, stage / 'files')
+    for directory in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+        if directory.parts:
+            relative = '\\'.join(directory.parts)
+            remove.append(f'RMDir "$INSTDIR\\{relative}"')
+    nsis = install + ['!macroend'] + remove + ['!macroend']
+    for name, lines in [('suite.nsh', nsis), ('suite.iss', inno)]:
+        (stage / name).write_text('\n'.join(lines) + '\n', encoding='utf-8-sig')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--client', required=True, type=Path)
     parser.add_argument('--engine-cache', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--stage-dir', type=Path, help='New directory for the installer payload and include files')
     parser.add_argument('--fetch', action='store_true')
     args = parser.parse_args()
+    if args.output.suffix.lower() != '.zip':
+        parser.error('output must be a .zip file')
+    if args.stage_dir and args.stage_dir.exists():
+        parser.error('stage directory already exists')
     if args.output.exists():
         parser.error('output already exists')
     repo = Path(__file__).resolve().parents[1]
@@ -113,6 +150,9 @@ def main():
             bad = check.testzip()
             if bad:
                 raise ValueError('Invalid ZIP member: ' + bad)
+        if args.stage_dir:
+            args.stage_dir.mkdir(parents=True)
+            stage_installer(tmp, args.stage_dir)
         os.replace(tmp, args.output)
         print(digest(args.output), args.output)
     finally:

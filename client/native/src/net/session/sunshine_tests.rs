@@ -100,3 +100,83 @@ fn sunshine_encrypted_session_gate_and_revocation() {
         assert_eq!(s.read(&mut data).unwrap(), 0);
     }
 }
+
+#[test]
+fn sunshine_only_handshake_and_tools_without_a_display() {
+    let (mut client, mut server) = pair();
+    let timeout = Duration::from_secs(3);
+    let grants = HostPermissions {
+        files: true,
+        terminal: true,
+        port_forward: true,
+        sunshine_stream: true,
+        ..Default::default()
+    };
+    let worker = thread::spawn(move || {
+        let (codec, auth) = handshake_host_auth(
+            &mut server,
+            Some(SID),
+            "stream",
+            || panic!("screen queried"),
+            timeout,
+        )
+        .unwrap();
+        assert_eq!((auth.codecs, codec), (0x80, 0x80));
+        Host::start(server, 1, codec, Arc::new(AtomicBool::new(false)), grants)
+    });
+    let (w, h, codec) =
+        handshake_viewer(&mut client, SID, "stream", "test", 0x80, timeout).unwrap();
+    assert_eq!((w, h, codec), (0, 0, 0x80));
+    let host = worker.join().unwrap();
+    assert_eq!(host.screen, (0, 0));
+    // Exercise encrypted HELLO/READY without binding the desktop GameStream ports.
+    let hello = b"QZS1\x01\0\0\0\x07\0\0";
+    client.send_raw(Kind::SunshineStream, hello).unwrap();
+    let (kind, bytes) = client.recv_timeout(timeout).unwrap();
+    assert_eq!(kind, Kind::Control);
+    assert!(matches!(decode::<Control>(&bytes), Ok(Control::HostPermissions(p)) if p == grants));
+    assert_eq!(
+        client.recv_timeout(timeout).unwrap(),
+        (Kind::SunshineStream, b"QZS1\x02\0\0\0\x07\0\0".to_vec())
+    );
+    let viewer = Viewer::start(client, (w, h), codec, Arc::new(AtomicBool::new(false)));
+    assert!(viewer.is_stream_only());
+    assert!(viewer.inputs.is_none());
+    assert!(viewer.with_canvas(|_| ()).is_none());
+    assert!(viewer.snapshot().is_none());
+    let until = Instant::now() + timeout;
+    while viewer.rtt_ms().is_none() {
+        assert!(Instant::now() < until, "no encrypted pong");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(viewer.stats().frames, 0);
+    viewer.stop();
+    host.shutdown();
+}
+
+#[test]
+fn sunshine_only_rejects_legacy_or_nonzero_screen_ack() {
+    for (codec, screen) in [
+        (CODEC_JPEG, (0, 0)),
+        (CODEC_H264, (1280, 720)),
+        (0x80, (1, 0)),
+    ] {
+        let (mut client, mut server) = pair();
+        let timeout = Duration::from_secs(3);
+        let worker = thread::spawn(move || {
+            assert_eq!(server.recv_timeout(timeout).unwrap().0, Kind::Auth);
+            server
+                .send(&Msg::AuthAck(AuthAck {
+                    ok: true,
+                    reason: String::new(),
+                    screen,
+                    codec,
+                }))
+                .unwrap();
+            server
+        });
+        let err = handshake_viewer(&mut client, SID, "stream", "test", 0x80, timeout).unwrap_err();
+        assert!(err.contains("Sunshine"));
+        worker.join().unwrap().close();
+    }
+}

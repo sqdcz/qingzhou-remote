@@ -133,13 +133,13 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
     }
     var formError by rememberSaveable { mutableStateOf<String?>(null) }
     val inSession by engine.inSession.collectAsStateWithLifecycle()
+    val grants by engine.permissions.collectAsStateWithLifecycle()
     val progress = ConnectionProgressState
     val activePeer by engine.peer.collectAsStateWithLifecycle()
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var homePage by rememberSaveable { mutableStateOf(HomePage.Connect) }
     LaunchedEffect(invitation) { if (invitation != null) showSettings = true }
     val sessionId by engine.sessionId.collectAsStateWithLifecycle()
-    var secondaryOn by remember(sessionId) { mutableStateOf(false) }
     val lanDevices by engine.lanDevices.collectAsStateWithLifecycle()
     val online by engine.online.collectAsStateWithLifecycle()
     BackHandler(enabled = showSettings && !inSession) { showSettings = false }
@@ -155,7 +155,6 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
             val dl = File(ctx.getExternalFilesDir(null), "Downloads").apply { mkdirs() }
             engine.setDownloadDir(dl.absolutePath)
         }
-        engine.codecPreference = Prefs(ctx, peer.trim()).codecPref
         engine.start(server, prefs.deviceId, prefs.deviceName, ctx.filesDir.absolutePath, ctx.noBackupFilesDir.absolutePath, nodePlan.lockedSignal, nodePlan.forcedRelay, nodePlan.mode == "automatic")
         preparedServer = server
     }
@@ -164,7 +163,10 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
         val target = peer.trim()
         formError = connectionFormError(connectMethod, target, server.isNotBlank())
         if (formError != null || starting) return false
-        engine.setCodecPref(Prefs(ctx, target).codecPref)
+        if (!directAllowed(nodePlan.mode)) {
+            formError = "Moonlight 会自行选择地址，无法保证只走指定中继。请先在节点设置中调整策略。"
+            return false
+        }
         progress.connect(target, pwd)
         return true
     }
@@ -189,7 +191,6 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
                 is Event.Offline -> if (e.retry > 0) notify("服务器断开：${e.reason}（${e.retry} 秒后重试）")
                 is Event.Failed -> if (progress.stages.isEmpty()) notify(e.reason)
                 is Event.Ended -> {
-                    secondaryOn = false
                     notify(e.reason)
                 }
                 is Event.IncomingRejected -> notify("${e.from} 想连你，手机版暂不支持被控")
@@ -237,36 +238,15 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
         snackbarHost = { SnackbarHost(snack) },
         containerColor = MaterialTheme.colorScheme.background,
     ) { pad ->
-        // 会话页自己吃掉整块屏（沉浸式），不能套 Scaffold 的内边距，
-        // 否则状态栏那条会被留白，刘海两边是黑的
-        Box(Modifier.fillMaxSize().then(if (inSession) Modifier else Modifier.padding(pad))) {
-            if (inSession) {
+        Box(Modifier.fillMaxSize().padding(pad)) {
+            if (canOpenChannel(inSession, grants)) {
                 androidx.compose.runtime.key(sessionId) {
-                    SessionScreen(
-                        snack = snack,
-                        peer = activePeer.ifBlank { peer },
-                        deviceKey = engine.connectionTarget,
-                        path = progress.path,
-                        plan = nodePlan,
-                        onBack = { engine.disconnect() },
-                        secondaryOn = secondaryOn,
-                        onToggleSecondary = { view ->
-                            val r = view?.visibleRemoteRect()
-                            if (secondaryOn) {
-                                engine.secondary(-1, 0, 0, 0)
-                                secondaryOn = false
-                            } else if (r != null) {
-                                engine.secondary(r[0], r[1], r[2], r[3])
-                                secondaryOn = true
-                            } else {
-                                // 已经铺满整屏了，没有"更小的可见区域"可选
-                            }
-                        },
-                    )
+                    MoonlightChannel(activePeer.ifBlank { peer }, progress.path, nodePlan.mode,
+                        nodePlan.sunshineHosts, engine.handle(), engine::disconnect)
                 }
-            } else if (progress.stages.isNotEmpty()) {
+            } else if (inSession || progress.stages.isNotEmpty()) {
                 BackHandler { progress.leave() }
-                ConnectionProgress(peer, progress.stages, progress.failure, progress.cancelling,
+                ConnectionProgress(peer, progress.stages.ifEmpty { listOf("正在等待对方批准") }, progress.failure, progress.cancelling,
                     direct = ConnectionMethod.forTarget(peer) == ConnectionMethod.LanAddress,
                     onLeave = progress::leave, onRetry = { progress.connect(peer.trim(), pwd) })
             } else if (showSettings) {

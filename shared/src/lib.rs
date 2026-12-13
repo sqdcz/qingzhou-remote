@@ -500,6 +500,9 @@ pub const CODEC_H264: u8 = 2;
 /// 本端"全都会解"的能力位
 pub const CODEC_ALL: u8 = CODEC_JPEG | CODEC_H264;
 
+/// Exclusive transport for Sunshine, never combined with legacy video codec bits.
+pub const CODEC_SUNSHINE: u8 = 0x80;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Auth {
     pub session: SessionId,

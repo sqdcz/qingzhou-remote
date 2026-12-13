@@ -70,7 +70,7 @@ impl Panel {
     fn controls(&mut self, ui: &mut Ui, pal: &Palette, just_enabled: bool) {
         let mut source = usize::from(self.bundled);
         let source_changed = ui.add_enabled_ui(self.engine.is_none(), |ui| {
-            segmented_w(ui, pal, &["使用已有安装", "使用组合包引擎"], &mut source, 110.0)
+            segmented_w(ui, pal, &["使用已有安装", "使用内置引擎"], &mut source, 110.0)
         }).inner;
         self.bundled = source == 1;
         if source_changed {
@@ -84,7 +84,7 @@ impl Panel {
                     path
                 }
                 Err(e) => {
-                    ui.label(format!("无法定位组合包目录：{e}"));
+                    ui.label(format!("无法定位内置目录：{e}"));
                     return;
                 }
             }
@@ -170,10 +170,10 @@ impl Panel {
                     r.installed && !r.responding && !r.management_listening && r.port.is_some()
                 });
             ui.label(
-                "组合包以当前用户运行。配对、日志和配置保存在引擎目录，请解压到自己可写的位置。",
+                "内置 Sunshine 以当前用户运行。配对、日志和配置保存在引擎目录，请解压到自己可写的位置。",
             );
             let start = ui.add_enabled_ui(ready, |ui| {
-                button(ui, pal, "启动组合包 Sunshine", BtnKind::Primary, vec2(154.0, 32.0)).clicked()
+                button(ui, pal, "启动内置 Sunshine", BtnKind::Primary, vec2(154.0, 32.0)).clicked()
             });
             if start.inner {
                 self.engine = Some(background(ui.ctx(), bundle::start));
@@ -239,10 +239,13 @@ impl Panel {
 
 pub(super) fn show(ui: &mut Ui, pal: &Palette) {
     let id = Id::new("sunshine-host-settings");
-    let mut panel = ui.data(|d| d.get_temp::<Panel>(id)).unwrap_or_default();
+    let mut panel = ui.data(|d| d.get_temp::<Panel>(id)).unwrap_or_else(|| Panel {
+        bundled: bundle::directory().is_ok_and(|dir| dir.join("sunshine.exe").is_file()),
+        ..Panel::default()
+    });
     card_ret(ui, pal, Margin::same(16), |ui| {
         let changed = ui.horizontal_wrapped(|ui| {
-            ui.label("本次启用 Sunshine 被控设置");
+            ui.label("启用 Sunshine 共享设置");
             switch(ui, pal, &mut panel.enabled).changed()
         }).inner;
         if changed {
@@ -252,7 +255,7 @@ pub(super) fn show(ui: &mut Ui, pal: &Palette) {
             panel.directory = default_directory();
         }
         if panel.enabled {
-            ui.label("Sunshine 独立管理配对和访问权限。关闭此入口会结束轻舟启动的组合包进程。系统安装由 Windows 服务管理。");
+            ui.label("Sunshine 独立管理配对和访问权限。关闭此入口会结束轻舟启动的内置进程。系统安装由 Windows 服务管理。");
             panel.controls(ui, pal, changed);
         }
     });

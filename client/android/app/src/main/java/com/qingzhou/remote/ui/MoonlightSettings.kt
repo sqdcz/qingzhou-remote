@@ -5,6 +5,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -20,9 +23,19 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 
 private const val OFFICIAL_RELEASE = "https://github.com/moonlight-stream/moonlight-android/releases/tag/v12.2"
-private const val BRIDGE = "127.0.0.1:47989"
+internal const val BRIDGE = "127.0.0.1:47989"
+internal fun approvedTarget(actual: String, identity: String, direct: () -> String): String {
+    check(actual.isNotBlank()) { "未能读取已批准通道的 Sunshine 主机标识" }
+    if (identity.isEmpty()) return BRIDGE
+    check(actual.equals(identity, ignoreCase = true)) { "轻舟通道终点的 Sunshine 主机标识与已绑定标识不同" }
+    return direct().ifEmpty { BRIDGE }
+}
+
 private fun Context.moonlightPrefs() = getSharedPreferences("moonlight", Context.MODE_PRIVATE)
-private fun directAllowed(policy: String) = policy in setOf("automatic", "ordered", "locked_signal")
+internal fun canOpenChannel(connected: Boolean, grants: Map<String, Boolean>?) =
+    connected && grants?.get("sunshine_stream") == true
+
+internal fun directAllowed(policy: String) = policy in setOf("automatic", "ordered", "locked_signal")
 
 // Moonlight Android v12.1 and v12.2 export PcView (MAIN/LAUNCHER). Its add-host and game activities are private.
 internal fun openMoonlight(context: Context): Result<Unit> = runCatching {
@@ -75,9 +88,21 @@ internal fun MoonlightSettings(selectedHost: String? = null, hosts: List<String>
 }
 
 @Composable
+internal fun MoonlightChannel(peer: String, path: String, policy: String, hosts: List<String>, handle: Long, disconnect: () -> Unit) {
+    BackHandler(onBack = disconnect)
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Moonlight 串流", style = MaterialTheme.typography.headlineSmall)
+        Text(listOf(peer, path).filter(String::isNotBlank).joinToString(" · "))
+        Text("电脑已批准串流。请保持轻舟运行。首次打开 Moonlight 后点 + 粘贴地址，在电脑端 Sunshine 输入 PIN，再选择桌面或游戏。已配对时请选择对应主机。")
+        MoonlightSessionButton(handle, hosts, policy)
+        OutlinedButton(onClick = disconnect, shape = ControlShape) { Text("断开通道") }
+    }
+}
+
+@Composable
 internal fun MoonlightSessionButton(handle: Long, hosts: List<String>, policy: String) {
-    val prefs = LocalContext.current.moonlightPrefs()
-    MoonlightLaunch(handle, hosts.ifEmpty { listOf(prefs.getString("host", "").orEmpty()) }, policy, prefs.getString("identity", "").orEmpty())
+    MoonlightLaunch(handle, hosts, policy, LocalContext.current.moonlightPrefs().getString("identity", "").orEmpty())
 }
 
 @Composable
@@ -93,7 +118,7 @@ private fun MoonlightLaunchContent(handle: Long, hosts: List<String>, policy: St
     var message by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     if (!directAllowed(policy)) {
-        Text("强制指定中继时已禁用 Moonlight。官方应用自行选择连接地址，可继续使用轻舟会话。")
+        Text("强制指定中继时已禁用 Moonlight。官方应用会自行选择连接地址。")
         return
     }
     var installed by remember { mutableStateOf(context.packageManager.getLaunchIntentForPackage("com.limelight") != null) }
@@ -102,6 +127,7 @@ private fun MoonlightLaunchContent(handle: Long, hosts: List<String>, policy: St
         onPauseOrDispose { }
     }
     if (!installed) {
+        Text("请从官方发布页下载 Moonlight Android，并按系统提示确认安装。安装后返回此页。")
         TextButton(onClick = {
             runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(OFFICIAL_RELEASE))) }
                 .onFailure { message = "无法打开官方下载页面" }
@@ -109,23 +135,40 @@ private fun MoonlightLaunchContent(handle: Long, hosts: List<String>, policy: St
         if (message.isNotEmpty()) Text(message)
         return
     }
-    OutlinedButton(shape = ControlShape, enabled = !busy, onClick = {
-        busy = true; message = "正在选择串流线路…"; target = ""
-        scope.launch {
-            try {
-                target = withContext(Dispatchers.IO) {
-                    val direct = NativeBridge.nativeSunshineDirect(JSONArray(hosts).toString(), policy, identity)
-                    if (direct.isNotEmpty()) return@withContext direct
-                    check(handle != 0L) { "请确认主机标识和候选地址，或在已连接的轻舟会话内重试" }
+    suspend fun prepare() {
+        busy = true
+        message = "正在选择串流线路…"
+        target = ""
+        try {
+            target = withContext(Dispatchers.IO) {
+                if (handle == 0L) {
+                    NativeBridge.nativeSunshineDirect(JSONArray(hosts).toString(), policy, identity)
+                        .also { check(it.isNotEmpty()) { "请确认主机标识和候选地址，或从首页连接设备。" } }
+                } else {
+                    // Probe the approved bridge before considering a matching bound host.
                     val failure = NativeBridge.nativeStartSunshineStream(handle)
                     check(failure.isEmpty()) { failure }
                     val actual = NativeBridge.nativeSunshineProbe(BRIDGE)
-                    check(identity.isEmpty() || actual.equals(identity, ignoreCase = true)) { "轻舟通道终点的 Sunshine 主机标识与已绑定标识不同" }
-                    BRIDGE
-                }; message = "已选择 $target"
-            } catch (e: CancellationException) { throw e } catch (e: Exception) { message = e.message ?: "无法连接 Sunshine" } finally { busy = false }
+                    approvedTarget(actual, identity) {
+                        NativeBridge.nativeSunshineDirect(JSONArray(hosts).toString(), policy, actual)
+                    }
+                }
+            }
+            message = "已选择 $target"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            message = e.message ?: "无法连接 Sunshine"
+        } finally {
+            busy = false
         }
-    }) { Text("选择 Moonlight 串流线路") }
+    }
+    if (handle != 0L) LaunchedEffect(handle) { prepare() }
+    if (target.isEmpty() && !busy) {
+        OutlinedButton(shape = ControlShape, onClick = { scope.launch { prepare() } }) {
+            Text(if (handle == 0L) "选择 Moonlight 串流线路" else "重试通道")
+        }
+    }
     if (target.isNotEmpty()) Button(shape = ControlShape, onClick = { message = copyAndOpen(context, target) }) { Text("复制地址并打开 Moonlight") }
     if (message.isNotEmpty()) Text(message)
 }

@@ -1,18 +1,5 @@
-//! 主控端会话（Android 版）。
-//!
-//! 与桌面版 [`client/native`] 的 Viewer 差别只有一个，但很关键：
-//! **这里不做 JPEG 解码、不做画布合成。**
-//!
-//! 桌面版在 Rust 里解 JPEG 再拼成整屏 RGBA，因为 egui 要的是一整张纹理。
-//! Android 不一样：`BitmapFactory` 是平台 native 实现，通常还带硬件加速，
-//! 比自己写解码快得多；而差分更新本来就是"一个矩形一块 JPEG"，
-//! 直接 `canvas.drawBitmap` 贴到对应位置就行，连整屏缓冲都不用维护。
-//!
-//! 所以这里的职责收窄成三件事：
-//!
-//! 1. 按序缓存未绘制的差分矩形或 H.264 参考帧
-//! 2. 把输入事件和控制指令排队发出去
-//! 3. 维护统计（fps / kbps / rtt）
+//! Android Sunshine transport. Moonlight handles all video decoding and input.
+//! The channel remains closed until the authenticated host grants streaming.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -24,7 +11,9 @@ use std::time::{Duration, Instant};
 use qzoj_proto::*;
 
 use crate::files::Files;
-use crate::transport::{AtomicCounter, Conn, Outbox, Path};
+use crate::transport::{AtomicCounter, Conn, Outbox};
+#[cfg(test)]
+use crate::transport::Path;
 
 /// 一帧原始画面数据（还没解码）
 pub struct Frame {
@@ -239,7 +228,7 @@ pub struct Viewer {
     sunshine: sunshine_stream::Endpoint,
     pub shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
-    input: Sender<InputKind>,
+    approved: Arc<AtomicBool>,
     ctrl: Sender<Control>,
     sent: Arc<AtomicCounter>,
     recv: Arc<AtomicCounter>,
@@ -251,9 +240,11 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    pub fn start_sunshine_stream_async(&self) -> mpsc::Receiver<Result<(),String>> { self.sunshine.start() }
     pub fn start_sunshine_stream(&self) -> Result<(),String> {
-        self.start_sunshine_stream_async().recv_timeout(Duration::from_secs(4)).map_err(|_| "串流启动超时或会话结束".to_string())?
+        if !self.alive() || !self.approved.load(Ordering::Acquire) {
+            return Err("对方尚未授权 Sunshine 串流".into());
+        }
+        self.sunshine.start().recv_timeout(Duration::from_secs(4)).map_err(|_| "串流启动超时或会话结束".to_string())?
     }
 
 
@@ -263,10 +254,10 @@ impl Viewer {
 
     /// `conn` 已经建好（直连或中继都行）。
     /// `e2ee` 给出「密码, 会话号」就启用端到端加密，必须与被控端一致。
-    pub fn start(conn: Conn, e2ee: Option<(String, SessionId)>, codec: u8, files: Arc<Files>, mut identity: Option<DeviceIdentity>) -> Viewer {
+    pub fn start(conn: Conn, e2ee: Option<(String, SessionId)>, _codec: u8, files: Arc<Files>, mut identity: Option<DeviceIdentity>) -> Viewer {
         let shared = Arc::new(Shared::new());
         let stop = Arc::new(AtomicBool::new(false));
-        let (in_tx, in_rx) = mpsc::channel::<InputKind>();
+        let approved = Arc::new(AtomicBool::new(false));
         let stream_out = conn.outbox();
         let sunshine = sunshine_stream::Endpoint::new(false, stop.clone(), move |p| stream_out.send_sunshine(p));
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<Control>();
@@ -285,7 +276,7 @@ impl Viewer {
             crate::info("数据通道已启用端到端加密");
         }
 
-        let _ = ctrl_tx.send(Control::CursorSubscribe);
+
         let rtt = Arc::new(AtomicU32::new(0));
         let ping_at = Arc::new(AtomicU64::new(0));
 
@@ -337,32 +328,11 @@ impl Viewer {
                 .ok();
         }
 
-        // ---- 输入事件 ----
-        {
-            let out = out.clone();
-            let stop = stop.clone();
-            thread::Builder::new()
-                .name("qz-a-input".into())
-                .spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        match in_rx.recv_timeout(Duration::from_millis(120)) {
-                            Ok(ev) => {
-                                if out.send(&Msg::Input(InputEvent { kind: ev })).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(_) => break,
-                        }
-                    }
-                })
-                .ok();
-        }
-
-        // ---- 收帧 ----
+        // Moonlight owns video and input. Accept bridge packets only after explicit approval.
         {
             let shared = shared.clone();
             let stop = stop.clone();
+            let allowed = approved.clone();
             let stream_rx = sunshine.clone();
             let mut conn = conn;
             let recv_bytes = conn.recv.clone();
@@ -373,8 +343,6 @@ impl Viewer {
             thread::Builder::new()
                 .name("qz-a-recv".into())
                 .spawn(move || {
-                    let mut embedded_cursor = false;
-                    let mut got = 0u32;
                     let mut last_stat = Instant::now();
                     while !stop.load(Ordering::Relaxed) {
                         if !conn.alive() {
@@ -383,62 +351,26 @@ impl Viewer {
                             break;
                         }
                         match conn.try_recv() {
-                            Some((Kind::SunshineStream, payload)) => stream_rx.receive(payload),
-                            Some((Kind::Video, payload)) => {
-                                let Ok(vf) = decode::<VideoFrame>(&payload) else { continue };
-                                if vf.screen_w == 0 || vf.screen_h == 0 || vf.screen_w.max(vf.screen_h) > 7680
-                                    || u64::from(vf.screen_w) * u64::from(vf.screen_h) > 7680 * 4320
-                                    || vf.w == 0 || vf.h == 0 || vf.x.saturating_add(vf.w) > vf.screen_w
-                                    || vf.y.saturating_add(vf.h) > vf.screen_h { continue; }
-                                let codec = if vf.data.starts_with(&[0xff, 0xd8]) { CODEC_JPEG } else { codec };
-                                // 只做尺寸记录，不解码
-                                *shared.screen.lock().unwrap() = (vf.screen_w, vf.screen_h);
-                                if vf.key {
-                                    shared.keys.fetch_add(1, Ordering::Relaxed);
-                                }
-                                let frame_number = shared.frames.fetch_add(1, Ordering::Relaxed) + 1;
-                                got += 1;
-                                let f = Frame {
-                                    seq: frame_number as u32,
-                                    x: vf.x,
-                                    y: vf.y,
-                                    w: vf.w,
-                                    h: vf.h,
-                                    screen_w: vf.screen_w,
-                                    screen_h: vf.screen_h,
-                                    key: vf.key,
-                                    embedded_cursor,
-                                    codec,
-                                    data: vf.data,
-                                };
-                                let request_key = shared.frame.lock().unwrap().push(f);
-                                if request_key {
-                                    let request = qzoj_proto::serialize(&Control::Keyframe);
-                                    let _ = file_out.send_raw(Kind::Control, &request);
-                                }
-                            }
+                            Some((Kind::SunshineStream, payload)) if allowed.load(Ordering::Acquire) => stream_rx.receive(payload),
                             Some((Kind::Bye, _)) => {
                                 *shared.end_reason.lock().unwrap() = "对方结束了会话".to_string();
                                 break;
                             }
                             Some((Kind::Control, payload)) => {
                                 let control = decode::<Control>(&payload);
-                                if matches!(control, Ok(Control::CursorEmbedded)) { embedded_cursor = true; }
                                 if let Ok(Control::DeviceChallenge(challenge)) = control {
                                     if conn.is_encrypted() {
                                         if let Some(identity) = identity.take() {
                                             let bound = crypto::bound_device_challenge(&challenge, &identity.host_id, identity.session);
                                             let proof = crypto::sign_device_challenge(&identity.seed, &bound);
                                             let _ = file_out.send_raw(Kind::Control, &serialize(&proof));
-                                            let _ = file_out.send_raw(Kind::Control, &serialize(&Control::CursorSubscribe));
                                         }
                                     }
-                                } else if let Ok(Control::CursorFeedback(c)) = control {
-                                    let frame = shared.frames.load(Ordering::Relaxed) as u32;
-                                    shared.cursor.lock().unwrap().update(c, frame);
-                                    embedded_cursor = false;
                                 } else if let Ok(Control::HostPermissions(grants)) = control {
+                                    if !conn.is_encrypted() { continue; }
+                                    allowed.store(grants.sunshine_stream, Ordering::Release);
                                     *shared.permissions.lock().unwrap() = Some(grants);
+                                    if !grants.sunshine_stream { break; }
                                 } else if let Ok(Control::Pong(t)) = control {
                                     if ping_at.load(Ordering::Relaxed) == t {
                                         let d = now_ms().saturating_sub(t);
@@ -476,13 +408,10 @@ impl Viewer {
                         }
                         let el = last_stat.elapsed();
                         if el >= Duration::from_secs(1) {
-                            let f = got as f32 / el.as_secs_f32();
-                            shared.fps10.store((f * 10.0) as u32, Ordering::Relaxed);
                             let bytes = recv_bytes.take();
                             let kbps = (bytes as f64 * 8.0) / el.as_secs_f64() / 1000.0;
                             shared.kbps.store(kbps as u32, Ordering::Relaxed);
                             shared.rate_sampled.store(true, Ordering::Release);
-                            got = 0;
                             last_stat = Instant::now();
                         }
                     }
@@ -496,7 +425,7 @@ impl Viewer {
             sunshine,
             shared,
             stop,
-            input: in_tx,
+            approved,
             ctrl: ctrl_tx,
             sent,
             recv,
@@ -511,12 +440,11 @@ impl Viewer {
         self.out.clone()
     }
 
-    pub fn input(&self, ev: InputKind) {
-        let _ = self.input.send(ev);
-    }
+    // Legacy JNI callers cannot send keyboard or pointer input on a Sunshine session.
+    pub fn input(&self, _ev: InputKind) {}
 
     pub fn control(&self, c: Control) {
-        let _ = self.ctrl.send(c);
+        if matches!(c, Control::Disconnect) { let _ = self.ctrl.send(c); }
     }
 
     /// 发剪贴板给对方（走 Clipboard 帧，不占控制通道）
@@ -577,7 +505,7 @@ mod device_identity_tests {
         let seed = [42; 32];
         let host_id = "123456789";
         let session = 73;
-        let _viewer = Viewer::start(viewer_conn, None, CODEC_JPEG, files, Some(DeviceIdentity {
+        let _viewer = Viewer::start(viewer_conn, None, CODEC_SUNSHINE, files, Some(DeviceIdentity {
             seed, host_id: host_id.into(), session,
         }));
         let challenge = [17; 32];

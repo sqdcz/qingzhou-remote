@@ -23,7 +23,7 @@ def build(site, version):
     packages = {}
     for platform, name in {
         "windows": f"QingzhouRemote-Setup-{version}.exe",
-        "portable": f"QingzhouRemote-Portable-{version}.exe",
+        "portable": f"QingzhouRemote-StreamingSuite-{version}-Windows-x64.zip",
         "android": f"QingzhouRemote-Android-{version}-debug.apk",
     }.items():
         file = folder / name

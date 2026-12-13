@@ -162,27 +162,23 @@ pub(crate) fn stream_saved(
     )
 }
 
+/// Tie any faster direct candidate to the approved Sunshine endpoint first.
 pub(crate) fn select_target(
     hosts: &[String],
     mode: &str,
     bridge: impl FnOnce() -> Result<(), String>,
 ) -> Result<String, String> {
     if sunshine_route::locked(mode) {
-        return Err(
-            "强制指定中继时已禁用 Moonlight：官方引擎可能重选已保存的主机地址。可使用轻舟会话。"
-                .into(),
-        );
-    }
-    let settings = Settings::load();
-    let manual = [settings.host.clone()];
-    let hosts = if hosts.is_empty() { &manual[..] } else { hosts };
-    if let Some(host) = sunshine_route::direct(hosts, mode, &settings.identity) {
-        return Ok(host);
+        return Err("强制指定中继时不能保证 Moonlight 的外部线路，请先改用自动选路。".into());
     }
     bridge()?;
-    let id = sunshine_route::probe(sunshine_route::BRIDGE)?;
-    if !settings.identity.is_empty() && !settings.identity.eq_ignore_ascii_case(&id) {
-        return Err("轻舟通道终点的 Sunshine 主机标识与已确认标识不同".into());
+    let identity = sunshine_route::probe(sunshine_route::BRIDGE)?;
+    let expected = Settings::load().identity;
+    if !expected.is_empty() && !expected.eq_ignore_ascii_case(&identity) {
+        return Err("此通道的 Sunshine 标识与绑定记录不一致，请先核对主机。".into());
+    }
+    if !expected.is_empty() {
+        if let Some(direct) = sunshine_route::direct(hosts, mode, &identity) { return Ok(direct); }
     }
     Ok(sunshine_route::BRIDGE.into())
 }
@@ -234,7 +230,7 @@ pub(crate) fn settings(ui: &mut egui::Ui, hosts: &[String], mode: &str, video: V
             Err(err) => state.status = err,
         }
     }
-    ui.heading("Moonlight 串流");
+    ui.heading("直连 Sunshine 主机");
     ui.label("Sunshine 主机地址（局域网、公网或 Tailscale）");
     if ui.text_edit_singleline(&mut state.host).changed() {
         state.pending = None;
@@ -279,7 +275,7 @@ pub(crate) fn settings(ui: &mut egui::Ui, hosts: &[String], mode: &str, video: V
     let preset_id = id.with("stream-preset");
     let mut preset = ui.data(|d| d.get_temp::<usize>(preset_id)).unwrap_or(1);
     ui.horizontal_wrapped(|ui| {
-        for (i, label) in ["沿用轻舟", "局域网 1080p60", "公网 720p60"].iter().enumerate() {
+        for (i, label) in ["自定义", "局域网 1080p60", "公网 720p60"].iter().enumerate() {
             if ui.selectable_label(preset == i, *label).clicked() { preset = i; }
         }
     });
@@ -295,7 +291,7 @@ pub(crate) fn settings(ui: &mut egui::Ui, hosts: &[String], mode: &str, video: V
     ui.label("Sunshine 应用名称");
     ui.text_edit_singleline(&mut state.app);
     ui.collapsing("Moonlight 安装位置", |ui| {
-        ui.label("已核对 Moonlight Qt 6.1.0 和 6.2.0。组合版和标准安装可留空，其他便携版请填写 Moonlight.exe 完整路径。");
+        ui.label("默认使用内置 Moonlight。指定其他安装时填写 Moonlight.exe 完整路径。");
         ui.text_edit_singleline(&mut state.executable);
         ui.hyperlink_to("下载官方 Windows 版", "https://moonlight-stream.org/");
     });

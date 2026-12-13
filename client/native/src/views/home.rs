@@ -11,20 +11,8 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     workspace_header(ui, st);
     ui.add_space(12.0);
     #[cfg(windows)]
-    {
-        let id = egui::Id::new("home-connection-engine");
-        let mut engine = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
-        let width = ((ui.available_width() - 4.0) / 2.0).clamp(1.0, 154.0);
-        if widgets::segmented_w(ui, &pal, &["轻舟远控", "高性能串流"], &mut engine, width) {
-            ui.data_mut(|d| d.insert_temp(id, engine));
-        }
-        ui.add_space(10.0);
-        if engine == 1 {
-            super::settings::streaming_home(ui, st);
-            return;
-        }
-    }
-
+    super::settings::streaming_home(ui, st);
+    ui.add_space(12.0);
     responsive_pair(ui, 480.0, |ui, left| {
         if left {
             connect_card(ui, st);
@@ -115,8 +103,8 @@ fn workspace_header(ui: &mut Ui, st: &State) {
                 ui.painter().circle_filled(dot.center(), 3.0, color);
                 ui.label(egui::RichText::new(status).size(theme::FONT_SMALL).color(color));
             });
-            ui.label(egui::RichText::new("远程工作区").size(29.0).strong().color(Color32::WHITE));
-            ui.label(egui::RichText::new("发起远程连接，或邀请对方协助本机。").size(13.0).color(Color32::from_rgb(195, 213, 226)));
+            ui.label(egui::RichText::new("轻舟串流").size(29.0).strong().color(Color32::WHITE));
+            ui.label(egui::RichText::new("Moonlight 播放与控制 · Sunshine 共享桌面").size(13.0).color(Color32::from_rgb(195, 213, 226)));
         });
 }
 
@@ -253,8 +241,8 @@ fn connect_card(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     card_ret(ui, &pal, Margin::same(16), |ui| {
         ui.set_min_height(190.0);
-        ui.label(egui::RichText::new("连接对方").size(17.0).strong().color(pal.text));
-        ui.label(egui::RichText::new("输入对方提供的设备 ID、协助码或网络地址。").color(pal.text_secondary));
+        ui.label(egui::RichText::new("通过节点连接").size(17.0).strong().color(pal.text));
+        ui.label(egui::RichText::new("输入轻舟设备 ID 或直连地址，获准后通过串流通道连接。").color(pal.text_secondary));
         ui.add_space(3.0);
 
         let w = ui.available_width();

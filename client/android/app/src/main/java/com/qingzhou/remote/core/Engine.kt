@@ -253,6 +253,10 @@ class Engine private constructor() {
                 _online.value = true
             }
             is Event.Offline -> _online.value = false
+            is Event.Connecting -> if (e.stage == "原会话恢复") {
+                // Keep the foreground service alive while replacing the transport.
+                _permissions.value = null
+            }
             is Event.Connected -> {
                 _sessionId.value++
                 _permissions.value = null

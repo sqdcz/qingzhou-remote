@@ -63,14 +63,14 @@ fn identity(xml: &[u8]) -> Result<String, String> {
 }
 
 pub fn probe(host: &str) -> Result<String, String> {
-    probe_endpoint(host).map(|(id, _)| id)
+    probe_endpoint(host, TIMEOUT).map(|(id, _)| id)
 }
 
-fn probe_endpoint(host: &str) -> Result<(String, DirectNetwork), String> {
+fn probe_endpoint(host: &str, timeout: Duration) -> Result<(String, DirectNetwork), String> {
     let (name, port) = endpoint::parse(host, Some(47989)).ok_or("Sunshine 主机地址无效")?;
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout(TIMEOUT)
+        .timeout(timeout)
         .build();
     let response = agent
         .get(&format!("http://{name}:{port}/serverinfo"))
@@ -113,13 +113,15 @@ pub fn direct(hosts: &[String], mode: &str, expected: &str) -> Option<String> {
     if locked(mode) || expected.is_empty() {
         return None;
     }
+    let ordered = mode == "ordered";
+    let deadline = Instant::now() + TIMEOUT * 3;
     let mut targets: Vec<_> = hosts
         .iter()
         .take(16)
         .filter(|s| endpoint::parse(s, Some(47989)).is_some())
         .cloned()
         .collect();
-    if mode != "ordered" {
+    if !ordered {
         targets.sort_by_key(|host| !lan(host));
     }
     let lan_candidates = targets.iter().take_while(|host| lan(host)).count();
@@ -128,47 +130,59 @@ pub fn direct(hosts: &[String], mode: &str, expected: &str) -> Option<String> {
         targets.into_iter().enumerate().collect::<VecDeque<_>>(),
     ));
     let (send, receive) = mpsc::channel();
-    for _ in 0..4.min(finished.len()) {
+    // Sixteen candidates fit in two timeout windows, with one window of slack.
+    for _ in 0..8.min(finished.len()) {
         let queue = queue.clone();
         let send = send.clone();
         let expected = expected.to_owned();
-        std::thread::spawn(move || loop {
+        let _ = std::thread::Builder::new().spawn(move || loop {
             let Some((index, host)) = queue.lock().unwrap().pop_front() else {
                 break;
             };
-            let matched = probe_endpoint(&host)
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let matched = probe_endpoint(&host, remaining.min(TIMEOUT))
                 .ok()
                 .filter(|(id, _)| id.eq_ignore_ascii_case(&expected))
                 .map(|(_, network)| (host, network));
+            if Instant::now() >= deadline {
+                break;
+            }
+            // All earlier indices are already in flight. Only pending LAN probes
+            // can improve a non-LAN result in automatic mode.
+            if let Some((_, network)) = &matched {
+                let mut pending = queue.lock().unwrap();
+                if ordered || *network == DirectNetwork::Lan {
+                    pending.clear();
+                } else {
+                    pending.retain(|(i, _)| *i < lan_candidates);
+                }
+            }
             if send.send((index, matched)).is_err() {
                 break;
             }
         });
     }
     drop(send);
-    let deadline = Instant::now() + TIMEOUT * 3;
     let mut best: Option<(usize, String)> = None;
     while let Ok((index, result)) =
         receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
     {
         finished[index] = true;
         if let Some((host, network)) = result {
-            if mode != "ordered" && network == DirectNetwork::Lan {
+            if !ordered && network == DirectNetwork::Lan {
                 return Some(host);
             }
             if best
                 .as_ref()
-                .map_or(true, |(prior, _)| mode == "ordered" && index < *prior)
+                .map_or(true, |(prior, _)| ordered && index < *prior)
             {
                 best = Some((index, host));
             }
         }
         if best.as_ref().is_some_and(|(index, _)| {
-            let wait_for = if mode == "ordered" {
-                *index
-            } else {
-                lan_candidates
-            };
+            let wait_for = if ordered { *index } else { lan_candidates };
             finished[..wait_for].iter().all(|done| *done)
         }) {
             break;
@@ -191,45 +205,74 @@ mod tests {
             assert!(identity(body.as_bytes()).is_err());
         }
     }
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+    fn serve(id: &'static str, delay: Duration) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap().to_string();
+        (
+            target,
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(&stream);
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), "GET /serverinfo HTTP/1.1");
+                loop {
+                    line.clear();
+                    request.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
+                }
+                std::thread::sleep(delay);
+                let body = format!(r#"<root status_code="200"><uniqueid>{id}</uniqueid></root>"#);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }),
+        )
+    }
+    #[test]
+    fn automatic_reaches_last_candidate_after_stalled_probes() {
+        let stalled: Vec<_> = (0..15)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let mut hosts: Vec<_> = stalled
+            .iter()
+            .map(|s| s.local_addr().unwrap().to_string())
+            .collect();
+        let (last, server) = serve("bound-id", Duration::from_millis(80));
+        hosts.push(last.clone());
+        assert_eq!(direct(&hosts, "automatic", "bound-id"), Some(last));
+        server.join().unwrap();
+    }
+    #[test]
+    fn ordered_waits_for_earlier_match_while_automatic_races() {
+        for mode in ["ordered", "automatic", "locked_signal"] {
+            let (first, slow) = serve("bound-id", Duration::from_millis(200));
+            let (second, fast) = serve("BOUND-ID", Duration::ZERO);
+            let hosts = [first, second];
+            let winner = if mode == "ordered" { 0 } else { 1 };
+            assert_eq!(
+                direct(&hosts, mode, "bound-id"),
+                Some(hosts[winner].clone())
+            );
+            slow.join().unwrap();
+            fast.join().unwrap();
+        }
+    }
     #[test]
     fn matching_serverinfo_selects_only_the_bound_host() {
-        use std::{
-            io::{BufRead, BufReader, Write},
-            net::TcpListener,
-        };
-        fn serve(id: &'static str) -> (String, std::thread::JoinHandle<()>) {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let target = listener.local_addr().unwrap().to_string();
-            (
-                target,
-                std::thread::spawn(move || {
-                    let (mut stream, _) = listener.accept().unwrap();
-                    let mut request = BufReader::new(&stream);
-                    let mut line = String::new();
-                    request.read_line(&mut line).unwrap();
-                    assert_eq!(line.trim(), "GET /serverinfo HTTP/1.1");
-                    loop {
-                        line.clear();
-                        request.read_line(&mut line).unwrap();
-                        if line.trim().is_empty() {
-                            break;
-                        }
-                        assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
-                    }
-                    let body =
-                        format!(r#"<root status_code="200"><uniqueid>{id}</uniqueid></root>"#);
-                    write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    )
-                    .unwrap();
-                }),
-            )
-        }
-        let (wrong, wrong_server) = serve("different-id");
-        let (right, right_server) = serve("bound-id");
+        let (wrong, wrong_server) = serve("different-id", Duration::ZERO);
+        let (right, right_server) = serve("bound-id", Duration::ZERO);
         assert_eq!(
             direct(&[wrong, right.clone()], "ordered", "BOUND-ID"),
             Some(right)
@@ -249,11 +292,24 @@ mod tests {
     }
     #[test]
     fn fallback_preserves_locks_and_binding() {
-        let hosts = vec!["127.0.0.1".to_owned()];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let hosts = [listener.local_addr().unwrap().to_string()];
         assert!(!locked("locked_signal"));
         for mode in ["forced_relay", "unknown"] {
             assert!(direct(&hosts, mode, "abc").is_none());
         }
         assert!(direct(&hosts, "automatic", "").is_none());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn mismatched_identity_falls_back() {
+        let (wrong, server) = serve("other-id", Duration::ZERO);
+        assert_eq!(direct(&[wrong], "automatic", "bound-id"), None);
+        server.join().unwrap();
     }
 }

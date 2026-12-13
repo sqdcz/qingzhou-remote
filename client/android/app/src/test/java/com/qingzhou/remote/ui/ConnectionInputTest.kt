@@ -6,6 +6,28 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ConnectionInputTest {
+    @Test fun moonlightRequiresAnUnrestrictedRouteAndExplicitGrant() {
+        for (policy in listOf("automatic", "ordered", "locked_signal")) assertEquals(true, directAllowed(policy))
+        for (policy in listOf("forced_relay", "", "unknown")) assertEquals(false, directAllowed(policy))
+        assertEquals(false, canOpenChannel(false, mapOf("sunshine_stream" to true)))
+        assertEquals(false, canOpenChannel(true, null))
+        assertEquals(false, canOpenChannel(true, mapOf("input" to true)))
+        assertEquals(false, canOpenChannel(true, mapOf("sunshine_stream" to false)))
+        assertEquals(true, canOpenChannel(true, mapOf("sunshine_stream" to true)))
+    }
+
+    @Test fun onlyAnApprovedMatchingHostCanUseDirectCandidates() {
+        assertEquals(BRIDGE, approvedTarget("host-a", "") { error("unbound") })
+        assertEquals(BRIDGE, approvedTarget("host-a", "HOST-A") { "" })
+        assertEquals("lan", approvedTarget("host-a", "HOST-A") { "lan" })
+        for (actual in listOf("host-b", "")) {
+            var queried = false
+            val result = runCatching { approvedTarget(actual, "host-a") { queried = true; "lan" } }
+            assertEquals(true, result.isFailure)
+            assertEquals(false, queried)
+        }
+    }
+
     @Test fun directTargetsNeedAnExplicitPortButNoNode() {
         for (target in listOf("192.168.1.20:21118", "desktop.local:21118", "desktop.123:21118", "[fd00::20]:21118", "[fe80::20%3]:21118")) {
             assertEquals(ConnectionMethod.LanAddress, ConnectionMethod.forTarget(target))

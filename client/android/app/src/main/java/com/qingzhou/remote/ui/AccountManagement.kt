@@ -55,15 +55,7 @@ internal fun AccountSyncPanel(directory: AccountDirectory, plan: NodePlan, onApp
                 text = {
                     Column(Modifier.verticalScroll(rememberScrollState())) {
                         Text("应用服务器上的「${action.from.name}」，替换本机当前使用的配置和选路规则。")
-                        action.from.selected.forEach { Text("信令 · $it") }
-                        action.from.relays.forEach { Text("中继 · $it") }
-                        action.from.sunshineHosts.forEach { Text("Sunshine · $it") }
-                        Text(when {
-                            action.from.lockedSignal.isNotEmpty() -> "锁定信令 · ${action.from.lockedSignal}"
-                            action.from.forcedRelay.isNotEmpty() -> "强制中继 · ${action.from.forcedRelay}"
-                            action.from.parallel -> "自动择路"
-                            else -> "顺序尝试"
-                        })
+                        SyncPlanPreview(action.from)
                     }
                 },
                 confirmButton = { TextButton(enabled = plan == action.local && !directory.busy, onClick = {
@@ -77,8 +69,11 @@ internal fun AccountSyncPanel(directory: AccountDirectory, plan: NodePlan, onApp
             val before = action.remote.plan
             AlertDialog(onDismissRequest = { confirmation = null }, title = { Text("上传节点配置？") },
                 text = {
-                    Text(if (before == null) "将「${action.local.name}」保存为此账号的服务器配置。"
-                         else "将「${action.local.name}」上传，覆盖服务器上的「${before.name}」（版本 ${action.remote.revision}）。")
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        Text(if (before == null) "将「${action.local.name}」保存为此账号的服务器配置。"
+                             else "将「${action.local.name}」上传，覆盖服务器上的「${before.name}」（版本 ${action.remote.revision}）。")
+                        SyncPlanPreview(action.local)
+                    }
                 },
                 confirmButton = { TextButton(enabled = plan == action.local && !directory.busy, onClick = {
                     confirmation = null
@@ -94,6 +89,19 @@ internal fun AccountSyncPanel(directory: AccountDirectory, plan: NodePlan, onApp
         }
         null -> Unit
     }
+}
+
+@Composable
+private fun SyncPlanPreview(plan: NodePlan) {
+    plan.selected.forEach { Text("信令 · $it") }
+    plan.relays.forEach { Text("中继 · $it") }
+    plan.sunshineHosts.forEach { Text("Sunshine · $it") }
+    Text(when {
+        plan.lockedSignal.isNotEmpty() -> "锁定信令 · ${plan.lockedSignal}"
+        plan.forcedRelay.isNotEmpty() -> "强制中继 · ${plan.forcedRelay}"
+        plan.parallel -> "自动择路"
+        else -> "顺序尝试"
+    })
 }
 
 private sealed interface SyncConfirmation {

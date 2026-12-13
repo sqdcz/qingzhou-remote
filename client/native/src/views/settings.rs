@@ -1,7 +1,7 @@
 //! 本机设置与关于页。
 
 #[cfg(windows)]
-mod sunshine;
+pub(super) mod sunshine;
 
 use egui::{pos2, vec2, Align, Align2, Layout, Margin, Rect, Sense, Stroke, Ui};
 
@@ -102,7 +102,7 @@ pub fn show(ui: &mut Ui, st: &mut State) {
     appearance(ui, st);
     ui.add_space(14.0);
 
-    section_title(ui, &pal, "画面");
+    section_title(ui, &pal, "Moonlight 串流参数");
     picture(ui, st);
     ui.add_space(14.0);
 
@@ -115,7 +115,7 @@ pub(super) fn streaming_home(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     let id = egui::Id::new("streaming-home-role");
     let mut role = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(0);
-    ui.label("使用 Sunshine 采集和编码，由 Moonlight 播放和控制。首次连接需要在被控机确认 PIN。");
+    ui.label("首次串流请在被控电脑的 Sunshine 中确认 Moonlight 显示的 PIN。");
     let width = ((ui.available_width() - 4.0) / 2.0).clamp(1.0, 154.0);
     if widgets::segmented_w(ui, &pal, &["连接电脑", "共享本机"], &mut role, width) {
         ui.data_mut(|d| d.insert_temp(id, role));
@@ -129,8 +129,7 @@ pub(super) fn streaming_home(ui: &mut Ui, st: &mut State) {
             crate::moonlight::settings(ui, hosts, mode, st.video_settings);
         });
     }
-    ui.label("未安装引擎时，请解压 Windows 串流套件并运行其中的轻舟。普通设备 ID 连接可切回轻舟远控。");
-    link_button(ui, &pal, "官网串流套件", UPDATES_URL, BtnKind::Ghost, 130.0);
+    ui.small("可直接填 Sunshine 地址，或在下方通过轻舟节点建立串流通道。");
 }
 
 fn about(ui: &mut Ui, pal: &Palette) -> bool {
@@ -730,7 +729,7 @@ fn picture(ui: &mut Ui, st: &mut State) {
         });
         if device != st.video_device { st.video_settings = crate::video_settings::VideoSettings::load(&device); st.video_device = device; }
         crate::video_settings::controls(ui, st);
-        ui.small("画面参数为目标上限，实时接收尺寸、码率和更新频率可在会话工具中查看。");
+        ui.small("参数用于下次启动 Moonlight。实际画面和帧率由官方串流引擎处理。");
     });
 }
 

@@ -24,11 +24,11 @@ const DIALOG: Vec2 = Vec2::new(392.0, 308.0);
 
 pub(super) fn permission_fields(ui: &mut egui::Ui, p: &mut qzoj_proto::permissions::HostPermissions) -> bool {
     ui.horizontal_wrapped(|ui| {
-        let mut changed = ui.checkbox(&mut p.input, "键鼠").changed();
+        p.input = false;
+        let mut changed = ui.checkbox(&mut p.sunshine_stream, "Sunshine 串流").changed();
         changed |= ui.checkbox(&mut p.clipboard, "剪贴板").changed();
         changed |= ui.checkbox(&mut p.files, "文件").changed();
         changed |= ui.checkbox(&mut p.terminal, "终端").changed();
-        changed |= ui.checkbox(&mut p.sunshine_stream, "Sunshine 串流").changed();
         changed |= ui.checkbox(&mut p.port_forward, "端口转发").changed();
         changed
     }).inner
@@ -95,7 +95,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                 &p,
                 pos2(lx + 28.0, rect.top() + 30.0),
                 Align2::LEFT_CENTER,
-                "请求远程控制本机",
+                "请求连接本机串流",
                 theme::FONT_TITLE - 5.0,
                 pal.text,
             );
@@ -136,7 +136,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                 &p,
                 pos2(tip.left() + 10.0, tip.center().y),
                 Align2::LEFT_CENTER,
-                "接受后可观看整个屏幕。勾选以允许其他操作。",
+                "串流可观看并控制桌面，首次配对还需确认 PIN。",
                 theme::FONT_TINY,
                 pal.warning,
             );
@@ -217,7 +217,11 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                     .layout(Layout::top_down(Align::LEFT)),
             );
             if button(&mut c2, &pal, "接受", BtnKind::Primary, vec2(bw, 30.0)).clicked() {
-                accept = true;
+                if st.incoming_permissions.sunshine_stream {
+                    accept = true;
+                } else {
+                    st.toast("请先勾选 Sunshine 串流；不允许连接可点拒绝");
+                }
             }
         });
 

@@ -12,7 +12,9 @@
 //! 所有网络动作都发生在后台线程，UI 线程只碰 channel 和 `Arc<Mutex<_>>`，
 //! 一次网络卡顿最多让某一帧画面晚到 30 ms，不会冻结界面。
 
+#[cfg(test)]
 pub mod codec;
+#[cfg(test)]
 pub mod jpegdec;
 pub mod nat;
 pub mod remote_tools;
@@ -20,6 +22,7 @@ pub mod session;
 pub mod signal;
 pub mod signal_pool;
 pub mod transport;
+#[cfg(test)]
 pub mod videodec;
 
 /// 首次启动和恢复官方服务器时使用的信令地址。

@@ -516,7 +516,7 @@ pub fn handshake_viewer(
     viewer_name: &str,
     timeout: Duration,
 ) -> Result<(u32, u32, u8), String> {
-    handshake_viewer_with_codecs(conn, session, pwd, viewer_name, qzoj_proto::CODEC_ALL, timeout)
+    handshake_viewer_with_codecs(conn, session, pwd, viewer_name, qzoj_proto::CODEC_SUNSHINE, timeout)
 }
 
 pub fn handshake_viewer_with_codecs(
@@ -527,6 +527,9 @@ pub fn handshake_viewer_with_codecs(
     codecs: u8,
     timeout: Duration,
 ) -> Result<(u32, u32, u8), String> {
+    if codecs != qzoj_proto::CODEC_SUNSHINE {
+        return Err("仅支持 Sunshine 串流通道".into());
+    }
     // 先装加密器再发 Auth：被控端校验通过后会立刻开始发加密帧
     let key = qzoj_proto::crypto::derive_key(pwd, session);
     conn.enable_e2ee(&key, true);
@@ -556,12 +559,10 @@ pub fn handshake_viewer_with_codecs(
                         ack.reason
                     });
                 }
-                let codec = if ack.codec == qzoj_proto::CODEC_H264 {
-                    qzoj_proto::CODEC_H264
-                } else {
-                    qzoj_proto::CODEC_JPEG
-                };
-                return Ok((ack.screen.0, ack.screen.1, codec));
+                if ack.codec != qzoj_proto::CODEC_SUNSHINE || ack.screen != (0, 0) {
+                    return Err("对方不支持纯 Sunshine 通道，请更新电脑端轻舟".into());
+                }
+                return Ok((0, 0, ack.codec));
             }
             Ok((Kind::Bye, _)) => return Err("对方已断开".into()),
             Ok(_) => continue,
@@ -578,7 +579,7 @@ pub fn try_direct(
     pwd: &str,
     viewer_name: &str,
 ) -> Option<(Conn, (u32, u32), u8, std::time::Instant)> {
-    try_direct_with_codecs(candidates, session, pwd, viewer_name, qzoj_proto::CODEC_ALL)
+    try_direct_with_codecs(candidates, session, pwd, viewer_name, qzoj_proto::CODEC_SUNSHINE)
 }
 
 pub fn try_direct_with_codecs(
@@ -630,7 +631,7 @@ pub fn is_private(addr: &str) -> bool {
 #[cfg(test)]
 mod handshake_tests {
     use super::*;
-    use qzoj_proto::{Auth, AuthAck, CODEC_JPEG};
+    use qzoj_proto::{Auth, AuthAck, CODEC_SUNSHINE};
     use std::net::{Shutdown, TcpListener};
 
     const SESSION: SessionId = 73;
@@ -652,6 +653,7 @@ mod handshake_tests {
                 if let Some((kind, payload, _)) = take_frame(&request).unwrap() {
                     assert_eq!(kind, Kind::Auth);
                     let auth: Auth = qzoj_proto::decode(payload).unwrap();
+                    assert_eq!(auth.codecs, CODEC_SUNSHINE);
                     assert_eq!(auth.digest, qzoj_proto::crypto::auth_digest(PASSWORD, SESSION));
                     break;
                 }
@@ -722,32 +724,43 @@ mod handshake_tests {
     }
 
     #[test]
-    fn coalesced_ack_and_encrypted_video_survive_handshake() {
+    fn refuses_legacy_and_mixed_acknowledgements() {
+        for (codec, screen) in [(1, (0, 0)), (2, (0, 0)), (0x81, (0, 0)), (CODEC_SUNSHINE, (8, 4))] {
+            let response = Msg::AuthAck(AuthAck { ok: true, reason: String::new(), screen, codec }).encode().unwrap();
+            let (mut conn, peer) = peer(response);
+            let err = handshake_viewer_with_codecs(&mut conn, SESSION, PASSWORD, "viewer", CODEC_SUNSHINE, TIMEOUT).unwrap_err();
+            peer.join().unwrap();
+            assert!(err.contains("Sunshine"));
+        }
+    }
+
+    #[test]
+    fn coalesced_ack_and_encrypted_control_survive_handshake() {
         let mut response = Msg::AuthAck(AuthAck {
-            ok: true, reason: String::new(), screen: (8, 4), codec: CODEC_JPEG,
+            ok: true, reason: String::new(), screen: (0, 0), codec: CODEC_SUNSHINE,
         }).encode().unwrap();
         let key = qzoj_proto::crypto::derive_key(PASSWORD, SESSION);
         let mut host = Cipher::new(&key, false);
         for payload in [b"first".as_slice(), b"second"] {
-            response.extend(encode(Kind::Video, &host.encrypt(payload)));
+            response.extend(encode(Kind::Control, &host.encrypt(payload)));
         }
         let (mut conn, peer) = peer(response);
-        let negotiated = handshake_viewer_with_codecs(&mut conn, SESSION, PASSWORD, "viewer", CODEC_JPEG, TIMEOUT);
+        let negotiated = handshake_viewer_with_codecs(&mut conn, SESSION, PASSWORD, "viewer", CODEC_SUNSHINE, TIMEOUT);
         peer.join().unwrap();
-        assert_eq!(negotiated.unwrap(), (8, 4, CODEC_JPEG));
+        assert_eq!(negotiated.unwrap(), (0, 0, CODEC_SUNSHINE));
         let rx = conn.take_rx();
         for payload in [b"first".as_slice(), b"second"] {
-            assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), (Kind::Video, payload.to_vec()));
+            assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), (Kind::Control, payload.to_vec()));
         }
     }
 
     #[test]
     fn rejection_followed_by_eof_preserves_reason() {
         let response = Msg::AuthAck(AuthAck {
-            ok: false, reason: "denied".into(), screen: (0, 0), codec: CODEC_JPEG,
+            ok: false, reason: "denied".into(), screen: (0, 0), codec: CODEC_SUNSHINE,
         }).encode().unwrap();
         let (mut conn, peer) = peer(response);
-        let result = handshake_viewer_with_codecs(&mut conn, SESSION, PASSWORD, "viewer", CODEC_JPEG, TIMEOUT);
+        let result = handshake_viewer_with_codecs(&mut conn, SESSION, PASSWORD, "viewer", CODEC_SUNSHINE, TIMEOUT);
         peer.join().unwrap();
         assert_eq!(result.unwrap_err(), "denied");
     }

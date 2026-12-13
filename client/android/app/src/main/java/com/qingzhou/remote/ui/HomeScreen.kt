@@ -1,6 +1,5 @@
 package com.qingzhou.remote.ui
 
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -170,39 +169,22 @@ internal fun HomeScreen(
         ) {
             when (page) {
                 HomePage.Connect -> {
-                    var streaming by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("轻舟远控", "高性能串流").forEachIndexed { index, label ->
-                            androidx.compose.material3.FilterChip(
-                                selected = streaming == (index == 1),
-                                onClick = { streaming = index == 1 },
-                                label = { Text(label) }, shape = ControlShape,
-                            )
-                        }
+                    ConnectForm(peer, onPeerChange, pwd, onPwdChange, connecting, method, ::selectMethod,
+                        hasNode, error, requestedFocus, { requestedFocus = null }, onConnect)
+                    if (method == ConnectionMethod.LanAddress) {
+                        TargetRow(Icons.Default.Wifi, "查找局域网设备", "查看已发现的设备") { onPageChange(HomePage.Devices) }
                     }
-                    if (streaming) {
-                        DeviceCard("Sunshine + Moonlight") {
-                            Text("在电脑上打开 Sunshine，填写主机地址并核对标识。在 Moonlight 中完成 PIN 配对后选择桌面或游戏。")
-                            MoonlightSettings(hosts = plan.sunshineHosts, policy = plan.mode)
-                            if (plan.forcedRelay.isEmpty()) {
-                                TextButton(onClick = {
-                                    openMoonlight(context).onFailure {
-                                        Toast.makeText(context, it.message, Toast.LENGTH_LONG).show()
-                                    }
-                                }) { Text("打开已配对的 Moonlight") }
-                            }
+                    var showHost by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+                    DeviceCard("Sunshine 主机直连") {
+                        TextButton(onClick = { showHost = !showHost }) {
+                            Text(if (showHost) "收起主机地址" else "使用主机地址或安装 Moonlight")
                         }
-                    } else {
-                        ConnectForm(peer, onPeerChange, pwd, onPwdChange, connecting, method, ::selectMethod,
-                            hasNode, error, requestedFocus, { requestedFocus = null }, onConnect)
-                        if (method == ConnectionMethod.LanAddress) {
-                            TargetRow(Icons.Default.Wifi, "查找局域网设备", "查看已发现的设备") { onPageChange(HomePage.Devices) }
-                        }
-                        LocalDevice(deviceId, online, connecting, server, plan, onOpenSettings)
-                        if (recent.isNotBlank()) {
-                            DeviceCard("最近连接") {
-                                TargetRow(Icons.Default.History, recent, "填入连接信息") { fillTarget(recent) }
-                            }
+                        if (showHost) MoonlightSettings(hosts = plan.sunshineHosts, policy = plan.mode)
+                    }
+                    LocalDevice(deviceId, online, connecting, server, plan, onOpenSettings)
+                    if (recent.isNotBlank()) {
+                        DeviceCard("最近连接") {
+                            TargetRow(Icons.Default.History, recent, "填入连接信息") { fillTarget(recent) }
                         }
                     }
                 }
@@ -355,7 +337,8 @@ private fun ConnectForm(
     }
     OutlinedCard(Modifier.fillMaxWidth(), shape = PanelShape) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("连接电脑", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text("连接电脑 · Moonlight", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text("电脑端需运行 Sunshine 并批准串流。画面和输入由官方 Moonlight 提供，首次安装需系统确认。", style = MaterialTheme.typography.bodyMedium)
             TabRow(
                 selectedTabIndex = method.ordinal,
                 containerColor = MaterialTheme.colorScheme.surface,

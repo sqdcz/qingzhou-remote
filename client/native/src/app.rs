@@ -633,10 +633,6 @@ impl App {
             let Some(desktop) = weak.upgrade() else { break };
             let mut desktop = desktop.lock().unwrap();
             let Desktop { st, net, .. } = &mut *desktop;
-            #[cfg(windows)]
-            if crate::tray::window_in_background() {
-                views::session::release_input(&ctx, st, net);
-            }
             if net.needs_session_tick(st) { net.tick(st, &ctx, false); }
             desktop.update_session_window(&ctx);
         }).expect("启动会话维护线程");
@@ -689,7 +685,6 @@ impl Desktop {
         }
 
         self.hide_at = None;
-        views::session::release_input(ctx, &self.st, &self.net);
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         ctx.send_viewport_cmd(if can_hide {
             egui::ViewportCommand::Visible(false)
@@ -728,12 +723,7 @@ impl Desktop {
         {
             let background = crate::tray::window_in_background();
             if self.was_background && !background {
-                if let Some(crate::net_task::Active::Viewing { uploaded, .. }) = self.net.active.as_mut() {
-                    // Re-upload the latest canvas even if the desktop has not changed.
-                    *uploaded = u64::MAX;
-                    self.net.send_control(qzoj_proto::Control::Keyframe);
-                    ctx.request_repaint();
-                }
+                ctx.request_repaint();
             }
             self.was_background = background;
         }
@@ -1073,14 +1063,10 @@ impl Desktop {
         let st = &mut self.st;
 
         // 安全锁定时不渲染任何底层内容，杜绝交互穿透
-        if st.is_locked() {
-            views::session::release_input(ctx, st, &self.net);
-        } else {
+        if !st.is_locked() {
             if st.session.is_some() {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    if titlebar(ui, st) {
-                        views::session::release_input(ctx, st, &self.net);
-                    } else {
+                    if !titlebar(ui, st) {
                         views::session::show(ui, st, &mut self.net);
                     }
                 });

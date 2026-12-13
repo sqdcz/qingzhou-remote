@@ -1,6 +1,6 @@
 //! 轻舟远程 · Android 核心
 //!
-//! Kotlin 只做 UI，剩下的都在这里：信令、P2P/中继、会话、输入编码。
+//! Kotlin 只做 UI，剩下的都在这里：信令、P2P/中继、审批和 Sunshine 桥接。画面与输入由官方 Moonlight 处理。
 //!
 //! ## 为什么不是把桌面客户端直接编译成 APK
 //!
@@ -17,9 +17,9 @@
 //!
 //! ```text
 //!   Kotlin qz-engine 线程 ── 注册、轮询及会话生命周期 (Core 互斥锁)
-//!   Kotlin UI 线程 ── 当前 Viewer 快照 ── takeFrame()/会话操作
-//!   后台：qz-a-recv 收帧 → 覆盖式槽位
-//!   后台：qz-a-input / qz-a-ctrl 发送
+//!   Kotlin UI 线程 ── 当前 Viewer 快照 ── 会话操作
+//!   后台：qz-a-recv 接收主机授权与串流数据
+//!   后台：qz-a-ctrl 发送
 //!   后台：qz-sig-recv 信令
 //! ```
 //!
@@ -51,19 +51,6 @@ use qzoj_proto::*;
 use signal::{SignalClient, SignalEvent};
 use transport::Conn;
 use viewer::{Frame, Viewer};
-
-/// 0=自动，1=H.264，2=JPEG。由 Kotlin 设置，连接建立前读。
-static CODEC_PREF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-fn codec_pref() -> u8 {
-    match CODEC_PREF.load(std::sync::atomic::Ordering::Relaxed) {
-        // 1 = 用户明确选了 H.264（Surface 路径，实验性）
-        1 => qzoj_proto::CODEC_H264,
-        // 自动与 JPEG 都走 JPEG：Surface 解码在这台高通/ColorOS 真机上
-        // "吃帧不出帧"，实测 outputFps 恒为 0。默认必须保证画面可用。
-        _ => qzoj_proto::CODEC_JPEG,
-    }
-}
 
 /* ---------------- 日志 ---------------- */
 
@@ -180,16 +167,11 @@ pub struct Core {
     lan_started: bool,
     viewer: CurrentViewer,
     phase: Phase,
-    /// 第一帧画面到了才上报 connected，避免"显示连接成功却是黑屏"。
-    /// 每次起 viewer 时重置。
+    /// Only an encrypted host grant can mark the channel ready.
     announced_connected: bool,
-    /// 当前会话的链路（"P2P"/"中继"/"局域网"），首帧到达时带给 connected 事件
     pending_path: String,
-    /// 当前 viewer 是否来自直连。直连可能是「TCP 连上却不是被控端」的假连接，
-    /// 首帧迟迟不来时据此决定自动切中继，而不是卡死在「正在接收画面」。
     viewer_is_direct: bool,
-    /// 首帧截止：起 viewer 后这么久还没有画面，判定为假连接。
-    first_frame_deadline: Option<Instant>,
+    approval_deadline: Option<Instant>,
 
     peer_id: String,
     peer_name: String,
@@ -249,7 +231,7 @@ impl Core {
             announced_connected: false,
             pending_path: String::new(),
             viewer_is_direct: false,
-            first_frame_deadline: None,
+            approval_deadline: None,
             peer_id: String::new(),
             peer_name: String::new(),
             pwd: String::new(),
@@ -535,7 +517,7 @@ impl Core {
             .name("qz-a-lan".into())
             .spawn(move || {
                 let addresses = qzoj_proto::endpoint::resolve_direct(&addr);
-                let res = match transport::direct_with_failure(&addresses, sid, &pwd, &me, codec_pref()) {
+                let res = match transport::direct_with_failure(&addresses, sid, &pwd, &me, qzoj_proto::CODEC_SUNSHINE) {
                     Ok((conn, _, codec, _)) => DirectResult::Ok(conn, codec),
                     Err(transport::DirectFailure::Unreachable) => DirectResult::Fail("局域网地址不可达，请检查地址和防火墙".into()),
                     Err(transport::DirectFailure::TemporaryDisabled) => DirectResult::Fail(qzoj_proto::lan_auth::ENABLE_HINT.into()),
@@ -661,7 +643,7 @@ impl Core {
         let _ = std::thread::Builder::new().name("qz-a-relay".into()).spawn(move || {
             let result = (|| {
                 let mut conn = transport::join_relay(&relay, pair_id, &token, true, Duration::from_secs(8)).map_err(|e| format!("配对阶段：{e}"))?;
-                let (_, _, codec) = transport::handshake_viewer_with_codecs(&mut conn, session, &password, &name, codec_pref(), Duration::from_millis(2500)).map_err(|e| format!("认证阶段：{e}"))?;
+                let (_, _, codec) = transport::handshake_viewer_with_codecs(&mut conn, session, &password, &name, qzoj_proto::CODEC_SUNSHINE, Duration::from_millis(2500)).map_err(|e| format!("认证阶段：{e}"))?;
                 Ok((conn, codec))
             })();
             let _ = tx.send(result);
@@ -673,7 +655,7 @@ impl Core {
         if let Some(v) = self.viewer.take() { v.stop(); }
         self.resume_used = true;
         self.announced_connected = false;
-        self.first_frame_deadline = None;
+        self.approval_deadline = None;
         self.phase = Phase::WaitRelay;
         self.deadline = Some(Instant::now() + Duration::from_secs(15));
         self.diagnostics.stage = "原会话恢复";
@@ -686,17 +668,13 @@ impl Core {
 
     fn open_viewer(&mut self, conn: Conn, is_direct: bool, codec: u8) {
         let path = conn.path.label().to_string();
-        // 记住链路，第一帧到了上报 connected 时一起带出去
         self.awaiting_preferred_relay = false;
         self.pending_path = path;
-        self.diagnostics.stage = if self.lan_mode { "等待授权" } else { "接收首帧" };
+        self.diagnostics.stage = "等待授权";
         self.viewer_is_direct = is_direct;
-        // 起 viewer 后给一段时间等首帧。TCP 连上不代表对端真在发画面——
-        // 跨网时服务端报的公网地址可能打到 NAT 上别的端口，连上了却永远没帧。
-        // 这段时间没首帧就判定假连接，直连的自动切中继，中继的判失败。
         // LAN authentication can complete before the host displays its consent dialog.
         // Keep waiting through the existing 180-second approval window.
-        self.first_frame_deadline = Some(Instant::now() + Duration::from_secs(if self.lan_mode { 190 } else { 7 }));
+        self.approval_deadline = Some(Instant::now() + Duration::from_secs(if self.lan_mode { 190 } else { 7 }));
         // 加密器已经在握手（transport::handshake_viewer）里装好了。
         // 这里再传 Some 会用一个全新的 Cipher 覆盖掉，序号从 0 重来，双方立刻对不上，
         // 症状是一帧都解不出来——所以必须传 None。
@@ -708,8 +686,6 @@ impl Core {
         self.viewer.set(v);
         self.phase = Phase::Viewing;
         self.deadline = None;
-        // 关键：这里还不能报 connected——画面一帧都没到，报了就是"假成功"。
-        // 先报"正在接收画面"，等 tick 里第一帧到了再报 connected。
         self.announced_connected = false;
         self.ev(
             "connecting",
@@ -717,7 +693,7 @@ impl Core {
                 "\"peer\":{},\"path\":{},\"stage\":{}",
                 jstr(&self.peer_name),
                 jstr(&self.pending_path),
-                jstr(if self.lan_mode { "正在等待对方批准" } else { "正在接收对方画面" })
+                jstr("正在等待对方批准")
             ),
         );
     }
@@ -747,7 +723,7 @@ impl Core {
             v.stop();
         }
         self.announced_connected = false;
-        self.first_frame_deadline = None;
+        self.approval_deadline = None;
     }
 
     fn fail(&mut self, reason: &str) {
@@ -891,57 +867,32 @@ impl Core {
 
         self.pump_route();
 
-        // 2.5) Viewing：第一帧真正到了才报 connected。
-        // 之前 Viewer::start 一返回就报，画面还没来，用户看到"连接成功"却是黑屏。
-        if self.phase == Phase::Viewing && !self.announced_connected {
-            let approved = self.lan_mode && self.diagnostics.stage == "等待授权" && self.viewer.get()
-                .is_some_and(|viewer| viewer.shared.permissions.lock().is_ok_and(|slot| slot.is_some()));
-            if approved {
-                self.diagnostics.stage = "接收首帧";
-                self.first_frame_deadline = Some(Instant::now() + Duration::from_secs(10));
-                self.ev("connecting", r#""stage":"已批准，正在等待首帧""#);
+        let mut grants_json = None;
+        // AuthAck identifies the protocol. Only HostPermissions grants access.
+        if self.phase == Phase::Viewing {
+            let grants = self.viewer.get().and_then(|v| v.shared.permissions.lock().ok()?.take());
+            let permission = grants.map(|g| g.sunshine_stream);
+            grants_json = grants.and_then(|g| serde_json::to_string(&g).ok());
+            if permission == Some(false) {
+                self.fail("对方未授权或已撤销 Sunshine 串流，请重新申请连接");
+                return;
             }
-            let frames = self.viewer.get()
-                .map(|v| v.shared.frames.load(std::sync::atomic::Ordering::Relaxed))
-                .unwrap_or(0);
-            if frames > 0 {
-                // 真画面到了：锁定链路，撤掉首帧超时
-                let (w, h) = self.viewer.get().map(|v| *v.shared.screen.lock().unwrap()).unwrap_or((0, 0));
+            if !self.announced_connected && permission == Some(true) {
                 self.announced_connected = true;
                 let signal = self.signal.as_ref().filter(|_| !self.lan_mode).map(|s| s.addr.as_str()).unwrap_or("");
                 self.diagnostics.success(&self.peer_id, signal, &self.pending_path);
-                self.first_frame_deadline = None;
+                self.approval_deadline = None;
                 self.ev(
                     "connected",
                     &format!(
-                        "\"peer\":{},\"path\":{},\"w\":{w},\"h\":{h}",
+                        "\"peer\":{},\"path\":{},\"w\":0,\"h\":0",
                         jstr(&self.peer_name),
                         jstr(&self.pending_path)
                     ),
                 );
-            } else {
-                // 首帧迟迟不来：多半是「TCP 连上了却不是被控端」的假直连。
-                // 直连的自动切中继重试（这是跨网连不上的真正退路）；
-                // 中继的本来就是最后一条路，直接判失败，别无限转圈。
-                let expired = self.first_frame_deadline
-                    .map(|d| Instant::now() >= d)
-                    .unwrap_or(false);
-                if expired {
-                    let was_direct = self.viewer_is_direct;
-                    // 关掉假连接，让对端的收帧线程退出
-                    if let Some(v) = self.viewer.take() { v.stop(); }
-                    self.announced_connected = false;
-                    self.first_frame_deadline = None;
-                    if self.lan_mode {
-                        let reason = if self.diagnostics.stage == "接收首帧" {
-                            "对方已批准，但未收到首帧，请检查被控端的屏幕共享状态"
-                        } else {
-                            "未收到对方的批准或首帧，请检查被控端"
-                        };
-                        self.fail(reason);
-                    } else if !was_direct || !self.resume() {
-                        self.fail("已连接，但收不到对方画面");
-                    }
+            } else if self.approval_deadline.is_some_and(|at| Instant::now() >= at) {
+                if !self.viewer_is_direct || !self.resume() {
+                    self.fail("未收到 Sunshine 串流授权，请确认电脑端已更新并批准连接");
                 }
             }
         }
@@ -961,7 +912,7 @@ impl Core {
                     std::thread::Builder::new()
                         .name("qz-a-direct".into())
                         .spawn(move || {
-                            let res = match transport::try_direct_with_codecs(&cands, sid, &pwd, &me, codec_pref()) {
+                            let res = match transport::try_direct_with_codecs(&cands, sid, &pwd, &me, qzoj_proto::CODEC_SUNSHINE) {
                                 Some((conn, _, codec, _)) => DirectResult::Ok(conn, codec),
                                 None => DirectResult::Fail("直连失败".into()),
                             };
@@ -1038,7 +989,6 @@ impl Core {
         let mut ended: Option<String> = None;
         let mut clip_json: Option<String> = None;
         let mut stats_json: Option<String> = None;
-        let mut grants_json = None;
         if let Some(v) = self.viewer.get() {
             if !v.alive() {
                 let reason = v
@@ -1053,11 +1003,6 @@ impl Core {
                     reason
                 });
             } else {
-                if self.announced_connected {
-                    if let Some(grants) = v.shared.permissions.lock().ok().and_then(|mut slot| slot.take()) {
-                        grants_json = serde_json::to_string(&grants).ok();
-                    }
-                }
                 if let Some(t) = v.take_clipboard() {
                     clip_json = Some(format!("\"text\":{}", jstr(&t)));
                 }
@@ -1215,17 +1160,11 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeDestroy<
     }
 }
 
-/// 上线：连接服务器并保持在线
-/// 设置编码偏好：0=自动，1=H.264，2=JPEG。对下一次连接生效。
+/// Kept for older Kotlin callers. The transport is always Sunshine-only.
 #[no_mangle]
-pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeSetCodecPref<'l>(
-    _env: JNIEnv<'l>,
-    _cls: JClass<'l>,
-    _h: jlong,
-    pref: jint,
-) {
-    CODEC_PREF.store(pref.clamp(0, 2) as u8, std::sync::atomic::Ordering::Relaxed);
-}
+pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeSetCodecPref(
+    _env: JNIEnv, _cls: JClass, _h: jlong, _pref: jint,
+) {}
 
 #[no_mangle]
 pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeSetRoutePolicy<'l>(
@@ -1872,19 +1811,19 @@ mod tests {
             assert_eq!(auth.digest, qzoj_proto::crypto::auth_digest("fixture", request.session));
             data.enable_e2ee(&qzoj_proto::crypto::derive_key("fixture", request.session), false);
             data.send(&Msg::AuthAck(qzoj_proto::AuthAck {
-                ok: true, reason: String::new(), screen: (1, 1), codec: qzoj_proto::CODEC_JPEG,
+                ok: true, reason: String::new(), screen: (0, 0), codec: CODEC_SUNSHINE,
             })).unwrap();
-            data.send(&Msg::Video(qzoj_proto::VideoFrame {
-                seq: 1, x: 0, y: 0, w: 1, h: 1, screen_w: 1, screen_h: 1,
-                data: vec![0xff, 0xd8], key: true,
-            })).unwrap();
+            assert_eq!(auth.codecs, CODEC_SUNSHINE);
+            data.send(&Msg::Control(Control::HostPermissions(
+                permissions::HostPermissions { sunshine_stream: true, ..Default::default() },
+            ))).unwrap();
             keep_open.recv_timeout(timeout).unwrap();
             assert!(conn.try_recv().is_none(), "unexpected relay request");
         });
         c.begin_connect("200000002", "fixture");
         let deadline = Instant::now() + timeout;
         while !c.announced_connected && !peer.is_finished() {
-            assert!(Instant::now() < deadline, "no first frame via the LAN candidate");
+            assert!(Instant::now() < deadline, "no approval via the LAN candidate");
             c.tick();
             thread::sleep(Duration::from_millis(2));
         }
@@ -2012,7 +1951,7 @@ mod tests {
 
 
     #[test]
-    fn rejected_handshake_then_reconnect_delivers_click_and_drag() {
+    fn rejected_handshake_then_reconnect_requires_sunshine_grant() {
         use std::{net::TcpListener, thread};
         let timeout = Duration::from_secs(4);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2025,11 +1964,12 @@ mod tests {
             let (kind, payload) = conn.recv_timeout(timeout).unwrap();
             assert_eq!(kind, Kind::Auth);
             let auth: Auth = decode(&payload).unwrap();
+            assert_eq!(auth.codecs, CODEC_SUNSHINE);
             assert_eq!(auth.digest, crypto::auth_digest(password, auth.session));
             conn.enable_e2ee(&crypto::derive_key(password, auth.session), false);
             conn.send(&Msg::AuthAck(AuthAck {
                 ok, reason: if ok { String::new() } else { "密码错误".into() },
-                screen: (8, 8), codec: CODEC_JPEG,
+                screen: (0, 0), codec: CODEC_SUNSHINE,
             })).unwrap();
             (conn, auth.session)
         };
@@ -2048,7 +1988,7 @@ mod tests {
         // Retry before the UI has drained the failed attempt's event batch.
         core.begin_connect(&endpoint, "right234");
         assert!(core.direct_rx.is_some(), "retry must reach the LAN handshake");
-        let (host, second) = accept("right234", true);
+        let (mut host, second) = accept("right234", true);
         assert_ne!(first, second);
         core.on_answer_back(AnswerBack { session: first, accept: false, reason: "late".into(),
             peer_name: String::new(), peer_platform: Platform::Android, candidates: vec![] });
@@ -2058,7 +1998,10 @@ mod tests {
             core.tick();
             thread::sleep(Duration::from_millis(2));
         }
-        // The fixture withholds video through the old LAN first-frame timeout.
+        assert!(core.viewer.get().unwrap().start_sunshine_stream().is_err());
+        host.send(&Msg::Video(VideoFrame { seq: 1, x: 0, y: 0, w: 8, h: 8,
+            screen_w: 8, screen_h: 8, key: true, data: vec![0xff, 0xd8, 0xff] })).unwrap();
+        // A legacy video packet cannot approve a session.
         let delayed_approval = Instant::now() + Duration::from_millis(7_200);
         while Instant::now() < delayed_approval {
             core.tick();
@@ -2069,20 +2012,11 @@ mod tests {
         assert!(core.phase == Phase::Viewing && !core.announced_connected);
         assert_eq!(core.diagnostics.stage, "等待授权");
         host.send(&Msg::Control(qzoj_proto::Control::HostPermissions(
-            qzoj_proto::permissions::HostPermissions { input: true, ..Default::default() },
+            qzoj_proto::permissions::HostPermissions { sunshine_stream: true, ..Default::default() },
         ))).unwrap();
         let deadline = Instant::now() + timeout;
-        while core.diagnostics.stage != "接收首帧" {
-            assert!(Instant::now() < deadline, "the approval did not change the connection stage");
-            core.tick();
-            thread::sleep(Duration::from_millis(2));
-        }
-        assert!(!core.announced_connected);
-        host.send(&Msg::Video(VideoFrame { seq: 1, x: 0, y: 0, w: 8, h: 8,
-            screen_w: 8, screen_h: 8, key: true, data: vec![0xff, 0xd8, 0xff] })).unwrap();
-        let deadline = Instant::now() + timeout;
         while !core.announced_connected {
-            assert!(Instant::now() < deadline, "retry did not receive the first frame");
+            assert!(Instant::now() < deadline, "grant did not open the channel");
             core.tick();
             thread::sleep(Duration::from_millis(2));
         }
@@ -2090,20 +2024,17 @@ mod tests {
         assert!(events.contains("\"connected\""));
         assert!(!events.contains("\"failed\""));
         let viewer = core.viewer.get().unwrap();
-        let gesture = [(1, 2, 1), (1, 2, 2), (3, 4, 1), (6, 7, 0), (6, 7, 2)];
-        for (x, y, action) in gesture { send_pointer(&viewer, x, y, action, 0, 0); }
+        assert!(viewer.take_frame().is_none());
+        send_pointer(&viewer, 1, 2, 1, 0, 0);
+        host.send(&Msg::Control(Control::HostPermissions(Default::default()))).unwrap();
         let deadline = Instant::now() + timeout;
-        for expected in gesture {
-            loop {
-                let (kind, payload) = host.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
-                if kind != Kind::Input { continue; }
-                let InputKind::Mouse { x, y, action } = decode::<InputEvent>(&payload).unwrap().kind else { panic!("expected mouse input") };
-                let action = match action { MouseKind::Down(MouseButton::Left) => 1, MouseKind::Up(MouseButton::Left) => 2,
-                    MouseKind::Move => 0, _ => panic!("unexpected mouse action") };
-                assert_eq!((x, y, action), expected);
-                break;
-            }
+        while core.phase == Phase::Viewing {
+            assert!(Instant::now() < deadline, "revoked grant stayed active");
+            core.tick();
+            thread::sleep(Duration::from_millis(2));
         }
+        assert!(viewer.start_sunshine_stream().is_err());
+        while let Some((kind, _)) = host.try_recv() { assert_ne!(kind, Kind::Input); }
     }
 
     #[test]

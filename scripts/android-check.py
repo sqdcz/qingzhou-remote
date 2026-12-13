@@ -139,25 +139,14 @@ def main():
     app = open(os.path.join(AND, "app/src/main/java/com/qingzhou/remote/ui/App.kt"), encoding="utf-8").read()
     check("收完调用 Downloads.saveToPublic", "saveToPublic(" in app)
 
-    # 本轮：画面黑边、假成功、控制完善、假直连自动切中继。
-    # 这些都是「构建能过、运行时才暴露」的问题，靠静态护栏钉住根因。
-    rv = open(os.path.join(AND, "app/src/main/java/com/qingzhou/remote/ui/RemoteView.kt"), encoding="utf-8").read()
-    ui_dir = os.path.join(AND, "app/src/main/java/com/qingzhou/remote/ui")
-    canvas = open(os.path.join(ui_dir, "RemoteCanvasView.kt"), encoding="utf-8").read()
-    surface = open(os.path.join(ui_dir, "H264SurfaceView.kt"), encoding="utf-8").read()
-    session = open(os.path.join(ui_dir, "SessionScreen.kt"), encoding="utf-8").read()
-    check("RemoteView 有 FILL/FIT 显示模式（消黑边）", "enum class FitMode" in rv and "FILL" in rv)
-    check("onDraw 走统一 transform（坐标不再两套算法）", canvas.count("val t = transform(bmp)") >= 2)
-    check("两种解码器使用同一拖动状态机", "RemoteDrag(pointer," in canvas and "RemoteDrag(pointer," in surface)
-    check("有滚轮手势", "scroll(" in rv)
-    check("外部可触发右键/滚轮（控制板用）", "fun clickButton" in rv and "fun scroll" in rv)
-    check("控制板 UI 已挂到会话页", "if (showPad && controls)" in session and "view?.clickButton(1)" in session and "view?.scroll(1)" in session)
-    check("显示模式切换入口存在", "cycleFitMode()" in session and "canvas.cycleFitMode()" in rv and "surface.cycleFitMode()" in rv)
-
+    # Only the approved Sunshine tunnel may signal a connected streaming session.
     core = open(os.path.join(ROOT, "client/android-core/src/lib.rs"), encoding="utf-8").read()
-    check("首帧到达才报 connected（不假成功）", "announced_connected" in core and "if frames > 0" in core)
-    check("首帧超时字段存在", "first_frame_deadline" in core)
-    check("假直连超时后自动切中继", "viewer_is_direct" in core and "RelayRequest" in core)
+    transport = open(os.path.join(ROOT, "client/android-core/src/transport.rs"), encoding="utf-8").read()
+    check("已授权后才标记连接成功", "!self.announced_connected && permission == Some(true)" in core)
+    check("撤销与超时能结束通道", "permission == Some(false)" in core and "approval_deadline" in core)
+    check("串流协商拒绝旧视频编码", "ack.codec != qzoj_proto::CODEC_SUNSHINE" in transport and "ack.screen != (0, 0)" in transport)
+    check("会话页面使用 Moonlight 通道", "MoonlightChannel(" in app and "SessionScreen(" not in app)
+    check("保留自动选路与直连失败回退", "viewer_is_direct" in core and "RelayRequest" in core)
     check("直连/中继分别标记", "open_viewer(conn, true, codec)" in core and "open_viewer(conn, false, codec)" in core)
 
     return summary()

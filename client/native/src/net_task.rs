@@ -473,6 +473,7 @@ impl NetTask {
                     DirectFailure::Unreachable => "无法连接地址，请确认对方已打开轻舟且地址、端口可达".into(),
                     DirectFailure::Authentication(reason) if reason == LAN_TEMPORARY_DISABLED => format!("{reason}。{}", qzoj_proto::lan_auth::ENABLE_HINT),
                     DirectFailure::Authentication(reason) if reason == "密码不正确" => "一次性密码或协助短码无效，请向对方确认当前有效码".into(),
+                    DirectFailure::Authentication(reason) if reason.contains("Sunshine") => reason,
                     DirectFailure::Authentication(_) => "地址可达，但对方未完成认证，请确认是否为轻舟并稍后重试".into(),
                 });
                 let _ = tx.send(r);
@@ -986,7 +987,7 @@ impl NetTask {
             .spawn(move || {
                 let path = stream.local_addr().map(|addr| transport::Path::direct(addr.ip())).unwrap_or(transport::Path::Lan);
                 let mut conn = Conn::adopt(stream, path);
-                let screen = || crate::platform::capturer().size();
+                let screen = || (0, 0);
                 let timeout = Duration::from_secs(3);
                 let r = if lan_disabled {
                     if let Ok((Kind::Auth, _)) = conn.recv_timeout(timeout) {
@@ -1152,7 +1153,7 @@ impl NetTask {
         crate::app::log_line(&format!(
             "开始共享画面（{}，{}）",
             path.label(),
-            if codec == qzoj_proto::CODEC_H264 { "H.264" } else { "JPEG" }
+            if codec == qzoj_proto::CODEC_SUNSHINE { "Sunshine" } else { "旧协议" }
         ));
         crate::store::audit("开始共享屏幕", &format!("{} ({})", peer_name, peer_id));
         // 端到端加密已经在数据通道握手（session::handshake_host）里开好了：
@@ -1190,14 +1191,18 @@ impl NetTask {
         let Some(active) = self.active.as_mut() else { return };
         match active {
             Active::Viewing { viewer, texture, uploaded, source_size, opened_at, via_direct, sent_video_limits, .. } => {
-                if *sent_video_limits != Some(st.video_settings.limits()) {
+                let stream_only = viewer.is_stream_only();
+                if !stream_only && *sent_video_limits != Some(st.video_settings.limits()) {
                     for control in st.video_settings.controls() {
                         viewer.control(control);
                     }
                     *sent_video_limits = Some(st.video_settings.limits());
                 }
                 let stats = viewer.stats();
-                if stats.frames > 0 && st.session.as_ref().is_some_and(|s| s.frames == 0) {
+                let granted = viewer.host_permissions().map(|p| p.sunshine_stream);
+                let ready = if stream_only { granted == Some(true) } else { stats.frames > 0 };
+                if ready && st.session.as_ref().is_some_and(|s| !s.has_image) {
+                    if stream_only { self.diagnostics.stage = "串流通道已授权"; }
                     let addr = self.signal.as_ref().and_then(|s| s.session_address(st.pending_session)).unwrap_or_default();
                     if let Some(session) = &st.session {
                         self.diagnostics.success(&st.pending_peer.0, &addr, session.path);
@@ -1205,7 +1210,7 @@ impl NetTask {
                     }
                 }
                 let ver = viewer.version();
-                if render && ver != *uploaded {
+                if !stream_only && render && ver != *uploaded {
                     if let Some((v, w, h, px)) = viewer.snapshot() {
                         // 换画布尺寸时必须重建纹理：set() 不会改纹理大小，
                         // 分辨率一变，新帧会被按旧尺寸裁剪，画面就成了拖影。
@@ -1230,7 +1235,7 @@ impl NetTask {
                     s.fps = stats.fps;
                     s.kbps = stats.kbps;
                     s.frames = stats.frames;
-                    s.has_image = texture.is_some();
+                    s.has_image = if stream_only { ready } else { texture.is_some() };
                 }
                 // 终端与转发的报文也要在这里收：它们是主控端的东西
                 let tools = viewer.drain_tools();
@@ -1251,14 +1256,22 @@ impl NetTask {
                 }
                 if self.connect_lan && self.lan_approved_at.is_none() && viewer.host_permissions().is_some() {
                     self.lan_approved_at = Some(Instant::now());
-                    self.diagnostics.stage = "局域网首帧";
+                    self.diagnostics.stage = if stream_only { "局域网串流授权" } else { "局域网首帧" };
                 }
                 if !viewer_alive(viewer) {
-                    end_reason = Some(if self.connect_lan && stats.frames == 0 {
+                    end_reason = Some(if self.connect_lan && !ready {
                         if self.lan_approved_at.is_some() { "对方已批准，数据通道在收到首帧前断开" }
                         else { "等待批准时连接已关闭，请确认对方是否拒绝或取消" }
                     } else if viewer.input_failed() { "键鼠发送中断，远程会话已结束" } else { "数据通道已断开" });
                     switch_relay = !self.resume_used && !viewer.peer_closed.load(Ordering::Acquire);
+                } else if stream_only {
+                    if granted == Some(false) {
+                        end_reason = Some("对方未允许 Sunshine 串流，请重新申请并由对方确认");
+                    } else if !ready && opened_at.elapsed() >= if self.connect_lan { CONSENT_TIMEOUT + FIRST_FRAME_TIMEOUT } else { FIRST_FRAME_TIMEOUT } {
+                        end_reason = Some("等待串流授权超时，请确认被控端已启动并批准连接");
+                    } else if render {
+                        ctx.request_repaint_after(Duration::from_millis(150));
+                    }
                 } else if stats.frames == 0 && self.connect_lan {
                     if self.lan_approved_at.is_some_and(|at| at.elapsed() >= FIRST_FRAME_TIMEOUT) {
                         end_reason = Some("对方已批准，屏幕共享未在限时内送达首帧");
@@ -1312,7 +1325,7 @@ impl NetTask {
         }
         if let Some(msg) = end_reason {
             let was_hosting = matches!(self.active, Some(Active::Hosting { .. }));
-            let lan_first_frame_failed = !was_hosting && self.connect_lan && st.session.as_ref().is_some_and(|s| s.frames == 0);
+            let lan_first_frame_failed = !was_hosting && self.connect_lan && st.session.as_ref().is_some_and(|s| !s.has_image);
             crate::file_transfer::clear_current_outbox();
             if let Some(Active::Hosting { host, .. }) = self.active.as_ref() { host.shutdown(); }
             self.active = None;
@@ -1572,7 +1585,7 @@ impl NetTask {
                 crate::app::log_line(&format!(
                     "数据通道已接通（{} {}×{}，{}）",
                     path.label(), screen.0, screen.1,
-                    if codec == qzoj_proto::CODEC_H264 { "H.264" } else { "JPEG" }
+                    if codec == qzoj_proto::CODEC_SUNSHINE { "Sunshine" } else { "旧协议" }
                 ));
                 let name = st.pending_peer.1.clone();
                 self.open_viewer(st, conn, screen, codec, name);
@@ -1692,7 +1705,7 @@ impl NetTask {
                         session,
                         &pwd,
                         &my_name,
-                        qzoj_proto::CODEC_ALL,
+                        qzoj_proto::CODEC_SUNSHINE,
                         Duration::from_millis(2500),
                     ).map_err(|e| format!("认证阶段：{e}"))?;
                     Ok((conn, (w, h), codec))
@@ -1748,9 +1761,7 @@ impl NetTask {
                     )?;
                     // 中继只负责把两条 TCP 接在一起，谁都能来配这一对，
                     // 必须握手确认对方身份后才开屏
-                    let mut cap = crate::platform::capturer();
-                    let screen = cap.size();
-                    drop(cap);
+                    let screen = (0, 0);
                     let codec = crate::net::session::handshake_host(
                         &mut conn,
                         Some(session),
@@ -1801,7 +1812,7 @@ impl NetTask {
         let stop = Arc::new(AtomicBool::new(false));
         self.trying_preferred_relay = false;
         self.resume_until = None;
-        self.diagnostics.stage = if self.connect_lan { "局域网等待批准" } else { "接收首帧" };
+        self.diagnostics.stage = if self.connect_lan { "局域网等待批准" } else { "等待串流授权" };
         let viewer = Viewer::start_for_peer(conn, screen, codec, stop.clone(), st.pending_peer.0.clone(), st.pending_session);
         crate::file_transfer::set_current_outbox(viewer.outbox());
         self.active = Some(Active::Viewing {
@@ -2197,111 +2208,36 @@ fn display_image(rgba: &[u8], width: usize, height: usize, limit: usize) -> egui
 }
 
 #[cfg(test)]
-mod video_settings_ui_tests {
+mod stream_workspace_tests {
     use super::*;
-    use std::net::{TcpListener, TcpStream};
-
-    fn label(output: &egui::FullOutput, value: &str) -> egui::Pos2 {
-        output.shapes.iter().find_map(|item| match &item.shape {
-            egui::Shape::Text(text) if text.galley.job.text == value => Some(item.shape.visual_bounding_rect().center()),
-            _ => None,
-        }).unwrap_or_else(|| panic!("missing UI label {value}"))
-    }
-
     #[test]
-    fn settings_and_session_selectors_send_independent_limits() {
-        const CHILD: &str = "QZ_ISOLATED_VIDEO_PREF_TEST";
-        if std::env::var_os(CHILD).is_none() {
-            let dir = tempfile::tempdir().unwrap();
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "net_task::video_settings_ui_tests::settings_and_session_selectors_send_independent_limits"])
-                .env(CHILD,"1").env("LOCALAPPDATA",dir.path()).env("XDG_DATA_HOME",dir.path()).env("HOME",dir.path()).status().unwrap();
-            assert!(result.success());
-            return;
-        }
+    fn authorized_stream_stays_ready_without_native_video_frames() {
+        use std::net::{TcpListener, TcpStream};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let peer = Conn::adopt(listener.accept().unwrap().0, transport::Path::Lan);
-        let stop = Arc::new(AtomicBool::new(false));
         let client = Conn::adopt(client, transport::Path::Lan);
-        let key = [9u8;32];
-        client.enable_e2ee(&key, true);
-        peer.enable_e2ee(&key, false);
-        let viewer = Viewer::start(client, (320, 240), CODEC_JPEG, stop.clone());
+        client.enable_e2ee(&[9; 32], true);
+        peer.enable_e2ee(&[9; 32], false);
         let mut net = NetTask::new();
-        net.active = Some(Active::Viewing { viewer, stop: stop.clone(), texture: None, uploaded: u64::MAX,
-            source_size: (0, 0), opened_at: Instant::now(), via_direct: true, sent_video_limits: None });
         let mut state = State::default();
-        state.session = Some(Session { peer: "loopback".into(), name: "test".into(), started: Instant::now(),
-            path: "局域网".into(), fps: 0.0, kbps: 0.0, frames: 0, has_image: false });
+        net.open_viewer(&mut state, client, (0,0), CODEC_SUNSHINE, "fixture".into());
+        let p = qzoj_proto::permissions::HostPermissions { sunshine_stream:true, ..Default::default() };
+        peer.send_raw(Kind::Control, &serialize(&Control::HostPermissions(p))).unwrap();
         let ctx = egui::Context::default();
-        crate::fonts::install(&ctx);
-        ctx.style_mut(|style| style.animation_time = 0.0);
-        let mut frame = |session: bool, events| {
-            ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(950.0, 2400.0))),
-                events, ..Default::default() }, |ctx| {
-                net.pump_session(&mut state, ctx, true);
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    if session { crate::views::session::show(ui, &mut state, &mut net); }
-                    else { crate::views::settings::show(ui, &mut state); }
-                });
-            })
-        };
-        let mut click = |session, text| {
-            let mut output = frame(session, vec![]);
-            // Popup contents settle after their first sizing pass.
-            if output.shapes.is_empty() { output = frame(session, vec![]); }
-            let pos = label(&output, text);
-            for pressed in [true, false] {
-                frame(session, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
-                }]);
-            }
-        };
-        click(false, "1080p");
-        click(false, "4K");
-        click(true, "会话工具");
-        click(true, "4 Mbps");
-        click(true, "20 Mbps");
-        click(true, "4K");
-        click(true, "自定义");
-        click(true, "自定义");
-        click(true, "4K");
-        click(true, "20 Mbps");
-        click(true, "自定义");
-        click(true, "自定义");
-        click(true, "20 Mbps");
-        click(true, "收起工具");
-        let output = frame(true, vec![]);
-        label(&output, "目标 4K · 20 Mbps");
-        label(&output, "等待首帧");
-        let mut encoder = crate::net::codec::Encoder::with_codec(CODEC_JPEG, 1);
-        let image = crate::platform::RawFrame { width: 320, height: 240, pixels: vec![128; 320 * 240 * 4] };
-        for part in encoder.encode(image, true) {
-            peer.send_raw(Kind::Video, &serialize(&part)).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while !state.session.as_ref().is_some_and(|s| s.has_image) {
+            net.pump_session(&mut state, &ctx, false);
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
         }
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let output = frame(true, vec![]);
-            if output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Text(text)
-                if text.galley.job.text.starts_with("实际 320 × 240 · "))) {
-                label(&output, "目标 4K · 20 Mbps");
-                break;
-            }
-            assert!(Instant::now() < deadline, "decoded size must appear beside the requested settings");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let mut received = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            let Ok((Kind::Control, bytes)) = peer.recv_timeout(remaining) else { break };
-            if let Ok(Control::VideoCustom { max_edge, bitrate_kbps, .. }) = decode::<Control>(&bytes) {
-                received.push((max_edge, bitrate_kbps));
-                if received.len() == 3 { break; }
-            }
-        }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(received, [(1920, 4000), (3840, 4000), (3840, 20000)]);
+        let Some(Active::Viewing { opened_at, viewer, .. }) = net.active.as_mut() else { panic!() };
+        assert!(viewer.is_stream_only() && viewer.snapshot().is_none());
+        *opened_at = Instant::now() - Duration::from_secs(90);
+        net.pump_session(&mut state, &ctx, true);
+        assert!(net.active.is_some());
+        net.disconnect(&mut state);
+        assert!(net.active.is_none());
     }
 }
 
@@ -2740,8 +2676,8 @@ mod permission_tests {
 
     #[test]
     #[cfg(windows)]
-    fn loopback_lan_both_codes_require_approval_before_permissions_and_first_frame() {
-        if !isolated_test("net_task::permission_tests::loopback_lan_both_codes_require_approval_before_permissions_and_first_frame") { return; }
+    fn loopback_lan_both_codes_require_approval_before_streaming() {
+        if !isolated_test("net_task::permission_tests::loopback_lan_both_codes_require_approval_before_streaming") { return; }
         let ctx = egui::Context::default();
         crate::store::set_fixed_pwd("fixed234").unwrap();
         for (short, once) in [(false, false), (true, false), (false, true)] {
@@ -2795,19 +2731,17 @@ mod permission_tests {
             assert!(pending.host_permissions().is_none());
             assert_eq!(pending.stats().frames, 0);
             host_state.incoming_permissions.clipboard = true;
+            host_state.incoming_permissions.sunshine_stream = true;
             let approved = host_state.incoming_permissions;
             pending_accept(&mut host_state, true);
             host.pump_answer(&mut host_state);
             let Some(Active::Hosting { host: approved_host, .. }) = &host.active else { panic!("approved host should start") };
             spin_until(|| pending.host_permissions() == Some(approved));
-            // Exercise the real encrypted channel and decoder with a deterministic frame even on headless Windows.
-            let mut encoder = crate::net::codec::Encoder::with_codec(CODEC_H264, 1);
-            let image = crate::platform::RawFrame { width: 96, height: 64, pixels: vec![128; 96 * 64 * 4] };
-            let packets = encoder.encode(image, true);
-            assert!(!packets.is_empty());
-            let out = approved_host.outbox();
-            for packet in packets { out.send_raw(Kind::Video, &serialize(&packet)).unwrap(); }
-            spin_until(|| pending.stats().frames > 0);
+            assert!(pending.is_stream_only());
+            assert_eq!(pending.stats().frames, 0);
+            assert_eq!(approved_host.screen, (0, 0));
+            viewer.pump_session(&mut viewer_state, &ctx, false);
+            assert!(viewer_state.session.as_ref().is_some_and(|s| s.has_image));
             viewer.disconnect(&mut viewer_state);
             host.disconnect(&mut host_state);
         }
@@ -2849,6 +2783,7 @@ mod permission_tests {
             });
             assert!(st.incoming.is_some() && st.answer_now.is_none() && st.host_grant.is_none());
             assert_eq!(st.pwd == original_pwd, fixed);
+            st.incoming_permissions.sunshine_stream = true;
             st.incoming_permissions.clipboard = true;
             let approved = st.incoming_permissions;
             pending_accept(&mut st, true);
@@ -2858,7 +2793,7 @@ mod permission_tests {
             let dial = std::thread::spawn(move || {
                 let stream = TcpStream::connect(addr).unwrap();
                 let mut conn = Conn::adopt(stream, transport::Path::Lan);
-                crate::net::session::handshake_viewer(&mut conn, session, &password, "loopback", CODEC_JPEG, Duration::from_secs(3)).unwrap();
+                crate::net::session::handshake_viewer(&mut conn, session, &password, "loopback", CODEC_SUNSHINE, Duration::from_secs(3)).unwrap();
                 if fixed {
                     let (Kind::Control, bytes) = conn.recv_timeout(Duration::from_secs(3)).unwrap() else { panic!("missing device challenge") };
                     let Control::DeviceChallenge(challenge) = decode(&bytes).unwrap() else { panic!("expected device challenge") };

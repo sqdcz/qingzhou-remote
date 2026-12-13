@@ -100,7 +100,7 @@ internal fun ConnectionProgress(
     Box(Modifier.fillMaxSize().padding(horizontal = 20.dp), contentAlignment = Alignment.Center) {
         Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().padding(vertical = 12.dp)) {
             Text(peer, style = MaterialTheme.typography.labelLarge, fontFamily = FontFamily.Monospace)
-            Text(if (failure == null) "建立远程会话" else "连接失败", style = MaterialTheme.typography.headlineMedium)
+            Text(if (failure == null) "建立 Moonlight 通道" else "连接失败", style = MaterialTheme.typography.headlineMedium)
             Spacer(Modifier.height(16.dp))
             Surface(
                 Modifier.fillMaxWidth().weight(1f, fill = false),
@@ -126,8 +126,7 @@ internal fun ConnectionProgress(
                     } else if (!cancelling) {
                         val help = when (stages.lastOrNull()) {
                             "正在联系对方" -> "如果对方收到连接请求，请让对方在轻舟中选择「接受」。"
-                            "正在等待对方批准" -> "请让对方在轻舟的连接请求中选择「接受」。"
-                            "已批准，正在等待首帧" -> "请让对方保持设备唤醒，并确认轻舟正在共享屏幕。"
+                            "正在等待对方批准" -> "请让对方确认 Sunshine 正在运行，并在轻舟中批准串流。"
                             else -> null
                         }
                         help?.let { Text(it) }
@@ -165,12 +164,9 @@ private fun connectionFailureHelp(reason: String, direct: Boolean): String? = wh
         "请让对方打开轻舟并重新发来当前的直连地址和端口，确认两台设备所在的网络可以互通。"
     "对方未在此节点上线", "对方未在可信信令节点上线", "对方不在线" ->
         "请让对方打开轻舟，核对对方当前显示的设备 ID，再重新连接。"
-    "未收到对方的批准或首帧，请检查被控端" ->
-        "重试后，请让对方在轻舟的连接请求中选择「接受」。"
-    "对方已批准，但未收到首帧，请检查被控端的屏幕共享状态" ->
-        "请让对方保持设备唤醒，再重新连接。"
-    "已连接，但收不到对方画面" ->
-        "重试时，请让对方保持设备唤醒，并确认轻舟开始共享屏幕。"
+    "未收到 Sunshine 串流授权，请确认电脑端已更新并批准连接",
+    "对方未授权或已撤销 Sunshine 串流，请重新申请连接" ->
+        "请让对方在电脑上启动 Sunshine，并在轻舟连接请求中明确允许串流。"
     "连接超时" -> if (direct) "请核对地址和端口，确认电脑端的轻舟正在运行、两台设备可以互通。" else null
     else -> null
 }
