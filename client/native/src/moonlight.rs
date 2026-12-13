@@ -1086,11 +1086,16 @@ mod tests {
 
     #[test]
     fn owns_only_spawned_playback_and_cleans_up_on_disconnect() {
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "moonlight::tests::window_fixture"])
-            .env("QZ_CHILD_WINDOW_FIXTURE", "1")
-            .spawn()
-            .unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "moonlight::tests::window_fixture"]);
+        // The panic-abort test harness otherwise launches a grandchild,
+        // which would own the fixture HWND instead of the process under test.
+        if cfg!(panic = "abort") {
+            command
+                .args(["-Z", "unstable-options", "--force-run-in-process"])
+                .env("RUSTC_BOOTSTRAP", "1");
+        }
+        let child = command.env("QZ_CHILD_WINDOW_FIXTURE", "1").spawn().unwrap();
         let job = contain(&child).unwrap();
         let pid = child.id();
         let started = Instant::now();
