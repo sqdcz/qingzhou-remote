@@ -237,7 +237,7 @@ impl Panel {
     }
 }
 
-pub(super) fn show(ui: &mut Ui, pal: &Palette) {
+pub(in crate::views) fn show(ui: &mut Ui, pal: &Palette) {
     let id = Id::new("sunshine-host-settings");
     let mut panel = ui.data(|d| d.get_temp::<Panel>(id)).unwrap_or_else(|| Panel {
         bundled: bundle::directory().is_ok_and(|dir| dir.join("sunshine.exe").is_file()),
