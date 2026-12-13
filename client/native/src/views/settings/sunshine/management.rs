@@ -1,5 +1,6 @@
 //! Native management for our own portable host. No URLs, proxy settings or
 //! trust anchors come from the remote peer. Never display or log raw responses.
+use super::vault::Vault;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use egui::Ui;
 use rustls::{
@@ -136,12 +137,65 @@ struct Input {
     pin: Zeroizing<String>,
 }
 
-fn execute(
-    port: u16,
-    cert: CertificateDer<'static>,
-    action: Action,
-    input: Input,
-) -> Result<Outcome, String> {
+const LOCAL_USER: &str = "qingzhou";
+
+fn fresh_account(status: u16, location: Option<&str>) -> Result<bool, String> {
+    match (status, location) {
+        (200, None) => Ok(true),
+        (307, Some("/")) => Ok(false),
+        _ => Err("无法确认本机账号状态，未更改账号。".into()),
+    }
+}
+
+fn initialize(port: u16, cert: CertificateDer<'static>, vault: &Vault) -> Result<bool, String> {
+    let client = agent(cert.clone())?;
+    let welcome = client
+        .get(&format!("https://127.0.0.1:{port}/welcome"))
+        .timeout(Duration::from_secs(4))
+        .call()
+        .map_err(|_| "无法验证本机管理服务，请重试。")?;
+    // The pinned version redirects /welcome to / exactly when a user exists.
+    // A missing local secret never justifies changing an existing account.
+    let fresh = fresh_account(welcome.status(), welcome.header("Location"))?;
+    let stored = vault.load()?;
+    if !fresh {
+        return Ok(stored.is_some());
+    }
+    let password = match stored {
+        Some(secret) => secret,
+        None => vault.generate()?,
+    };
+    // No Authorization or current credentials: the server also rejects a racing creation.
+    execute(
+        port,
+        cert,
+        Action::Create,
+        Input {
+            username: LOCAL_USER.into(),
+            confirm: password.clone(),
+            password,
+            ..Input::default()
+        },
+    )?;
+    Ok(true)
+}
+
+fn begin(port: u16, cert: CertificateDer<'static>, vault: Vault) -> super::Job<bool> {
+    let job = Arc::new(std::sync::OnceLock::new());
+    let output = job.clone();
+    if std::thread::Builder::new()
+        .name("sunshine-account".into())
+        .spawn(move || {
+            let _ = output.set(initialize(port, cert, &vault));
+        })
+        .is_err()
+    {
+        let _ = job.set(Err("无法初始化本机管理。".into()));
+    }
+    job
+}
+
+fn agent(cert: CertificateDer<'static>) -> Result<ureq::Agent, String> {
     let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|_| "无法初始化 TLS")?
@@ -155,6 +209,16 @@ fn execute(
         .timeout(Duration::from_secs(20))
         .tls_config(Arc::new(config))
         .build();
+    Ok(agent)
+}
+
+fn execute(
+    port: u16,
+    cert: CertificateDer<'static>,
+    action: Action,
+    input: Input,
+) -> Result<Outcome, String> {
+    let agent = agent(cert)?;
     let url = format!("https://127.0.0.1:{port}/api");
     let username = input.username.trim();
     let password = input.password.as_str();
@@ -213,7 +277,7 @@ fn execute(
             if devices.is_empty() {
                 "暂无待配对设备。"
             } else {
-                "请核对设备，重新输入管理员密码和对方显示的 PIN 后确认。"
+                "请核对设备及地址，选择设备并输入对方显示的 PIN 后确认。"
             }
         }
         Action::Create if data.status == Some(true) => {
@@ -238,7 +302,10 @@ pub(super) struct Form {
     cert: CertificateDer<'static>,
     port: u16,
     input: Input,
-    create: bool,
+    vault: Vault,
+    setup: Option<super::Job<bool>>,
+    managed: bool,
+    manual: bool,
     job: Option<super::Job<Outcome>>,
     devices: Vec<Device>,
     selected: Option<usize>,
@@ -258,11 +325,16 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, secret: bool) {
 
 impl Form {
     pub(super) fn new(directory: &Path, port: u16) -> Option<Self> {
+        let cert = certificate(directory)?;
+        let vault = Vault::new(directory, &cert);
         Some(Self {
-            cert: certificate(directory)?,
+            setup: Some(begin(port, cert.clone(), vault.clone())),
+            vault,
+            cert,
             port,
             input: Input::default(),
-            create: false,
+            managed: false,
+            manual: false,
             job: None,
             devices: Vec::new(),
             selected: None,
@@ -294,30 +366,56 @@ impl Form {
                 Some(Ok(outcome)) => {
                     self.message = outcome.message.into();
                     self.devices = outcome.devices.clone();
-                    self.create = false;
                 }
             }
             self.job = None;
         }
-        ui.small("仅连接本机共享服务，轻舟不保存管理员密码或 PIN。");
+        if let Some(job) = &self.setup {
+            match job.get() {
+                None => {
+                    ui.spinner();
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    return;
+                }
+                Some(Ok(managed)) => {
+                    self.managed = *managed;
+                    self.manual = !*managed;
+                    self.message.clear();
+                }
+                Some(Err(error)) => {
+                    self.message = error.clone();
+                    self.manual = true;
+                }
+            }
+            self.setup = None;
+        }
+        ui.small("仅连接本机。自动创建的管理密码由 Windows 保护，手动输入的密码和 PIN 不保存。");
         if !self.message.is_empty() {
             ui.label(&self.message);
         }
-        if ui.checkbox(&mut self.create, "首次创建管理员").changed() {
+        if self.managed {
+            if ui
+                .checkbox(&mut self.manual, "改用已有管理员账号")
+                .changed()
+            {
+                self.input = Input::default();
+                self.devices.clear();
+                self.selected = None;
+                self.message.clear();
+            }
+        } else if ui.button("重新检查本机管理账号").clicked() {
+            self.setup = Some(begin(self.port, self.cert.clone(), self.vault.clone()));
             self.input = Input::default();
             self.devices.clear();
             self.selected = None;
-            self.message.clear();
+            return;
         }
-        field(ui, "本机管理员账号", &mut self.input.username, false);
-        field(ui, "本机管理员密码", &mut self.input.password, true);
+        if self.manual {
+            field(ui, "本机管理员账号", &mut self.input.username, false);
+            field(ui, "本机管理员密码", &mut self.input.password, true);
+        }
         let mut action = None;
-        if self.create {
-            field(ui, "再次输入密码", &mut self.input.confirm, true);
-            if ui.button("创建本机管理员").clicked() {
-                action = Some(Action::Create);
-            }
-        } else {
+        {
             if ui.button("查看待配对设备").clicked() {
                 action = Some(Action::List);
             }
@@ -337,12 +435,10 @@ impl Form {
         }
         let Some(action) = action else { return };
         let username = self.input.username.trim();
-        if username.is_empty() || username.contains(':') || self.input.password.is_empty() {
+        if self.manual
+            && (username.is_empty() || username.contains(':') || self.input.password.is_empty())
+        {
             self.message = "请输入有效的账号与密码，账号不能含冒号。".into();
-            return;
-        }
-        if self.create && self.input.password != self.input.confirm {
-            self.message = "两次密码输入不一致。".into();
             return;
         }
         if matches!(action, Action::Pair(_))
@@ -351,13 +447,20 @@ impl Form {
             self.message = "请输入 4 位数字 PIN。".into();
             return;
         }
-        let input = std::mem::take(&mut self.input);
+        let mut input = std::mem::take(&mut self.input);
         self.input.username = input.username.clone();
         self.devices.clear();
         self.selected = None;
         let cert = self.cert.clone();
         let port = self.port;
+        let saved = (!self.manual).then(|| self.vault.clone());
         self.job = Some(super::background(ui.ctx(), move || {
+            if let Some(vault) = saved {
+                input.username = LOCAL_USER.into();
+                input.password = vault
+                    .load()?
+                    .ok_or("本机管理凭据不可用，请改用已有账号。")?;
+            }
             execute(port, cert, action, input)
         }));
     }
@@ -366,6 +469,16 @@ impl Form {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_welcome_can_initialize_an_account() {
+        assert_eq!(fresh_account(200, None), Ok(true));
+        assert_eq!(fresh_account(307, Some("/")), Ok(false));
+        for status in [301, 302, 307, 401, 403, 500] {
+            assert!(fresh_account(status, None).is_err());
+        }
+        assert!(fresh_account(200, Some("/")).is_err());
+        assert!(fresh_account(307, Some("/other")).is_err());
+    }
     #[test]
     fn requires_exact_certificate_and_loopback() {
         let cert = CertificateDer::from(vec![1, 2, 3]);

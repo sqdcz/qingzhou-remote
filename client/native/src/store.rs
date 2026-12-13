@@ -587,11 +587,13 @@ struct TrustRecord {
     key: Option<[u8; 32]>,
     #[serde(default)]
     automatic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_scope: Option<String>,
 }
 
 impl TrustRecord {
     fn manual(permissions: HostPermissions, key: Option<[u8; 32]>) -> Self {
-        Self { permissions, key, automatic: false }
+        Self { permissions, key, automatic: false, account_scope: None }
     }
 }
 
@@ -619,9 +621,13 @@ fn valid_trust_id(id: &str) -> bool {
 pub fn trusted_permissions(id: &str) -> Option<HostPermissions> { trust_list().get(id).map(|r| r.permissions) }
 pub fn device_key(id: &str) -> Option<[u8; 32]> { trust_list().get(id)?.key }
 pub fn automatic_grant(id: &str) -> Option<(HostPermissions, [u8; 32])> {
+    scoped_grant(id, None)
+}
+
+pub fn scoped_grant(id: &str, account: Option<&str>) -> Option<(HostPermissions, [u8; 32])> {
     let list = trust_list();
     let row = list.get(id)?;
-    if !row.automatic || !row.permissions.sunshine_stream { return None; }
+    if !row.automatic || !row.permissions.sunshine_stream || row.account_scope.as_deref() != account { return None; }
     Some((row.permissions, row.key?))
 }
 
@@ -638,10 +644,12 @@ pub fn save_verified_device(id: &str, permissions: HostPermissions, key: [u8; 32
     write_trust(id, Some(TrustRecord::manual(permissions, Some(key))))
 }
 
-pub fn allow_verified_device(id: &str, mut permissions: HostPermissions, key: [u8; 32]) -> std::io::Result<()> {
+pub fn account_bound(id: &str) -> bool { trust_list().get(id).is_some_and(|r| r.account_scope.is_some()) }
+
+pub fn allow_verified_device(id: &str, mut permissions: HostPermissions, key: [u8; 32], account_scope: Option<String>) -> std::io::Result<()> {
     if !permissions.sunshine_stream { return Err(std::io::ErrorKind::InvalidInput.into()); }
     permissions.input = false;
-    write_trust(id, Some(TrustRecord { permissions, key: Some(key), automatic: true }))
+    write_trust(id, Some(TrustRecord { permissions, key: Some(key), automatic: true, account_scope }))
 }
 
 fn write_trust(id: &str, permissions: Option<TrustRecord>) -> std::io::Result<()> {

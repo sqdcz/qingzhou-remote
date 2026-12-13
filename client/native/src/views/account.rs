@@ -100,6 +100,19 @@ impl AccountPanel {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_identity(&mut self, owner: &str) {
+        self.restore = false;
+        self.signed_in = true;
+        self.list = Some(DeviceList { account: owner.into(), devices: vec![] });
+    }
+
+    pub(crate) fn signed_identity(&self) -> Option<(String, String)> {
+        if !self.signed_in || self.pending.is_some() { return None; }
+        let owner = self.list.as_ref()?.account.clone();
+        (!owner.is_empty()).then(|| (self.origin.trim().to_owned(), owner))
+    }
+
     fn start(&mut self, ctx: &egui::Context, request: Request) {
         if self.pending.is_some() {
             return;
@@ -134,6 +147,7 @@ impl AccountPanel {
                         emit(Event::HasToken(true));
                         if is_official_origin(&origin) { emit(Event::OfficialSignIn); }
                         emit(Event::Devices(client.devices()?));
+                        let _ = client.register_installation();
                         Ok(())
                     }
                     Request::Logout => {
@@ -190,6 +204,7 @@ impl AccountPanel {
                         if present && matches!(request, Request::SelectOfficial) { emit(Event::OfficialSignIn); }
                         if present {
                             emit(Event::Devices(client.devices()?));
+                            let _ = client.register_installation();
                         }
                         Ok(())
                     }

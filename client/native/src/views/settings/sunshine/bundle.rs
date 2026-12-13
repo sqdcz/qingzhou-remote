@@ -72,6 +72,54 @@ fn supervise(mut child: Child, job: OwnedHandle) -> io::Result<OwnedEngine> {
     })
 }
 
+// The pinned Windows engine derives appdata from GetModuleFileNameW and then
+// uses narrow paths. A directory junction keeps the same config, keys and assets.
+fn launch_path(directory: &Path) -> Result<PathBuf, String> {
+    use std::fs;
+    use std::os::windows::fs::MetadataExt;
+    let failure = "无法为共享服务创建安全的兼容路径，请将组合包完整解压到可写的英文目录后重试。";
+    let usable = |path: &Path| path.to_string_lossy().is_ascii() && path.as_os_str().len() < 200;
+    if usable(directory) {
+        return Ok(directory.to_owned());
+    }
+    let profile = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(failure)?);
+    if !super::local_directory(&profile) || !usable(&profile) {
+        return Err(failure.into());
+    }
+    let key = super::controller::installation_key(directory);
+    let alias = profile.join(format!("Qingzhou-Sunshine-{key}"));
+    if !usable(&alias) {
+        return Err(failure.into());
+    }
+    let target = fs::canonicalize(directory).map_err(|_| failure)?;
+    if fs::symlink_metadata(&alias).is_err() {
+        // Keep paths out of the command text. Quoted environment expansion with
+        // delayed expansion disabled preserves spaces, percent signs and ampersands.
+        let system = std::env::var_os("SystemRoot").ok_or(failure)?;
+        let ok = Command::new(Path::new(&system).join("System32").join("cmd.exe"))
+            .env("QZ_LINK", &alias)
+            .env("QZ_TARGET", directory)
+            .raw_arg(r#"/d /v:off /c mklink /J "%QZ_LINK%" "%QZ_TARGET%""#)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| failure)?
+            .success();
+        if !ok {
+            return Err(failure.into());
+        }
+    }
+    let meta = fs::symlink_metadata(&alias).map_err(|_| failure)?;
+    if meta.file_attributes() & 0x400 == 0
+        || fs::canonicalize(&alias).map_err(|_| failure)? != target
+    {
+        return Err(failure.into());
+    }
+    Ok(alias)
+}
+
 fn spawn_engine(directory: &Path) -> io::Result<OwnedEngine> {
     let job = lifetime_job()?;
     let child = Command::new(directory.join("sunshine.exe"))
@@ -132,7 +180,8 @@ fn start_from(directory: &Path) -> Result<OwnedEngine, String> {
     {
         return Err("本机已有共享服务 正在运行，请使用已有服务完成配置和配对".into());
     }
-    spawn_engine(directory).map_err(|e| format!("启动组合包共享服务 失败：{e}"))
+    let launch = launch_path(directory)?;
+    spawn_engine(&launch).map_err(|e| format!("启动组合包共享服务 失败：{e}"))
 }
 
 #[cfg(test)]

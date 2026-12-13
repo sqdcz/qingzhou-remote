@@ -143,7 +143,28 @@ impl OfferCredential {
     }
 }
 
+struct AccountCheck {
+    offer: Incoming,
+    credential: OfferCredential,
+    started: Instant,
+    scope: String,
+    result: std::sync::mpsc::Receiver<Option<[u8; 32]>>,
+}
+
+fn account_scope(st: &State) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use sha2::{Digest, Sha256};
+        let (origin, owner) = st.account.signed_identity()?;
+        Some(hex::encode(Sha256::digest(format!("{origin}\0{owner}"))))
+    }
+    #[cfg(not(windows))]
+    { let _ = st; None }
+}
+
 pub struct NetTask {
+    account_check: Option<AccountCheck>,
+    account_match: Option<(String, [u8; 32])>,
     offer_credential: Option<OfferCredential>,
     lan_consent: Option<(Conn, u8)>,
     lan_attempts: AuthAttempts<IpAddr>,
@@ -290,6 +311,8 @@ impl NetTask {
         let mut diagnostics = route_diagnostics::RouteDiagnostics::default();
         diagnostics.load(crate::store::data_dir().join("route-history.json"));
         Self {
+            account_check: None,
+            account_match: None,
             offer_credential: None,
             signal: None,
             signal_attempt: None,
@@ -696,6 +719,15 @@ impl NetTask {
             pending_accept(st, false);
             st.toast("连接请求已超时");
         }
+        #[cfg(all(windows, not(test)))]
+        if matches!(st.answer_now, Some((_, true))) && !self.automatic_approval {
+            if let Err(reason) = crate::views::settings::sunshine::readiness(ctx) {
+                if let Some((_, accept)) = st.answer_now.as_mut() { *accept = false; }
+                st.host_wait = None;
+                st.answer_reason = reason.clone();
+                st.toast(reason);
+            }
+        }
         if self.automatic_approval && !self.sharing_available(ctx) {
             self.disconnect(st);
             st.answer_now = None;
@@ -730,6 +762,7 @@ impl NetTask {
         }
         self.pump_registration(st);
         self.pump_signal(st, ctx);
+        self.poll_account_check(st, ctx);
         self.pump_candidate_wait(st);
         self.pump_nat();
         self.pump_listener(st);
@@ -845,7 +878,7 @@ impl NetTask {
     }
 
     fn signal_offer_busy(&self, st: &State) -> bool {
-        self.active.is_some() || self.host_hs_rx.is_some() || st.incoming.is_some() || st.host_wait.is_some()
+        self.account_check.is_some() || self.active.is_some() || self.host_hs_rx.is_some() || st.incoming.is_some() || st.host_wait.is_some()
             || matches!(st.phase, Some(ConnectPhase::Connecting { .. }))
     }
 
@@ -909,7 +942,7 @@ impl NetTask {
 
     fn sharing_available(&self, _ctx: &egui::Context) -> bool {
         #[cfg(all(windows, not(test)))]
-        { crate::views::settings::sunshine::enabled(_ctx) }
+        { crate::views::settings::sunshine::readiness(_ctx).is_ok() }
         #[cfg(test)]
         { _ctx.data(|data| data.get_temp::<bool>(egui::Id::new("test-host-ready")).unwrap_or(false)) }
         #[cfg(all(not(windows), not(test)))]
@@ -921,10 +954,50 @@ impl NetTask {
     }
 
     fn present_signal_offer(&mut self, st: &mut State, inc: Incoming, credential: OfferCredential, ctx: &egui::Context) {
+        #[cfg(windows)]
+        if inc.from_platform != Platform::Web && inc.from.len() == 9 && inc.from.bytes().all(|n| n.is_ascii_digit()) {
+            if let (Some(scope), Some((origin, owner))) = (account_scope(st), st.account.signed_identity()) {
+                let (tx, result) = std::sync::mpsc::channel();
+                let local = st.id.clone();
+                let peer = inc.from.clone();
+                let repaint = ctx.clone();
+                if std::thread::Builder::new().name("qz-account-check".into()).spawn(move || {
+                    let key = crate::account_client::AccountClient::new(&origin).ok()
+                        .and_then(|client| client.peer_key(&owner, &local, &peer));
+                    let _ = tx.send(key);
+                    repaint.request_repaint();
+                }).is_ok() {
+                    self.account_check = Some(AccountCheck { offer: inc, credential, started: Instant::now(), scope, result });
+                    return;
+                }
+            }
+        }
+        self.present_checked_offer(st, inc, credential, ctx, None);
+    }
+
+    fn poll_account_check(&mut self, st: &mut State, ctx: &egui::Context) {
+        let Some(check) = self.account_check.as_ref() else { return };
+        let key = match check.result.try_recv() {
+            Ok(key) => key,
+            Err(std::sync::mpsc::TryRecvError::Empty) if check.started.elapsed() < Duration::from_secs(6) => return,
+            Err(_) => None,
+        };
+        let check = self.account_check.take().unwrap();
+        if self.signal.is_none() || self.signal_offer_busy(st) || !check.credential.enabled(st) {
+            if let Some(sig) = &self.signal { sig.send(Msg::Answer(Self::signal_denied(check.offer.session, "连接状态已变化，请重试"))); }
+            return;
+        }
+        let matched = key.filter(|_| account_scope(st).as_ref() == Some(&check.scope)).map(|k| (check.scope, k));
+        self.present_checked_offer(st, check.offer, check.credential, ctx, matched);
+    }
+
+    fn present_checked_offer(&mut self, st: &mut State, inc: Incoming, credential: OfferCredential, ctx: &egui::Context, matched: Option<(String,[u8;32])>) {
         crate::app::log_line(&format!("{} 请求连接本机", inc.from_name));
         crate::store::audit("收到连接请求", &format!("{} ({})", inc.from_name, inc.from));
         st.host_grant = None;
         self.clear_host_offer();
+        self.account_match = matched;
+        st.incoming_same_account = self.account_match.is_some();
         self.host_session = Some(inc.session);
         self.host_peer = Some((inc.from.clone(), inc.from_name.clone()));
         self.offer_credential = Some(credential);
@@ -935,7 +1008,12 @@ impl NetTask {
         self.paired_key = template.and_then(|_| crate::store::device_key(&inc.from));
         // Opening a route only permits the fresh proof exchange. Host::start is gated below.
         if can_trust && !st.is_locked() && !st.lock_guide && self.sharing_available(ctx) {
-            if let Some((permissions, key)) = crate::store::automatic_grant(&inc.from) {
+            let grant = if crate::store::account_bound(&inc.from) {
+                self.account_match.as_ref().and_then(|(scope, key)|
+                    crate::store::scoped_grant(&inc.from, Some(scope)).filter(|(_, pinned)| pinned == key))
+            } else { crate::store::automatic_grant(&inc.from) };
+            if let Some((permissions, key)) = grant {
+                if !crate::store::account_bound(&inc.from) { self.account_match = None; }
                 self.automatic_approval = true;
                 self.paired_key = Some(key);
                 st.incoming_permissions = permissions;
@@ -948,7 +1026,7 @@ impl NetTask {
                 return;
             }
         }
-        st.incoming_trust = false;
+        st.incoming_trust = st.incoming_same_account;
         st.incoming_permissions = template.unwrap_or_default();
         st.incoming = Some(IncomingReq {
             session: inc.session,
@@ -1089,6 +1167,7 @@ impl NetTask {
                     self.lan_consent = Some((conn, codec));
                     st.incoming_permissions = Default::default();
                     st.incoming_trust = false;
+                    st.incoming_same_account = false;
                     st.incoming = Some(IncomingReq { session: auth.session, from: id, from_name: auth.viewer_name,
                         platform: "局域网".into(), can_trust: false, at: Instant::now(),
                         consent_timeout: CONSENT_TIMEOUT, pwd_ok: true });
@@ -1134,8 +1213,17 @@ impl NetTask {
         let Some(grant) = &st.host_grant else { return; };
         if grant.revoked.load(Ordering::Acquire) || self.host_session != Some(grant.session) || st.host_wait.is_none()
             || self.resume_until.map_or(grant.issued.elapsed() >= Duration::from_secs(40), |until| Instant::now() >= until) { return; }
+        let scope = self.account_match.as_ref().map(|(scope,_)| scope.as_str());
+        if (self.automatic_approval || st.incoming_trust) && self.account_match.as_ref().is_some_and(|(expected, key)| {
+            received != Some(*key) || account_scope(st).as_ref() != Some(expected)
+        }) {
+            crate::store::audit("同账号设备验证失败", &grant.device);
+            st.toast("设备签名或登录账号已变化，请重新确认");
+            self.disconnect(st);
+            return;
+        }
         if self.automatic_approval && (self.paired_key.is_none() || received.is_none() || st.is_locked() || st.lock_guide || !self.offer_credential_enabled(st)
-            || crate::store::automatic_grant(&grant.device) != self.paired_key.map(|key| (grant.permissions, key))) {
+            || crate::store::scoped_grant(&grant.device, scope) != self.paired_key.map(|key| (grant.permissions, key))) {
             crate::store::audit("白名单授权失效", &grant.device);
             st.toast("未通过设备验证，已拒绝连接");
             self.clear_host_offer();
@@ -1155,7 +1243,7 @@ impl NetTask {
         let device = grant.device.clone();
         if st.incoming_trust {
             if let Some(key) = received {
-                match crate::store::allow_verified_device(&grant.device, grant.permissions, key) {
+                match crate::store::allow_verified_device(&grant.device, grant.permissions, key, scope.map(str::to_owned)) {
                     Ok(()) => {
                         self.paired_key = Some(key);
                         crate::store::audit("已保存可信设备权限", &grant.device);
@@ -1505,6 +1593,8 @@ impl NetTask {
         self.lan_consent = None;
         self.paired_key = None;
         self.automatic_approval = false;
+        self.account_check = None;
+        self.account_match = None;
         self.device_proof = None;
         self.host_hs_rx = None;
         self.relay_host_rx = None;
@@ -2904,6 +2994,59 @@ mod permission_tests {
             while viewer.alive() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
             assert!(!viewer.alive());
             assert!(viewer.try_recv().is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_account_consent_needs_matching_active_session_and_device_key() {
+        if !isolated_test("net_task::permission_tests::same_account_consent_needs_matching_active_session_and_device_key") { return; }
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-host-ready"), true));
+        let mut st = State::default();
+        st.account.fixture_identity("owner");
+        let scope = account_scope(&st).unwrap();
+        let id = "876543210";
+        let seed = [34;32];
+        let pinned = qzoj_proto::crypto::verified_device_key(&[3;32], qzoj_proto::crypto::sign_device_challenge(&seed,&[3;32])).unwrap();
+        let approved = qzoj_proto::permissions::HostPermissions { sunshine_stream: true, ..Default::default() };
+        for case in ["first", "return", "signed-out", "other", "wrong-key", "changed-during-proof"] {
+            let mut net = NetTask::new();
+            let sid = new_session_id();
+            let incoming = Incoming {session:sid, from:id.into(), from_name:"phone".into(), from_platform:Platform::Windows, ask_confirm:true, peer_public:None, pwd:st.quick_code.clone()};
+            let account = match case {
+                "signed-out" => None,
+                "other" => Some(("other".into(),pinned)),
+                "wrong-key" => Some((scope.clone(),[2;32])),
+                _ => Some((scope.clone(),pinned)),
+            };
+            net.present_checked_offer(&mut st,incoming,OfferCredential::Temporary,&ctx,account);
+            if case == "first" {
+                assert!(st.incoming.is_some() && st.incoming_trust && st.answer_now.is_none());
+                st.incoming_permissions=approved;
+                pending_accept(&mut st,true);
+            } else if matches!(case,"return"|"changed-during-proof") {
+                assert!(net.automatic_approval && st.incoming.is_none());
+            } else {
+                assert!(st.incoming.is_some() && !net.automatic_approval);
+                net.disconnect(&mut st);
+                continue;
+            }
+            net.pump_answer(&mut st);
+            let (peer,host)=pair();
+            let key=qzoj_proto::crypto::random_secret();
+            peer.enable_e2ee(&key,true); host.enable_e2ee(&key,false);
+            net.start_host_conn(&mut st,host,CODEC_SUNSHINE);
+            let (_,body)=peer.recv_timeout(Duration::from_secs(3)).unwrap();
+            let Control::DeviceChallenge(nonce)=decode(&body).unwrap() else {panic!()};
+            let bound=qzoj_proto::crypto::bound_device_challenge(&nonce,&st.id,sid);
+            if case=="changed-during-proof" {st.account.fixture_identity("other");}
+            peer.send_raw(Kind::Control,&serialize(&qzoj_proto::crypto::sign_device_challenge(&seed,&bound))).unwrap();
+            spin_until(|| {net.pump_device_proof(&mut st);net.device_proof.is_none()});
+            assert_eq!(net.active.is_some(),case!="changed-during-proof");
+            assert_eq!(crate::store::automatic_grant(id),None);
+            assert_eq!(crate::store::scoped_grant(id,Some(&scope)),Some((approved,pinned)));
+            net.disconnect(&mut st);
         }
     }
 

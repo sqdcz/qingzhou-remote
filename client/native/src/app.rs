@@ -201,6 +201,8 @@ pub struct State {
     pub account: views::account::AccountPanel,
     pub profiles: crate::profile_ui::Profiles,
     #[cfg(windows)]
+    pub player: crate::moonlight::Player,
+    #[cfg(windows)]
     pub stream_launch: Option<(Instant, bool, std::sync::mpsc::Receiver<Result<String,String>>)>,
     pub route_report: String,
     pub failure_report: String,
@@ -248,6 +250,7 @@ pub struct State {
     /// 必须放 State 里跨帧保存：放 views 里的局部变量会被每帧重置，
     /// 点了对勾下一帧就没了，等点「接受」时永远是 false，信任存不上。
     pub incoming_trust: bool,
+    pub incoming_same_account: bool,
     pub incoming_permissions: qzoj_proto::permissions::HostPermissions,
     pub temporary_issued: Instant,
     pub host_grant: Option<crate::net_task::HostGrant>,
@@ -493,6 +496,8 @@ impl Default for State {
             account: Default::default(),
             profiles: Default::default(),
             #[cfg(windows)]
+            player: Default::default(),
+            #[cfg(windows)]
             stream_launch: None,
             route_report: String::new(),
             failure_report: String::new(),
@@ -522,6 +527,7 @@ impl Default for State {
             pending_session: 0,
             incoming: None,
             incoming_trust: false,
+            incoming_same_account: false,
             incoming_permissions: Default::default(),
             temporary_issued: Instant::now(),
             host_grant: None,
@@ -636,6 +642,13 @@ impl App {
             let mut desktop = desktop.lock().unwrap();
             let Desktop { st, net, .. } = &mut *desktop;
             if net.needs_session_tick(st) { net.tick(st, &ctx, false); }
+            #[cfg(windows)]
+            {
+                if st.session.is_some() && st.player.direct_active() { st.player.shutdown(); }
+                let viewing = matches!(net.active.as_ref(), Some(crate::net_task::Active::Viewing { viewer, .. })
+                    if viewer.host_permissions().is_some_and(|p| p.sunshine_stream));
+                st.player.check_session(st.session.as_ref().filter(|_| viewing).map(|s| s.started));
+            }
             desktop.update_session_window(&ctx);
         }).expect("启动会话维护线程");
         Self(desktop)
@@ -660,7 +673,15 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.0.lock().unwrap().update(ctx, frame);
+        let mut desktop = self.0.lock().unwrap();
+        #[cfg(windows)]
+        desktop.st.player.set_frame(frame);
+        desktop.update(ctx, frame);
+        #[cfg(windows)]
+        {
+            let started = desktop.st.session.as_ref().map(|s| s.started);
+            desktop.st.player.finish_frame(started);
+        }
     }
 }
 
@@ -736,6 +757,8 @@ impl Desktop {
     /// 现在：置退出标志 → 起一个短命线程慢慢写审计 → 主线程立刻 exit。
     /// 进程没了，单实例锁随之释放，用户马上能重新打开。
     fn exit(&mut self, from: &str) -> ! {
+        #[cfg(windows)]
+        self.st.player.shutdown();
         if !quit_requested() {
             log_line_raw(&format!("开始退出（来源：{from}）"));
             // 审计放到后台，不阻塞退出
@@ -1063,7 +1086,17 @@ impl Desktop {
 
         // 安全锁定时不渲染任何底层内容，杜绝交互穿透
         if !st.is_locked() {
-            if st.session.is_some() {
+            #[cfg(windows)]
+            let direct = st.player.direct_active() && st.session.is_none() && st.phase.is_none()
+                && st.dialog.is_none() && st.incoming.is_none() && !st.lock_guide;
+            #[cfg(not(windows))]
+            let direct = false;
+            if direct {
+                #[cfg(windows)]
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    if !titlebar(ui, st) { st.player.show_direct(ui); }
+                });
+            } else if st.session.is_some() {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
                     if !titlebar(ui, st) {
                         views::session::show(ui, st, &mut self.net);

@@ -27,19 +27,23 @@ pub(super) struct Controller {
 // Bind consent to this local installation. A second portable copy must not
 // inherit permission to run a different executable from the same user profile.
 fn preference(directory: &Path) -> io::Result<PathBuf> {
-    use sha2::{Digest, Sha256};
-    use std::os::windows::ffi::OsStrExt;
     let base = std::env::var("LOCALAPPDATA").map_err(|_| io::ErrorKind::NotFound)?;
     if !super::local_directory(Path::new(&base)) || !super::local_directory(directory) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    let key = installation_key(directory);
+    Ok(crate::store::data_dir().join(format!("sunshine-{key}.enabled")))
+}
+
+pub(super) fn installation_key(directory: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    use std::os::windows::ffi::OsStrExt;
     let bytes: Vec<_> = directory
         .as_os_str()
         .encode_wide()
         .flat_map(u16::to_le_bytes)
         .collect();
-    let key = hex::encode(Sha256::digest(bytes));
-    Ok(crate::store::data_dir().join(format!("sunshine-{key}.enabled")))
+    hex::encode(Sha256::digest(bytes))
 }
 
 const CONSENT: &[u8] = b"qingzhou-sunshine-v1";
@@ -186,7 +190,7 @@ fn run(rx: mpsc::Receiver<bool>, shared: &Mutex<Status>) -> io::Result<()> {
             match child.exited() {
                 Ok(None) => {
                     status.message = if report.responding {
-                        interval = Duration::from_secs(15);
+                        interval = Duration::from_secs(3);
                         "共享服务已就绪"
                     } else {
                         "共享进程运行中，等待串流服务响应…"
@@ -195,7 +199,9 @@ fn run(rx: mpsc::Receiver<bool>, shared: &Mutex<Status>) -> io::Result<()> {
                     if let Some(form) = &status.form {
                         form.lock().unwrap().clear_if_hidden();
                     }
-                    if status.form.is_none() {
+                    if !report.responding {
+                        status.form = None;
+                    } else if status.form.is_none() {
                         if let Some(port) = report.port {
                             status.form = management::Form::new(&directory, port + 1)
                                 .map(|form| Arc::new(Mutex::new(form)));
@@ -207,7 +213,13 @@ fn run(rx: mpsc::Receiver<bool>, shared: &Mutex<Status>) -> io::Result<()> {
                     engine = None;
                     status.form = None;
                     status.report = None;
-                    status.message = format!("共享服务已退出（{code}），请检查服务日志。");
+                    status.message = if code.success()
+                        && !directory.join("config/sunshine.log").exists()
+                    {
+                        "共享服务在生成日志前退出，请确认组合包完整、目录可写且配置有效，再重试启动。".into()
+                    } else {
+                        format!("共享服务已退出（{code}），请检查共享服务日志后重试启动。")
+                    };
                 }
                 Err(e) => {
                     status.form = None;

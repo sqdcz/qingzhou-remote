@@ -157,7 +157,7 @@ fn streaming(ui: &mut Ui, st: &mut State) {
     } else {
         let (hosts, mode) = st.profiles.streaming();
         card_ret(ui, &pal, Margin::same(14), |ui| {
-            crate::moonlight::settings(ui, hosts, mode, st.video_settings);
+            crate::moonlight::settings(ui, hosts, mode, st.video_settings, &mut st.player);
         });
     }
 }
@@ -874,7 +874,7 @@ fn security(ui: &mut Ui, st: &mut State) {
                         ui.painter(),
                         pos2(r.left() + 4.0, r.center().y),
                         egui::Align2::LEFT_CENTER,
-                        format!("{} · {}", widgets::fmt_id(id), if crate::store::automatic_grant(id).is_some() { "自动批准" } else if *verified { "已验证，需确认" } else { "需确认" }),
+                        format!("{} · {}", widgets::fmt_id(id), if crate::store::account_bound(id) { "同账号验证" } else if crate::store::automatic_grant(id).is_some() { "自动批准" } else if *verified { "已验证，需确认" } else { "需确认" }),
                         theme::FONT_SMALL,
                         pal.text_secondary,
                     );

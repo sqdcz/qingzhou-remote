@@ -16,6 +16,7 @@ struct Settings {
     status: String,
     identity: String,
     pending: Option<(String, String)>,
+    last_pass: u64,
     job: Option<Arc<Mutex<Option<Result<Event, String>>>>>,
 }
 
@@ -177,20 +178,435 @@ fn session_profile(device: &str, identity: &str, pairing: bool) -> Result<PathBu
     )
 }
 
-static ENGINE: Mutex<Option<std::process::Child>> = Mutex::new(None);
+use std::{
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    process::Child,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, POINT, RECT},
+    Graphics::Gdi::ScreenToClient,
+    System::JobObjects::*,
+    UI::{
+        Input::KeyboardAndMouse::{GetFocus, SetFocus},
+        WindowsAndMessaging::*,
+    },
+};
 
-fn ensure_idle(child: &mut Option<std::process::Child>) -> Result<(), String> {
-    if let Some(process) = child {
-        if process
-            .try_wait()
-            .map_err(|e| format!("无法检查串流窗口：{e}"))?
-            .is_none()
-        {
-            return Err("已有配对或串流窗口正在运行，请先在该窗口完成操作并退出。".into());
+// Also applies when the tray quits with process::exit, bypassing Rust Drop.
+fn contain(child: &Child) -> std::io::Result<OwnedHandle> {
+    unsafe {
+        let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
         }
-        *child = None;
+        let job = OwnedHandle::from_raw_handle(handle);
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            handle,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of_val(&info) as u32,
+        ) == 0
+            || AssignProcessToJobObject(handle, child.as_raw_handle()) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
     }
-    Ok(())
+}
+
+fn belongs(hwnd: HWND, pid: u32) -> bool {
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut owner) != 0 && owner == pid }
+}
+
+// v6.2 app/streaming/session.cpp creates a resizable SDL window, distinct
+// from Qt menus, progress, errors and pairing. Never match by title alone.
+fn playback(hwnd: HWND, pid: u32) -> bool {
+    if !belongs(hwnd, pid) {
+        return false;
+    }
+    unsafe {
+        let mut buf = [0u16; 512];
+        let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if !matches!(
+            String::from_utf16_lossy(&buf[..len as usize]).as_str(),
+            "SDL_app" | "SDL3_app"
+        ) {
+            return false;
+        }
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..len as usize])
+            .strip_suffix(" - Moonlight")
+            .is_some_and(|host| !host.trim().is_empty())
+    }
+}
+
+fn find_window(pid: u32) -> Option<HWND> {
+    struct Search {
+        pid: u32,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, data: isize) -> i32 {
+        let search = &mut *(data as *mut Search);
+        if playback(hwnd, search.pid)
+            && IsWindowVisible(hwnd) != 0
+            && GetWindow(hwnd, GW_OWNER).is_null()
+            && GetWindowLongW(hwnd, GWL_STYLE) as u32 & (WS_CHILD | WS_THICKFRAME) == WS_THICKFRAME
+        {
+            if search.found.is_some() {
+                search.found = None;
+                return 0;
+            }
+            search.found = Some(hwnd);
+        }
+        1
+    }
+    let mut search = Search { pid, found: None };
+    unsafe {
+        EnumWindows(Some(visit), (&mut search as *mut Search) as isize);
+    }
+    search.found
+}
+
+struct Running {
+    child: Child,
+    _job: OwnedHandle,
+    _lease: Arc<()>,
+    // None identifies an address-only launch, independent of a route.
+    started: Option<Instant>,
+    pairing: bool,
+    launched: Instant,
+    window: Option<isize>,
+    shown: bool,
+    controls_until: Instant,
+    pinned: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Player {
+    root: Option<isize>,
+    rendered: bool,
+    running: Option<Running>,
+    retiring: std::sync::Weak<()>,
+}
+
+impl Player {
+    pub(crate) fn set_frame(&mut self, frame: &eframe::Frame) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        self.rendered = false;
+        self.root = frame.window_handle().ok().and_then(|h| match h.as_raw() {
+            RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+            _ => None,
+        });
+    }
+
+    // The network tick also runs while the tray is hidden. Do not call
+    // synchronous window APIs on that worker while it holds the app lock.
+    pub(crate) fn check_session(&mut self, session: Option<Instant>) {
+        if self.running.as_ref().is_some_and(|r| r.started != session) {
+            self.shutdown();
+        }
+    }
+
+    pub(crate) fn finish_frame(&mut self, session: Option<Instant>) {
+        self.check_session(session);
+        if let Some(run) = &mut self.running {
+            if !self.rendered {
+                // A stream may finish connecting while a lock overlay is up.
+                // Adopt it hidden until the session actually draws again.
+                if !run.pairing && run.window.is_none() && run.poll(self.root).is_err() {
+                    self.shutdown();
+                    return;
+                }
+                run.hide();
+            }
+        }
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        // Closing the last job handle stops only our own child.
+        self.running = None;
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.running.is_some()
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if let Some(mut run) = self.running.take() {
+            run.hide();
+            if let Some(hwnd) = run.owned_window() {
+                unsafe {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                self.retiring = Arc::downgrade(&run._lease);
+                // Give SDL a bounded opportunity to cleanly close the stream.
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        if !matches!(run.child.try_wait(), Ok(None)) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    drop(run);
+                });
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Phase {
+    Pairing,
+    Waiting,
+    Embedded,
+}
+
+impl Running {
+    fn owned_window(&self) -> Option<HWND> {
+        let hwnd = self.window? as HWND;
+        playback(hwnd, self.child.id()).then_some(hwnd)
+    }
+
+    fn hide(&mut self) {
+        if self.shown {
+            if let Some(hwnd) = self.owned_window() {
+                unsafe {
+                    if GetFocus() == hwnd {
+                        SetFocus(GetParent(hwnd));
+                    }
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            self.shown = false;
+        }
+    }
+
+    fn poll(&mut self, root: Option<isize>) -> Result<Phase, String> {
+        if let Some(status) = self
+            .child
+            .try_wait()
+            .map_err(|e| format!("检查引擎失败：{e}"))?
+        {
+            return Err(
+                match (self.pairing, status.success(), self.window.is_some()) {
+                    (true, true, _) => "配对窗口已关闭。配对成功后请点击“开始串流”。".into(),
+                    (false, true, true) => "串流已结束。".into(),
+                    _ => format!("串流引擎已退出（{status}），请检查配对与主机状态。"),
+                },
+            );
+        }
+        if self.pairing {
+            return Ok(Phase::Pairing);
+        }
+        let parent = root.ok_or("无法取得主窗口，已停止播放。")? as HWND;
+        if !belongs(parent, std::process::id()) {
+            return Err("主窗口已关闭。".into());
+        }
+        if self.window.is_some() {
+            let hwnd = self.owned_window().ok_or("播放窗口已关闭。")?;
+            if unsafe { GetParent(hwnd) } != parent {
+                return Err("播放窗口已脱离主窗口。".into());
+            }
+            return Ok(Phase::Embedded);
+        }
+        let Some(hwnd) = find_window(self.child.id()) else {
+            if self.launched.elapsed() > Duration::from_secs(60) {
+                return Err("未找到可嵌入的播放窗口，请检查串流引擎与连接。".into());
+            }
+            return Ok(Phase::Waiting);
+        };
+        if !playback(hwnd, self.child.id()) {
+            return Ok(Phase::Waiting);
+        }
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let child = (style
+                & !(WS_POPUP | WS_OVERLAPPEDWINDOW | WS_MAXIMIZE | WS_MINIMIZE | WS_VISIBLE))
+                | WS_CHILD;
+            ShowWindow(hwnd, SW_HIDE);
+            if SetWindowLongW(hwnd, GWL_STYLE, child as i32) == 0 {
+                return Err("无法切换播放窗口样式。".into());
+            }
+            // A top-level window can have a null previous parent on success.
+            SetParent(hwnd, parent);
+            if GetParent(hwnd) != parent || GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CHILD == 0 {
+                return Err("无法嵌入播放窗口，请检查引擎权限及显示缩放。".into());
+            }
+        }
+        self.window = Some(hwnd as isize);
+        self.controls_until = Instant::now() + Duration::from_secs(3);
+        Ok(Phase::Embedded)
+    }
+}
+
+fn pixels(rect: egui::Rect, scale: f32, client: RECT) -> [i32; 4] {
+    let px = |v: f32, limit: i32| ((v * scale).round() as i32).clamp(0, limit.max(0));
+    let x = px(rect.left(), client.right);
+    let y = px(rect.top(), client.bottom);
+    [
+        x,
+        y,
+        px(rect.right(), client.right) - x,
+        px(rect.bottom(), client.bottom) - y,
+    ]
+}
+
+impl Player {
+    pub(crate) fn poll(&mut self, started: Option<Instant>) -> Result<Option<Phase>, String> {
+        let Some(run) = &mut self.running else {
+            return Ok(None);
+        };
+        if run.started != started {
+            self.shutdown();
+            return Ok(None);
+        }
+        match run.poll(self.root) {
+            Ok(phase) => {
+                if phase == Phase::Waiting {
+                    self.rendered = true;
+                }
+                Ok(Some(phase))
+            }
+            Err(e) => {
+                self.shutdown();
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn direct_active(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.started.is_none())
+    }
+
+    pub(crate) fn show_direct(&mut self, ui: &mut egui::Ui) {
+        if !self.direct_active() {
+            return;
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+        let result = self.poll(None).and_then(|phase| {
+            let embedded = phase == Some(Phase::Embedded);
+            let pairing = phase == Some(Phase::Pairing);
+            let mut stop = false;
+            if !embedded || self.controls(ui) {
+                ui.horizontal_wrapped(|ui| {
+                    if embedded { self.pin_button(ui); }
+                    stop = ui.button(if pairing { "取消配对" } else { "结束串流" }).clicked();
+                });
+            }
+            if stop { self.stop(); return Err("已停止本次操作。".into()); }
+            if pairing {
+                ui.label("请让对方在共享页面输入配对窗口显示的 PIN。配对完成后关闭配对窗口，再点击“直连串流”。");
+            } else if embedded {
+                self.draw(ui)?;
+            } else {
+                ui.spinner();
+                ui.label("正在等待串流画面… 播放时将鼠标移至画面顶部可显示控制栏。");
+            }
+            Ok(())
+        });
+        if let Err(message) = result {
+            self.shutdown();
+            let id = egui::Id::new("moonlight_settings");
+            ui.data_mut(|data| {
+                if let Some(mut state) = data.get_temp::<Settings>(id) {
+                    state.status = message;
+                    data.insert_temp(id, state);
+                }
+            });
+            ui.ctx().request_repaint();
+        }
+    }
+
+    pub(crate) fn controls(&mut self, ui: &egui::Ui) -> bool {
+        let (Some(run), Some(root)) = (&mut self.running, self.root) else {
+            return true;
+        };
+        // SDL consumes mouse events over the child, so egui hover alone is stale.
+        let mut p = POINT { x: 0, y: 0 };
+        let area = ui.available_rect_before_wrap();
+        let scale = ui.ctx().pixels_per_point();
+        if unsafe { GetCursorPos(&mut p) != 0 && ScreenToClient(root as HWND, &mut p) != 0 }
+            && area.contains(egui::pos2(p.x as f32 / scale, p.y as f32 / scale))
+            && p.y as f32 / scale <= area.top() + 48.0
+        {
+            run.controls_until = Instant::now() + Duration::from_secs(2);
+        }
+        run.pinned || Instant::now() < run.controls_until
+    }
+
+    pub(crate) fn pin_button(&mut self, ui: &mut egui::Ui) {
+        if let Some(run) = &mut self.running {
+            ui.toggle_value(&mut run.pinned, "固定控制栏");
+            if ui.button("聚焦画面").clicked() {
+                if let Some(hwnd) = run.owned_window() {
+                    unsafe {
+                        SetFocus(hwnd);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn draw(&mut self, ui: &mut egui::Ui) -> Result<(), String> {
+        let (Some(run), Some(root)) = (&mut self.running, self.root) else {
+            return Ok(());
+        };
+        let root = root as HWND;
+        let hwnd = run.owned_window().ok_or("播放窗口已关闭。")?;
+        let area = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        let mut client: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            if GetParent(hwnd) != root
+                || IsIconic(root) != 0
+                || IsWindowVisible(root) == 0
+                || GetClientRect(root, &mut client) == 0
+            {
+                return Ok(());
+            }
+            let [x, y, w, h] = pixels(area, ui.ctx().pixels_per_point(), client);
+            if w <= 0 || h <= 0 {
+                return Ok(());
+            }
+            let mut actual: RECT = std::mem::zeroed();
+            let mut pos = POINT { x: 0, y: 0 };
+            if GetWindowRect(hwnd, &mut actual) != 0 {
+                pos.x = actual.left;
+                pos.y = actual.top;
+                ScreenToClient(root, &mut pos);
+            }
+            if !run.shown
+                || [
+                    pos.x,
+                    pos.y,
+                    actual.right - actual.left,
+                    actual.bottom - actual.top,
+                ] != [x, y, w, h]
+            {
+                if SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                ) == 0
+                {
+                    return Err("无法调整播放窗口。".into());
+                }
+                if !run.shown && GetForegroundWindow() == root {
+                    SetFocus(hwnd);
+                }
+            }
+        }
+        run.shown = true;
+        self.rendered = true;
+        Ok(())
+    }
 }
 
 fn engine_command(
@@ -224,14 +640,24 @@ fn engine_command(
     Ok(command)
 }
 
+fn windowed(command: &mut Command) {
+    command.args(["--display-mode", "windowed"]);
+}
+
 fn launch(
     settings: &Settings,
     host: &str,
     profile: PathBuf,
     stream: Option<StreamOptions>,
+    player: &mut Player,
+    started: Option<Instant>,
 ) -> Result<(), String> {
-    let mut child = ENGINE.lock().unwrap();
-    ensure_idle(&mut child)?;
+    if player.active() || player.retiring.upgrade().is_some() {
+        return Err("已有配对或串流正在运行，请先结束或稍后重试。".into());
+    }
+    if stream.is_some() && player.root.is_none() {
+        return Err("无法取得主窗口，未启动播放。".into());
+    }
     let host = host.trim();
     if !valid_host(host) {
         return Err("请输入串流主机的 IP 地址或主机名，可附端口".into());
@@ -247,12 +673,35 @@ fn launch(
                 .open(profile.join("portable.dat"))
         })
         .map_err(|e| format!("无法准备串流引擎的本地配对目录：{e}"))?;
+    let pairing = stream.is_none();
     let mut command = engine_command(executable, profile, host, stream)?;
-    *child = Some(
-        command
-            .spawn()
-            .map_err(|err| format!("无法启动串流引擎：{err}"))?,
-    );
+    if !pairing {
+        windowed(&mut command);
+    }
+    let mut process = command
+        .spawn()
+        .map_err(|err| format!("无法启动串流引擎：{err}"))?;
+
+    let job = contain(&process).map_err(|err| {
+        let _ = process.kill();
+        let _ = process.wait();
+        format!("无法管理播放进程，已停止启动：{err}")
+    })?;
+    let lease = Arc::new(());
+
+    player.running = Some(Running {
+        child: process,
+        _job: job,
+        _lease: lease,
+        started,
+        pairing,
+        launched: Instant::now(),
+        window: None,
+        shown: false,
+        controls_until: Instant::now(),
+        pinned: false,
+    });
+
     Ok(())
 }
 
@@ -277,6 +726,8 @@ pub(crate) fn confirm_host(device: &str, identity: &str) -> Result<(), String> {
 }
 
 pub(crate) fn launch_session(
+    player: &mut Player,
+    started: Instant,
     device: &str,
     target: &Target,
     pairing: bool,
@@ -293,6 +744,8 @@ pub(crate) fn launch_session(
             video,
             source: None,
         }),
+        player,
+        Some(started),
     )
 }
 
@@ -361,7 +814,7 @@ fn display_error(e: String) -> String {
 #[derive(Clone)]
 enum Event {
     Identity(String, String),
-    Launched,
+    Ready(String, Option<VideoSettings>),
 }
 
 impl Settings {
@@ -381,7 +834,13 @@ impl Settings {
     }
 }
 
-pub(crate) fn settings(ui: &mut egui::Ui, hosts: &[String], mode: &str, video: VideoSettings) {
+pub(crate) fn settings(
+    ui: &mut egui::Ui,
+    hosts: &[String],
+    mode: &str,
+    video: VideoSettings,
+    player: &mut Player,
+) {
     let id = egui::Id::new("moonlight_settings");
     let mut state = ui.data(|d| d.get_temp::<Settings>(id)).unwrap_or_else(|| {
         let mut settings = Settings::load();
@@ -390,6 +849,15 @@ pub(crate) fn settings(ui: &mut egui::Ui, hosts: &[String], mode: &str, video: V
         }
         settings
     });
+    let pass = ui.ctx().cumulative_pass_nr();
+    if state.job.is_some()
+        && (pass > state.last_pass.saturating_add(1) || sunshine_route::locked(mode))
+    {
+        // Never launch a delayed probe when the settings page is reopened.
+        state.job = None;
+        state.status = "地址检查已取消，请重试。".into();
+    }
+    state.last_pass = pass;
     let result = state
         .job
         .as_ref()
@@ -401,9 +869,27 @@ pub(crate) fn settings(ui: &mut egui::Ui, hosts: &[String], mode: &str, video: V
                 state.pending = Some((host, id));
                 state.status.clear();
             }
-            Ok(Event::Launched) => state.status = "已启动串流引擎，请在其窗口查看连接结果".into(),
+            Ok(Event::Ready(host, video)) => {
+                let stream = video.map(|video| StreamOptions {
+                    app: &state.app,
+                    video,
+                    source: None,
+                });
+                match launch(&state, &host, profile_root(), stream, player, None) {
+                    Ok(()) => {
+                        state.status.clear();
+                        ui.data_mut(|d| d.insert_temp(id, state));
+                        ui.ctx().request_repaint();
+                        return;
+                    }
+                    Err(e) => state.status = display_error(e),
+                }
+            }
             Err(err) => state.status = display_error(err),
         }
+    }
+    if state.job.is_some() {
+        ui.disable();
     }
     ui.strong("主机地址");
     if ui
@@ -520,17 +1006,7 @@ pub(crate) fn settings(ui: &mut egui::Ui, hosts: &[String], mode: &str, video: V
                         sunshine_route::direct(&candidates, &mode, &settings.identity)
                             .ok_or("请确认主机标识及候选地址；也可从已连接的轻舟会话使用专用通道")?
                     };
-                    launch(
-                        &settings,
-                        &host,
-                        profile_root(),
-                        streaming.then_some(StreamOptions {
-                            app: &settings.app,
-                            video,
-                            source: None,
-                        }),
-                    )?;
-                    Ok(Event::Launched)
+                    Ok(Event::Ready(host, streaming.then_some(video)))
                 });
             }
         }
@@ -545,6 +1021,130 @@ pub(crate) fn settings(ui: &mut egui::Ui, hosts: &[String], mode: &str, video: V
 mod tests {
     use super::*;
     #[test]
+    fn layout_uses_physical_edges_and_clips_to_client() {
+        let area = egui::Rect::from_min_max(egui::pos2(1.0, 31.0), egui::pos2(801.0, 601.0));
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 900,
+        };
+        assert_eq!(pixels(area, 1.5, client), [2, 47, 1198, 853]);
+        assert_eq!(pixels(area, 1.0, client), [1, 31, 800, 570]);
+    }
+
+    // A separate test process pumps real Win32 windows off screen. No engine,
+    // network, settings, foreground activation or interactive desktop required.
+    unsafe fn fixture_window(class: &str, title: &str) -> HWND {
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
+        let class = wide(class);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            wide(title).as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            -30000,
+            -30000,
+            640,
+            480,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null(), "{}", std::io::Error::last_os_error());
+        hwnd
+    }
+
+    #[test]
+    fn window_fixture() {
+        if std::env::var_os("QZ_CHILD_WINDOW_FIXTURE").is_none() {
+            return;
+        }
+        unsafe {
+            let class = "SDL_app".encode_utf16().chain([0]).collect::<Vec<_>>();
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(DefWindowProcW);
+            wc.lpszClassName = class.as_ptr();
+            assert_ne!(RegisterClassW(&wc), 0);
+            let menu = fixture_window("STATIC", "menu - Moonlight");
+            let splash = fixture_window("SDL_app", "Moonlight");
+            let stream = fixture_window("SDL_app", "test - Moonlight");
+            for hwnd in [menu, splash, stream] {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) && IsWindow(stream) != 0 {
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn owns_only_spawned_playback_and_cleans_up_on_disconnect() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "moonlight::tests::window_fixture"])
+            .env("QZ_CHILD_WINDOW_FIXTURE", "1")
+            .spawn()
+            .unwrap();
+        let job = contain(&child).unwrap();
+        let pid = child.id();
+        let started = Instant::now();
+        let root = unsafe { fixture_window("STATIC", "parent") };
+        let mut player = Player {
+            root: Some(root as isize),
+            rendered: false,
+            retiring: Default::default(),
+            running: Some(Running {
+                child,
+                _job: job,
+                _lease: Arc::new(()),
+                started: Some(started),
+                pairing: true,
+                launched: started,
+                window: None,
+                shown: false,
+                controls_until: started,
+                pinned: false,
+            }),
+        };
+        let hwnd = loop {
+            if let Some(hwnd) = find_window(pid) {
+                break hwnd;
+            }
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(!playback(hwnd, std::process::id()));
+        assert!(matches!(
+            player.poll(Some(started)),
+            Ok(Some(Phase::Pairing))
+        ));
+        assert!(unsafe { GetParent(hwnd) }.is_null());
+        player.running.as_mut().unwrap().pairing = false;
+        assert!(matches!(
+            player.poll(Some(started)),
+            Ok(Some(Phase::Embedded))
+        ));
+        assert_eq!(unsafe { GetParent(hwnd) }, root);
+        player.finish_frame(Some(started));
+        assert!(player.active());
+        player.finish_frame(None);
+        assert!(!player.active());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while belongs(hwnd, pid) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        unsafe {
+            DestroyWindow(root);
+        }
+    }
+    #[test]
     fn official_commands_share_profile_and_do_not_supply_a_pin() {
         let profile = PathBuf::from("isolated");
         let host = "127.0.0.1:47989";
@@ -556,6 +1156,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(args(None), ["pair", host]);
+        let mut cmd = Command::new("unused");
+        windowed(&mut cmd);
+        assert!(cmd.get_args().eq(["--display-mode", "windowed"]));
         let options = StreamOptions {
             app: "My Desktop",
             video: VideoSettings::default().streaming_preset(1),

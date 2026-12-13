@@ -62,16 +62,28 @@ fn launch(
             let target: moonlight::Target =
                 serde_json::from_str(&text).map_err(|_| "无法读取线路信息")?;
             state.identity = Some(target.identity.clone());
-            moonlight::launch_session(&state.scope, &target, pair, st.video_settings)
+            moonlight::launch_session(
+                &mut st.player,
+                started,
+                &state.scope,
+                &target,
+                pair,
+                st.video_settings,
+            )
         });
         state.status = match result {
             Ok(()) if pair => {
                 "请让对方在共享页面输入配对窗口显示的 PIN。成功后关闭配对窗口，点击“开始串流”。"
                     .into()
             }
-            Ok(()) => "已启动串流窗口，请在窗口中查看连接结果。".into(),
+            Ok(()) => "正在等待串流画面…".into(),
             Err(e) => e,
         };
+    }
+    if st.player.active() {
+        ui.data_mut(|d| d.insert_temp(key, state));
+        ui.ctx().request_repaint();
+        return;
     }
     if !state.status.is_empty() {
         ui.label(&state.status);
@@ -120,10 +132,114 @@ fn launch(
     });
 }
 
+#[cfg(windows)]
+fn playback(
+    ui: &mut egui::Ui,
+    st: &mut State,
+    net: &mut NetTask,
+    session: &crate::app::Session,
+) -> bool {
+    use crate::moonlight::Phase;
+    let started = session.started;
+    let key = egui::Id::new(("stream-launch", started));
+    let ctx = ui.ctx().clone();
+    let report = |text: String| {
+        ctx.data_mut(|d| {
+            let mut state = d.get_temp::<LaunchState>(key).unwrap_or_default();
+            state.attempted = true;
+            state.status = text;
+            d.insert_temp(key, state);
+        })
+    };
+    let permissions = match &net.active {
+        Some(Active::Viewing { viewer, .. }) => viewer.host_permissions(),
+        _ => None,
+    };
+    let Some(p) = permissions.filter(|p| {
+        p.sunshine_stream && !qzoj_proto::sunshine_route::locked(st.profiles.streaming().1)
+    }) else {
+        st.stream_launch = None;
+        st.player.shutdown();
+        return false;
+    };
+    let phase = match st.player.poll(Some(started)) {
+        Ok(Some(phase)) => phase,
+        Ok(None) => return false,
+        Err(e) => {
+            report(e);
+            return false;
+        }
+    };
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(100));
+    let mut stop = false;
+    let mut disconnect = false;
+    let embedded = phase == Phase::Embedded;
+    if !embedded || st.player.controls(ui) {
+        ui.horizontal_wrapped(|ui| {
+            if embedded {
+                st.player.pin_button(ui);
+            }
+            if ui
+                .button(if phase == Phase::Pairing {
+                    "取消配对"
+                } else {
+                    "结束串流"
+                })
+                .clicked()
+            {
+                stop = true;
+            }
+            if ui
+                .button(egui::RichText::new("断开通道").color(st.pal().danger))
+                .clicked()
+            {
+                disconnect = true;
+            }
+            if p.terminal && ui.button("远程终端").clicked() {
+                net.open_terminal(st);
+            }
+            if transfer::send_permission(st, net.active.as_ref(), ui.ctx()).is_ok()
+                && ui.button("选择文件").clicked()
+            {
+                transfer::choose_file(st, net.active.as_ref(), ui.ctx());
+            }
+        });
+    }
+    if disconnect {
+        st.stream_launch = None;
+        st.player.shutdown();
+        net.disconnect(st);
+        st.toast("轻舟通道已断开");
+    } else if stop {
+        st.player.stop();
+        report("已停止本次操作。".into());
+    } else if st.term_open {
+        term_panel(ui.ctx(), st);
+    } else if phase == Phase::Pairing {
+        ui.label(
+            "请让对方在共享页面输入配对窗口显示的 PIN。配对完成后关闭配对窗口，再点击“开始串流”。",
+        );
+    } else if !embedded {
+        ui.spinner();
+        ui.label("正在等待串流画面… 播放时将鼠标移至画面顶部可显示控制栏。");
+    } else if st.dialog.is_none() && st.incoming.is_none() && !st.lock_guide {
+        if let Err(e) = st.player.draw(ui) {
+            st.player.shutdown();
+            report(e);
+        }
+    }
+    true
+}
+
 pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut NetTask) {
     let Some(session) = st.session.clone() else {
         return;
     };
+    #[cfg(windows)]
+    if playback(ui, st, net, &session) {
+        return;
+    }
     let ctx = ui.ctx().clone();
     let pal = st.pal();
     let mut disconnect = false;
@@ -148,7 +264,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut NetTask) {
                             if let Some(ms) = viewer.rtt_ms() { ui.label(format!("轻舟通道往返延迟 {ms} ms")); }
                             #[cfg(windows)]
                             if !disconnect { launch(ui, st, viewer, &session, net); }
-                            ui.small("断开轻舟通道前，请先在串流窗口中结束会话。");
+                            ui.small("播放时将鼠标移至画面顶部可显示控制栏。");
                             if p.terminal && ui.button("远程终端").clicked() { terminal = true; }
                         }
                         Some(_) => { #[cfg(windows)] { st.stream_launch = None; } ui.label("对端未授权串流。"); }
@@ -172,6 +288,7 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut NetTask) {
         #[cfg(windows)]
         {
             st.stream_launch = None;
+            st.player.shutdown();
         }
         net.disconnect(st);
         st.toast("轻舟通道已断开");

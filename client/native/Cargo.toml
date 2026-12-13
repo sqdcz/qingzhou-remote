@@ -1,6 +1,6 @@
 [package]
 name = "qingzhou-native"
-version = "1.0.1-beta.27"
+version = "1.0.1-beta.28"
 edition = "2021"
 rust-version = "1.80"
 # 把图标 + 版本信息嵌进 Windows exe（见 build.rs），否则资源管理器里是白纸图标
@@ -51,7 +51,7 @@ webview2-com = "0.36"
 windows-core = "0.60"
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 wry = { version = "=0.50.5", default-features = false, features = ["protocol"] }
-windows-sys = { version = "0.59", features = ["Win32_Security", "Win32_Security_Credentials", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.59", features = ["Win32_Security", "Win32_Security_Credentials", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_Security_Cryptography"] }
 
 [profile.release]
 opt-level = "s"

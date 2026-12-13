@@ -3,6 +3,7 @@ mod bundle;
 mod controller;
 mod management;
 mod probe;
+mod vault;
 
 use crate::{
     theme::Palette,
@@ -68,9 +69,30 @@ pub(in crate::views) fn stop_sharing(ui: &mut Ui) {
     }
 }
 
+pub(crate) fn readiness(ctx: &egui::Context) -> Result<(), String> {
+    check_status(&controller::Controller::get(ctx).snapshot())
+}
+
+fn check_status(status: &controller::Status) -> Result<(), String> {
+    if status.busy {
+        return Err("主机共享服务正在切换，请稍后重试。".into());
+    }
+    if !status.running {
+        return Err(if status.enabled {
+            "主机共享服务已停止，请在主机设置中重试启动。"
+        } else {
+            "主机尚未开启本机共享。"
+        }
+        .into());
+    }
+    if !status.report.as_ref().is_some_and(|r| r.responding) {
+        return Err("主机串流服务尚未就绪，请稍后重试。".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn enabled(ctx: &egui::Context) -> bool {
-    let status = controller::Controller::get(ctx).snapshot();
-    status.running && !status.busy
+    readiness(ctx).is_ok()
 }
 
 pub(crate) fn quick_controls(ui: &mut Ui, pal: &Palette) {
@@ -100,6 +122,10 @@ pub(crate) fn quick_controls(ui: &mut Ui, pal: &Palette) {
         } else {
             "已关闭"
         };
+        if status.enabled && !status.running && !status.busy && ui.small_button("重试").clicked()
+        {
+            controller.set(true);
+        }
         ui.small(label).on_hover_text(&status.message);
     });
     if status.busy || status.running {
@@ -177,20 +203,46 @@ pub(in crate::views) fn show(ui: &mut Ui, pal: &Palette) {
         if !status.message.is_empty() {
             ui.label(&status.message);
         }
-        if status.enabled && !status.busy && !status.running && ui.button("重试启动").clicked()
-        {
-            controller.set(true);
-            ui.ctx().request_repaint();
-        }
-        if status.running && !status.busy {
-            egui::CollapsingHeader::new("本机管理与配对").default_open(true).show(ui, |ui| {
-                if let Some(form) = &status.form {
-                    form.lock().unwrap().show(ui);
-                } else {
-                    ui.label("尚未找到可信的本机证书，管理功能暂不可用。");
-                }
-            });
+        if check_status(&status).is_ok() {
+            egui::CollapsingHeader::new("本机管理与配对")
+                .default_open(true)
+                .show(ui, |ui| {
+                    if let Some(form) = &status.form {
+                        form.lock().unwrap().show(ui);
+                    } else {
+                        ui.label("尚未找到可信的本机证书，管理功能暂不可用。");
+                    }
+                });
         }
         ui.collapsing("检测已有安装", |ui| installed_controls(ui, pal));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn readiness_requires_a_healthy_running_host_and_redacts_errors() {
+        let mut status = controller::Status {
+            enabled: true,
+            message: "private diagnostic".into(),
+            ..Default::default()
+        };
+        assert!(!check_status(&status).unwrap_err().contains("private"));
+        status.running = true;
+        assert!(check_status(&status).is_err());
+        status.report = Some(Arc::new(probe::Report {
+            installed: true,
+            config: String::new(),
+            port: Some(47989),
+            responding: true,
+            management_listening: false,
+        }));
+        assert!(check_status(&status).is_ok());
+        status.busy = true;
+        assert!(check_status(&status).is_err());
+        status.busy = false;
+        status.running = false;
+        assert!(check_status(&status).is_err());
+    }
 }

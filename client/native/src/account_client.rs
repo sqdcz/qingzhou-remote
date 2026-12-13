@@ -106,6 +106,41 @@ pub struct AccountClient {
     http: ureq::Agent,
 }
 
+fn verified_peer(list: &Value, owner: &str, local: &str, peer: &str) -> Option<[u8; 32]> {
+    if owner.is_empty() || list["account"].as_str()? != owner || local == peer ||
+        ![local, peer].iter().all(|id| id.len() == 9 && id.bytes().all(|b| b.is_ascii_digit())) { return None; }
+    let sessions = list["sessions"].as_array()?;
+    let has_local = sessions.iter().any(|s| s["current"] == true && s["scope"] == SYNC_SCOPE && s["device_id"] == local);
+    if !has_local { return None; }
+    let mut found = None;
+    for s in sessions.iter().filter(|s| s["current"] == false && s["scope"] == SYNC_SCOPE && s["device_id"] == peer) {
+        let key: [u8; 32] = hex::decode(s["device_key"].as_str()?).ok()?.try_into().ok()?;
+        if found.is_some_and(|previous| previous != key) { return None; }
+        found = Some(key);
+    }
+    found
+}
+
+#[test]
+fn same_account_requires_current_host_and_unique_live_peer() {
+    let mut list = json!({"account":"one", "sessions":[
+        {"current":true, "scope":SYNC_SCOPE, "device_id":"123456789"},
+        {"current":false, "scope":SYNC_SCOPE, "device_id":"098765432", "device_key":hex::encode([7;32])}
+    ]});
+    let check = |v: &Value| verified_peer(v,"one","123456789","098765432");
+    assert_eq!(check(&list),Some([7;32]));
+    assert!(verified_peer(&list,"two","123456789","098765432").is_none());
+    list["sessions"][0]["current"] = json!(false);
+    assert_eq!(check(&list),None);
+    list["sessions"][0]["current"] = json!(true);
+    let mut duplicate = list["sessions"][1].clone();
+    duplicate["device_key"] = json!(hex::encode([8;32]));
+    list["sessions"].as_array_mut().unwrap().push(duplicate);
+    assert_eq!(check(&list),None);
+    list["sessions"].as_array_mut().unwrap().truncate(1);
+    assert_eq!(check(&list),None);
+}
+
 fn response<T: DeserializeOwned>(resp: ureq::Response) -> Result<T, String> {
     if (300..400).contains(&resp.status()) {
         return Err("账号网关不允许重定向".into());
@@ -298,6 +333,25 @@ impl AccountClient {
             Err(err) => Err(http_error(err)),
         }
     }
+    // Registration is additive. Older gateways keep working with manual approval.
+    pub fn register_installation(&self) -> Result<(), String> {
+        let token = self.token()?.ok_or("尚未登录")?;
+        let (id, _, _) = crate::identity::load_or_create();
+        let proof = crate::identity::sign_challenge(&qzoj_proto::crypto::random_secret())
+            .map_err(|_| "无法读取本机设备签名")?;
+        let qzoj_proto::Control::DeviceProof { key, .. } = proof else { return Err("设备签名不可用".into()); };
+        let response = self.post("/account/devices", json!({
+            "device_id": id, "device_key": hex::encode(key),
+        }), Some(&token));
+        let result: Value = self.authorized_response(response, &token)?;
+        if result["ok"] == true { Ok(()) } else { Err("设备登记未确认".into()) }
+    }
+
+    pub fn peer_key(&self, owner: &str, local: &str, peer: &str) -> Option<[u8; 32]> {
+        let list = self.get::<Value>("/account/sessions").ok()?;
+        verified_peer(&list, owner, local, peer)
+    }
+
     pub fn devices(&self) -> Result<DeviceList, String> {
         self.get("/account/devices")
     }

@@ -190,7 +190,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                     &p,
                     pos2(box_r.right() + 8.0, trust_r.center().y),
                     Align2::LEFT_CENTER,
-                    "加入白名单，以后自动批准以上权限",
+                    if st.incoming_same_account { "同账号设备 · 记住本次授权，下次自动验证" } else { "加入白名单，以后自动批准以上权限" },
                     theme::FONT_SMALL,
                     pal.text_secondary,
                 );
@@ -222,7 +222,14 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                     .max_rect(ok_r)
                     .layout(Layout::top_down(Align::LEFT)),
             );
-            if button(&mut c2, &pal, "接受", BtnKind::Primary, vec2(bw, 30.0)).clicked() {
+            #[cfg(windows)]
+            let readiness = super::settings::sunshine::readiness(ctx);
+            #[cfg(not(windows))]
+            let readiness: Result<(), String> = Ok(());
+            if let Err(reason) = &readiness {
+                text(&p, pos2(lx, by - 11.0), Align2::LEFT_CENTER, reason, theme::FONT_TINY, pal.warning);
+            }
+            if c2.add_enabled_ui(readiness.is_ok(), |ui| button(ui, &pal, "接受", BtnKind::Primary, vec2(bw, 30.0)).clicked()).inner {
                 if st.incoming_permissions.sunshine_stream {
                     accept = true;
                 } else {
