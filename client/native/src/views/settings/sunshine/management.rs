@@ -373,8 +373,8 @@ mod tests {
         let verify = |host: &'static str, leaf: &CertificateDer<'static>| {
             pin.verify_server_cert(
                 leaf,
-                &ServerName::try_from(host).unwrap(),
                 &[],
+                &ServerName::try_from(host).unwrap(),
                 &[],
                 UnixTime::now(),
             )

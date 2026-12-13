@@ -1152,6 +1152,7 @@ impl NetTask {
                 return;
             }
         }
+        let device = grant.device.clone();
         if st.incoming_trust {
             if let Some(key) = received {
                 match crate::store::allow_verified_device(&grant.device, grant.permissions, key) {
@@ -1166,7 +1167,7 @@ impl NetTask {
             }
         }
         if self.automatic_approval {
-            crate::store::audit("白名单验证成功", &grant.device);
+            crate::store::audit("白名单验证成功", &device);
             st.toast("白名单设备已验证，已建立授权通道");
         }
         self.start_verified_host(st, conn, codec);
