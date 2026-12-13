@@ -373,7 +373,7 @@ private fun ConnectForm(
                 onValueChange = onPwdChange,
                 label = { Text("临时密码") },
                 supportingText = if (direct) {
-                    { Text("使用一次性密码或协助码。仅用固定密码时，需在电脑端开启“本次局域网协助”。") }
+                    { Text("请输入电脑首页当前的一次性密码。") }
                 } else null,
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),

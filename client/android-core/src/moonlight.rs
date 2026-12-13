@@ -28,17 +28,17 @@ pub extern "system" fn Java_com_qingzhou_remote_core_NativeBridge_nativeSunshine
         Ok(s) => s.into(),
         Err(_) => return std::ptr::null_mut(),
     };
-    let probe = sunshine_route::probe(&target);
-    // Only transport failures during bridge startup are retryable. Invalid XML or IDs fail closed.
-    if target == sunshine_route::BRIDGE {
-        if let Err(message) = &probe {
-            if matches!(message.as_str(), "无法读取 Sunshine 主机信息" | "Sunshine 响应不完整") {
-                let _ = env.throw_new("java/io/IOException", message);
-                return std::ptr::null_mut();
-            }
-        }
+    if target != sunshine_route::BRIDGE {
+        return result(&mut env, sunshine_route::probe(&target));
     }
-    result(&mut env, probe)
+
+    match sunshine_route::probe_bridge() {
+        Err(sunshine_route::ProbeError::Transport(message)) => {
+            let _ = env.throw_new("java/io/IOException", message);
+            std::ptr::null_mut()
+        }
+        probe => result(&mut env, probe.map_err(|error| error.to_string())),
+    }
 }
 
 #[no_mangle]

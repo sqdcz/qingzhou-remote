@@ -678,10 +678,14 @@ impl Core {
         // 加密器已经在握手（transport::handshake_viewer）里装好了。
         // 这里再传 Some 会用一个全新的 Cipher 覆盖掉，序号从 0 重来，双方立刻对不上，
         // 症状是一帧都解不出来——所以必须传 None。
-        let identity = self.signing_seed.filter(|_| !self.lan_mode && self.peer_id.len() == 9 &&
-            self.peer_id.bytes().all(|b| b.is_ascii_digit())).map(|seed| viewer::DeviceIdentity {
-                seed, host_id: self.peer_id.clone(), session: self.session,
-            });
+        let host_id = if self.lan_mode {
+            conn.peer.parse().ok().map(qzoj_proto::lan_auth::device_context)
+        } else {
+            (self.peer_id.len() == 9 && self.peer_id.bytes().all(|b| b.is_ascii_digit())).then(|| self.peer_id.clone())
+        };
+        let identity = self.signing_seed.zip(host_id).map(|(seed, host_id)| viewer::DeviceIdentity {
+            seed, host_id, session: self.session,
+        });
         let v = Viewer::start(conn, None, codec, self.files.clone(), identity);
         self.viewer.set(v);
         self.phase = Phase::Viewing;

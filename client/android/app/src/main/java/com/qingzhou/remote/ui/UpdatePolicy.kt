@@ -36,6 +36,11 @@ internal object UpdatePolicy {
         require(size in 1L..512L * 1024 * 1024 && hash.matches(Regex("[a-f0-9]{64}")))
     }
 
+    val discard = object : OutputStream() {
+        override fun write(value: Int) = Unit
+        override fun write(buffer: ByteArray, offset: Int, length: Int) = Unit
+    }
+
     fun copyVerified(input: InputStream, output: OutputStream, size: Long, hash: String,
                      progress: (Long) -> Unit) {
         validateMetadata(size, hash)

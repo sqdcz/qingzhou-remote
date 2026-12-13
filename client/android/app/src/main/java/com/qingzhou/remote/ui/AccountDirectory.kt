@@ -20,6 +20,8 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -169,11 +171,12 @@ internal class AccountDirectory(context: Context, private val onOfficialLogin: (
     var registrationRequest by mutableIntStateOf(0)
         private set
 
-    fun requestRegistration() {
+    private fun requestRegistration() {
         if (token.isNotBlank() && hasSyncGrant) registrationRequest++
     }
 
-    // Independent of directory loading. Older gateways and missing installation keys retain manual approval.
+    // Load existing devices while the local identity starts up. A confirmed registration
+    // triggers a fresh directory read even if the initial read already finished.
     suspend fun registerDevice() {
         val access = token
         if (access.isBlank() || !hasSyncGrant) return
@@ -186,25 +189,36 @@ internal class AccountDirectory(context: Context, private val onOfficialLogin: (
             } ?: return
             if (access != token || gateway != origin || !hasSyncGrant) return
             val data = JSONObject().put("device_id", fields.first).put("device_key", fields.second)
-            request(accountOrigin(gateway), "account/devices", data, access)
+            val base = accountOrigin(gateway)
+            if (request(base, "account/devices", data, access).optBoolean("ok")) {
+                loadDevices(base, access)
+            }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { /* Best effort. Retry on the next device refresh. */ }
     }
 
-    suspend fun refresh() {
-        val access = token
-        requestRegistration()
-        val result = request(accountOrigin(origin), "account/devices", bearer = access)
+    private val deviceReads = Mutex()
+
+    private suspend fun loadDevices(base: URI, access: String) = deviceReads.withLock {
+        if (access != token) return@withLock
+        val result = request(base, "account/devices", bearer = access)
+        if (access != token) return@withLock
         val rows = result.getJSONArray("devices")
         check(result.getString("account") == account) { "设备列表账号不匹配" }
-        val loaded = List(rows.length()) { index -> rows.getJSONObject(index).let {
+        devices = List(rows.length()) { index -> rows.getJSONObject(index).let {
             DirectoryDevice(it.getString("id"), it.optString("name"), it.optString("platform"), it.optBoolean("online"), it.optLong("last_seen"))
         } }
-        if (token != access) return
-        devices = loaded
+    }
+
+    suspend fun refresh() {
+        val access = token
+        val base = accountOrigin(origin)
+        requestRegistration()
+        loadDevices(base, access)
+        if (access != token) return
         notice = ""
         try {
-            val tail = request(accountOrigin(origin), "account/tailscale/devices", bearer = access)
+            val tail = request(base, "account/tailscale/devices", bearer = access)
             if (access != token) return
             val entries = tail.getJSONArray("devices")
             tailDevices = if (!tail.getBoolean("configured")) emptyList() else List(entries.length()) { i ->
@@ -247,8 +261,9 @@ internal class AccountDirectory(context: Context, private val onOfficialLogin: (
 
     suspend fun revokeSession(session: AccountSession): Boolean {
         val access = token
+        val base = accountOrigin(origin)
         val revoked = try {
-            val response = request(accountOrigin(origin), "account/sessions/revoke",
+            val response = request(base, "account/sessions/revoke",
                 JSONObject().put("session_id", session.id), access)
             check(response.getBoolean("ok")) { "服务器未确认撤销" }
             true
@@ -262,6 +277,7 @@ internal class AccountDirectory(context: Context, private val onOfficialLogin: (
             notice = "此会话已撤销，本机已退出。"
         } else {
             sessions = sessions?.filterNot { it.id == session.id }
+            loadDevices(base, access)
         }
         return revoked
     }

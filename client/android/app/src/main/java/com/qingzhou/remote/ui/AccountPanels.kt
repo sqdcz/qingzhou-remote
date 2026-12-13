@@ -15,6 +15,7 @@ import com.qingzhou.remote.NodePlan
 import com.qingzhou.remote.Prefs
 import kotlinx.coroutines.CancellationException
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 @Composable
@@ -53,6 +54,7 @@ internal fun DirectoryEffects(directory: AccountDirectory) {
     LaunchedEffect(lifecycle, directory.token) {
         if (directory.token.isNotEmpty()) lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
             while (true) {
+                snapshotFlow { directory.busy }.first { !it }
                 directory.perform { directory.refresh() }
                 kotlinx.coroutines.delay(6L * 60 * 60 * 1000)
             }
@@ -64,7 +66,6 @@ internal fun DirectoryEffects(directory: AccountDirectory) {
 @Composable
 internal fun AccountPanel(directory: AccountDirectory, plan: NodePlan, onApply: (NodePlan) -> Unit) {
     val scope = rememberCoroutineScope()
-    LaunchedEffect(directory) { directory.requestRegistration() }
     DeviceCard("账号") {
         Text("账号网关用于登录和查看设备。远程连接使用节点配置中的信令地址。",
             style = MaterialTheme.typography.bodySmall)
@@ -110,8 +111,8 @@ internal fun AccountDevices(directory: AccountDirectory, deviceId: String, openA
                 directory.notice.isNotEmpty() -> Text(directory.notice)
                 devices == null -> Text("正在加载设备…")
                 devices.isEmpty() -> {
-                    Text("已登录。此账号还没有管理员分配的设备。", style = MaterialTheme.typography.titleSmall)
-                    Text("需要核对分配记录时，可向管理员提供本机设备 ID。")
+                    Text("此账号暂无设备。", style = MaterialTheme.typography.titleSmall)
+                    Text("请在其他设备登录同一账号，或刷新列表重试。需要核对时可复制本机设备 ID。")
                     TextButton(onClick = { clipboard.setText(AnnotatedString(deviceId)) }) {
                         Text("复制本机设备 ID")
                     }
@@ -120,7 +121,12 @@ internal fun AccountDevices(directory: AccountDirectory, deviceId: String, openA
             devices.orEmpty().take(visibleDevices).forEach { device ->
                 HorizontalDivider()
                 Text(device.name.ifBlank { device.id })
-                Text(listOf(device.id, device.platform, if (device.online) "在线" else "离线").filter(String::isNotBlank).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
+                val status = when {
+                    device.online -> "在线"
+                    device.lastSeen > 0 -> "离线"
+                    else -> "此网关尚无信令记录"
+                }
+                Text(listOf(device.id, device.platform, status).filter(String::isNotBlank).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
                 if (!device.online && device.lastSeen in 1..253402300799L) {
                     val seen = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(device.lastSeen * 1000))
                     Text("上次在线 · $seen", style = MaterialTheme.typography.bodySmall)

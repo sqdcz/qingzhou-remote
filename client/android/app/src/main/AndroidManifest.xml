@@ -63,6 +63,15 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <service
+            android:name=".ui.AndroidUpdateService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <activity
+            android:name=".ui.AndroidUpdateInstallActivity"
+            android:exported="false" />
+
         <!-- 收到的文件放在 App 私有外部目录，要交给系统应用打开必须走 FileProvider -->
         <provider
             android:name="androidx.core.content.FileProvider"

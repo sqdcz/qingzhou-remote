@@ -1,31 +1,33 @@
 package com.qingzhou.remote.ui
 
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
-import android.provider.Settings
-import androidx.core.content.FileProvider
 import java.io.File
 import java.net.URI
 import javax.net.ssl.HttpsURLConnection
-import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import kotlin.coroutines.coroutineContext
 
 internal data class AndroidUpdate(val version: String, val uri: URI, val size: Long, val hash: String)
 
 internal object AndroidUpdater {
+    private fun open(uri: URI): HttpsURLConnection {
+        return (UpdatePolicy.officialUrl(uri.toASCIIString()).toURL().openConnection() as HttpsURLConnection).apply {
+            instanceFollowRedirects = false
+            useCaches = false
+            connectTimeout = 10_000
+            readTimeout = 20_000
+            setRequestProperty("Accept-Encoding", "identity")
+        }
+    }
+
     private fun <T> get(uri: URI, read: (HttpsURLConnection) -> T): T {
-        val connection = UpdatePolicy.officialUrl(uri.toASCIIString()).toURL().openConnection() as HttpsURLConnection
+        val connection = open(uri)
         try {
-            connection.instanceFollowRedirects = false
-            connection.useCaches = false
-            connection.connectTimeout = 10_000
-            connection.readTimeout = 20_000
-            connection.setRequestProperty("Accept-Encoding", "identity")
             require(connection.responseCode == 200)
             return read(connection)
         } finally {
@@ -58,31 +60,56 @@ internal object AndroidUpdater {
         return update
     }
 
-    suspend fun download(context: Context, update: AndroidUpdate, progress: (Int) -> Unit): File {
-        val jobContext = coroutineContext
-        val directory = File(context.cacheDir, "app-updates").apply { mkdirs() }
-        directory.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 86_400_000L }
-            ?.forEach { it.delete() }
-        val file = File.createTempFile("qingzhou-", ".apk", directory)
-        try {
-            get(update.uri) { connection ->
-                val length = connection.contentLengthLong
-                require(length == -1L || length == update.size)
-                connection.inputStream.use { input ->
-                    file.outputStream().use { output ->
-                        UpdatePolicy.copyVerified(input, output, update.size, update.hash) { bytes ->
-                            jobContext.ensureActive()
-                            progress((bytes * 100 / update.size).toInt())
-                        }
-                    }
-                }
+    suspend fun prepare(context: Context, update: AndroidUpdate, progress: (Int) -> Unit): File =
+        withContext(Dispatchers.IO) {
+            val file = cachedFile(context, update)
+            val directory = requireNotNull(file.parentFile)
+            check(directory.isDirectory || directory.mkdirs())
+            val entries = directory.listFiles().orEmpty()
+            val candidates = listOf(file) + entries.filter {
+                it != file && legacyName.matches(it.name) && it.length() == update.size
             }
-            verifyArchive(context, file, update)
-            return file
-        } catch (e: Exception) {
-            file.delete()
-            throw e
+            for (cached in candidates.filter(File::isFile)) {
+                try {
+                    verifyApk(context, cached, update)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    if (cached == file) cached.delete()
+                    continue
+                }
+                check(cached == file || cached.renameTo(file))
+                file.setLastModified(System.currentTimeMillis())
+                return@withContext file
+            }
+            val expiredAt = System.currentTimeMillis() - 86_400_000L
+            entries.filter { it.lastModified() < expiredAt }.forEach { it.delete() }
+
+            val temporary = File.createTempFile("qingzhou-", ".part.apk", directory)
+            try {
+                UpdateTransfer { open(update.uri) }.download(temporary, update.size, update.hash, progress)
+                verifyArchive(context, temporary, update)
+                check(temporary.renameTo(file))
+                file
+            } finally {
+                temporary.delete()
+            }
         }
+
+    private fun cachedFile(context: Context, update: AndroidUpdate): File {
+        UpdatePolicy.validateMetadata(update.size, update.hash)
+        return File(File(context.cacheDir, "app-updates"), "qingzhou-${update.hash}.apk")
+    }
+
+    private val legacyName = Regex("qingzhou--?[0-9]{1,20}[.]apk")
+
+    suspend fun verifiedApk(context: Context, update: AndroidUpdate): File = withContext(Dispatchers.IO) {
+        cachedFile(context, update).also { verifyApk(context, it, update) }
+    }
+
+    private suspend fun verifyApk(context: Context, file: File, update: AndroidUpdate) {
+        UpdateTransfer.verify(file, update.size, update.hash)
+        verifyArchive(context, file, update)
     }
 
     @Suppress("DEPRECATION")
@@ -103,18 +130,4 @@ internal object AndroidUpdater {
         require(trusted.isNotEmpty() && archive.signers() == trusted)
     }
 
-    fun requestInstall(context: Context, file: File): Boolean {
-        require(file.isFile)
-        if (!context.packageManager.canRequestPackageInstalls()) {
-            context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}")))
-            return false
-        }
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
-        context.startActivity(Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        })
-        return true
-    }
 }

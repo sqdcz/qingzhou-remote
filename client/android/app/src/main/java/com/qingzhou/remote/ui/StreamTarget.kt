@@ -16,7 +16,7 @@ internal suspend fun awaitStreamHost(
             return probe()
         } catch (e: IOException) {
             if (attempt == waits.size) {
-                throw IllegalStateException("串流网关已连接，但未能读取主机信息。请检查电脑端串流服务是否已启动，再重试通道。", e)
+                throw IllegalStateException("串流网关已连接，但未收到完整的主机信息。请确认电脑端显示「共享服务已就绪」，再重试通道。", e)
             }
             pause(waits[attempt++])
         }
