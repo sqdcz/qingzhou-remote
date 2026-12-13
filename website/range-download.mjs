@@ -14,9 +14,9 @@ export function packageFilename(url, origin) {
   return packagePath.exec(url.pathname)?.[1] ?? null;
 }
 
-async function readBytes(response, limit, onData) {
+async function readBytes(response, limit, onData, buffer) {
   if (!response.body) throw new Error('Missing response body');
-  const bytes = new Uint8Array(limit);
+  const bytes = buffer ?? new Uint8Array(limit);
   const reader = response.body.getReader();
   let length = 0;
   try {
@@ -49,7 +49,7 @@ export async function readManifest(url) {
   return new TextDecoder('utf-8', { fatal: true }).decode(await readBytes(response, maxManifestSize));
 }
 
-async function readRange(url, start, end, expectedSize, expectedETag, signal, onData) {
+async function readRange(url, start, end, expectedSize, expectedETag, signal, onData, buffer) {
   const headers = { Range: 'bytes=' + start + '-' + end };
   if (expectedETag) headers['If-Range'] = expectedETag;
   const response = await localFetch(url, { headers, signal });
@@ -72,7 +72,7 @@ async function readRange(url, start, end, expectedSize, expectedETag, signal, on
     if (providedLength !== null && (!/^\d+$/.test(providedLength) || Number(providedLength) !== length)) {
       throw new Error('Invalid Content-Length');
     }
-    const bytes = await readBytes(response, length, onData);
+    const bytes = await readBytes(response, length, onData, buffer);
     if (bytes.byteLength !== length) throw new TransientFailure('Incomplete range');
     return { bytes, size, etag };
   } catch (error) {
@@ -86,9 +86,9 @@ class TransientFailure extends Error {}
 // Do not retry an origin, ETag, digest or range mismatch. Network interruptions
 // cost at most one chunk per worker. Progress counts each byte only once.
 async function fetchPart(entry, start, end, size, etag, signal, received) {
-  let credited = 0;
+  const bytes = new Uint8Array(end - start + 1);
+  let offset = 0;
   for (let attempt = 0; ; attempt++) {
-    let offset = 0;
     const task = new AbortController();
     const stop = () => task.abort(signal.reason);
     signal.throwIfAborted();
@@ -96,18 +96,19 @@ async function fetchPart(entry, start, end, size, etag, signal, received) {
     let timer;
     const reset = () => {
       clearTimeout(timer);
-      timer = setTimeout(() => task.abort(), 30000);
+      timer = setTimeout(() => task.abort(), 60000);
     };
     try {
       reset();
-      return await readRange(entry.url, start, end, size, etag, task.signal, count => {
+      await readRange(entry.url, start + offset, end, size, etag, task.signal, count => {
         reset();
         offset += count;
-        if (offset > credited) { received(offset - credited); credited = offset; }
-      });
+        received(count);
+      }, bytes.subarray(offset));
+      return { bytes };
     } catch (error) {
       signal.throwIfAborted();
-      if (attempt >= 2 || !(task.signal.aborted || error instanceof TypeError || error instanceof TransientFailure)) throw error;
+      if (offset === bytes.length || attempt >= 3 || !(task.signal.aborted || error instanceof TypeError || error instanceof TransientFailure)) throw error;
     } finally {
       clearTimeout(timer);
       signal.removeEventListener('abort', stop);

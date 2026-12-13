@@ -48,3 +48,19 @@ test("mismatched ETag never commits", async t => {
   await assert.rejects(saveRanges(entry, {createWritable: async () => writer}, new AbortController().signal, ()=>{}), /version changed/);
   assert.equal(aborted,true);
 });
+
+test("a truncated range resumes at the first missing byte", async t => {
+  let cut = false, resumed = false, last = 0;
+  t.mock.method(globalThis, "fetch", async (_, {headers}) => {
+    const [a,b] = headers.Range.slice(6).split("-").map(Number);
+    if (!cut && a === 0 && b > 0) {
+      cut = true;
+      return new Response(data.subarray(0,1234), { status: 206, headers: { ETag: '"v1"', "Content-Range": `bytes 0-${b}/${data.length}` }});
+    }
+    if (a === 1234) { resumed = true; assert.equal(headers["If-Range"], '"v1"'); }
+    return response(a,b);
+  });
+  const writer = { async write() {}, async close() {}, async abort() {assert.fail();} };
+  await saveRanges(entry,{createWritable:async()=>writer},new AbortController().signal,n=>{last=n;});
+  assert.ok(resumed); assert.equal(last,data.length);
+});
