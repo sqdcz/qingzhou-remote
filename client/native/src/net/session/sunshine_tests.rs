@@ -103,6 +103,7 @@ fn sunshine_encrypted_session_gate_and_revocation() {
 
 #[test]
 fn sunshine_only_handshake_and_tools_without_a_display() {
+    const SID: SessionId = 308;
     let (mut client, mut server) = pair();
     let timeout = Duration::from_secs(3);
     let grants = HostPermissions {
@@ -156,6 +157,7 @@ fn sunshine_only_handshake_and_tools_without_a_display() {
 
 #[test]
 fn sunshine_only_rejects_legacy_or_nonzero_screen_ack() {
+    const SID: SessionId = 309;
     for (codec, screen) in [
         (CODEC_JPEG, (0, 0)),
         (CODEC_H264, (1280, 720)),
