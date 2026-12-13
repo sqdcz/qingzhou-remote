@@ -1,7 +1,7 @@
 //! 本机设置与关于页。
 
 #[cfg(windows)]
-pub(super) mod sunshine;
+pub(crate) mod sunshine;
 
 use egui::{pos2, vec2, Align, Align2, Layout, Margin, Rect, Sense, Stroke, Ui};
 
@@ -95,7 +95,7 @@ pub fn show(ui: &mut Ui, st: &mut State) {
         Group::Streaming => {
             #[cfg(windows)]
             streaming(ui, st);
-            section_title(ui, &pal, "Moonlight 串流参数");
+            section_title(ui, &pal, "画面与流畅度");
             picture(ui, st);
         }
         Group::General => {
@@ -133,7 +133,7 @@ fn connection(ui: &mut Ui, st: &mut State) {
 pub(super) fn streaming_home(ui: &mut Ui, st: &mut State) {
     let pal = st.pal();
     ui.horizontal_wrapped(|ui| {
-        for (role, title) in ["Moonlight 直连", "Sunshine 共享"].iter().enumerate() {
+        for (role, title) in ["地址直连", "本机共享设置"].iter().enumerate() {
             if button(ui, &pal, title, BtnKind::Ghost, vec2(132.0, 32.0)).clicked() {
                 ui.data_mut(|d| d.insert_temp(egui::Id::new("streaming-home-role"), role));
                 open_group(ui, st, Group::Streaming);
@@ -166,6 +166,7 @@ fn about(ui: &mut Ui, pal: &Palette) -> bool {
     let back = button(ui, pal, "返回设置", BtnKind::Ghost, vec2(92.0, 32.0)).clicked();
     ui.add_space(8.0);
     page_head(ui, pal, "关于轻舟远程", &format!("当前版本 {}", env!("CARGO_PKG_VERSION")));
+    ui.small("串流组件：Sunshine 与 Moonlight。许可与源码说明随安装包提供。");
     card_ret(ui, pal, Margin::same(16), |ui| {
         ui.horizontal_wrapped(|ui| {
             #[cfg(windows)]
@@ -351,7 +352,7 @@ fn fixed_password_card(ui: &mut Ui, st: &mut State, open_editor: bool) {
         if st.password_mode() == Some(PasswordMode::Custom) && st.fixed_pwd_set {
             lan_assist(ui, st);
         }
-        ui.add(egui::Label::new(egui::RichText::new("每次接入都需要本机批准。固定密码也用于客户端解锁。旧信令以明文传输密码，固定密码仅在双方信任的私有节点和网络中使用。公开节点请用一次性密码或协助码。").small().color(pal.text_secondary)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new("白名单外的设备需要本机批准。固定密码也用于客户端解锁。旧信令以明文传输密码，固定密码仅在双方信任的私有节点和网络中使用。公开节点请用一次性密码或协助码。").small().color(pal.text_secondary)).wrap());
         ui.add_space(6.0);
 
         if st.editing_fixed_pwd {
@@ -759,7 +760,7 @@ fn picture(ui: &mut Ui, st: &mut State) {
         });
         if device != st.video_device { st.video_settings = crate::video_settings::VideoSettings::load(&device); st.video_device = device; }
         crate::video_settings::controls(ui, st);
-        ui.small("参数用于下次启动 Moonlight。实际画面和帧率由官方串流引擎处理。");
+        ui.small("下次串流时应用画质设置。");
     });
 }
 
@@ -844,8 +845,8 @@ fn security(ui: &mut Ui, st: &mut State) {
         row(
             ui,
             &pal,
-            "信任的设备",
-            &format!("已保存 {} 台，每次连接均需在本机确认", trusted.len()),
+            "设备白名单",
+            &format!("已保存 {} 台 · 可随时撤销", trusted.len()),
             |ui| {
                 if button(ui, &pal, if st.show_trusted { "收起" } else { "管理" }, BtnKind::Ghost, vec2(76.0, 30.0)).clicked() {
                     st.show_trusted = !st.show_trusted;
@@ -859,7 +860,7 @@ fn security(ui: &mut Ui, st: &mut State) {
                     ui.painter(),
                     pos2(ui.cursor().min.x + 4.0, ui.cursor().min.y + 10.0),
                     egui::Align2::LEFT_TOP,
-                    "暂无信任设备。批准连接时可保存经密钥验证的设备权限。",
+                    "首次接受设备 ID 连接时，可勾选「以后自动批准」。",
                     theme::FONT_SMALL,
                     pal.text_tertiary,
                 );
@@ -873,7 +874,7 @@ fn security(ui: &mut Ui, st: &mut State) {
                         ui.painter(),
                         pos2(r.left() + 4.0, r.center().y),
                         egui::Align2::LEFT_CENTER,
-                        format!("{} · {}", widgets::fmt_id(id), if *verified { "已绑定设备密钥" } else { "接入需确认" }),
+                        format!("{} · {}", widgets::fmt_id(id), if crate::store::automatic_grant(id).is_some() { "自动批准" } else if *verified { "已验证，需确认" } else { "需确认" }),
                         theme::FONT_SMALL,
                         pal.text_secondary,
                     );
@@ -886,7 +887,7 @@ fn security(ui: &mut Ui, st: &mut State) {
                     if super::incoming::permission_fields(ui, &mut permissions) {
                         if let Some(g) = &st.host_grant { g.revoke_device(id); }
                         match crate::store::set_trust(id, Some(permissions)) {
-                            Ok(()) => st.toast("已更新权限；该设备需重新连接"),
+                            Ok(()) => st.toast("已更新权限，自动批准已关闭，请重新确认"),
                             Err(_) => st.toast("保存权限失败"),
                         }
                     }
@@ -917,7 +918,7 @@ mod layout_tests {
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 640.0));
-        for (shortcut, expected) in [("Sunshine 共享", "配置 Sunshine"), ("Moonlight 直连", "Sunshine 主机地址")] {
+        for (shortcut, expected) in [("本机共享设置", "本机共享"), ("地址直连", "主机地址")] {
             let mut st = State { view: View::Home, ..State::default() };
             let mut frame = |events| {
                 ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {

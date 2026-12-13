@@ -152,6 +152,7 @@ pub struct NetTask {
     lan_auth_started: Option<Arc<AtomicBool>>,
     lan_approved_at: Option<Instant>,
     paired_key: Option<[u8; 32]>,
+    automatic_approval: bool,
     device_proof: Option<std::sync::mpsc::Receiver<(Conn, u8, Option<[u8; 32]>)>>,
     pub signal: Option<SignalClient>,
     pub signal_addr: String,
@@ -321,6 +322,7 @@ impl NetTask {
             lan_auth_started: None,
             lan_approved_at: None,
             paired_key: None,
+            automatic_approval: false,
             device_proof: None,
             pwd_ok: false,
             host_session: None,
@@ -694,6 +696,12 @@ impl NetTask {
             pending_accept(st, false);
             st.toast("连接请求已超时");
         }
+        if self.automatic_approval && !self.sharing_available(ctx) {
+            self.disconnect(st);
+            st.answer_now = None;
+            st.host_wait = None;
+            st.toast("本机共享已关闭，自动批准已停止");
+        }
         self.pump_answer(st);
         if st.lan_pass.is_some() && LanPass::current(st).is_none_or(|p| p.code.is_none() && self.lan_consent.is_none()) {
             st.lan_pass = None;
@@ -899,6 +907,15 @@ impl NetTask {
         None
     }
 
+    fn sharing_available(&self, _ctx: &egui::Context) -> bool {
+        #[cfg(all(windows, not(test)))]
+        { crate::views::settings::sunshine::enabled(_ctx) }
+        #[cfg(test)]
+        { _ctx.data(|data| data.get_temp::<bool>(egui::Id::new("test-host-ready")).unwrap_or(false)) }
+        #[cfg(all(not(windows), not(test)))]
+        { false }
+    }
+
     fn offer_credential_enabled(&self, st: &State) -> bool {
         self.offer_credential.as_ref().is_some_and(|credential| credential.enabled(st))
     }
@@ -916,6 +933,21 @@ impl NetTask {
         let can_trust = inc.from_platform != Platform::Web;
         let template = can_trust.then(|| crate::store::trusted_permissions(&inc.from)).flatten();
         self.paired_key = template.and_then(|_| crate::store::device_key(&inc.from));
+        // Opening a route only permits the fresh proof exchange. Host::start is gated below.
+        if can_trust && !st.is_locked() && !st.lock_guide && self.sharing_available(ctx) {
+            if let Some((permissions, key)) = crate::store::automatic_grant(&inc.from) {
+                self.automatic_approval = true;
+                self.paired_key = Some(key);
+                st.incoming_permissions = permissions;
+                st.incoming_trust = false;
+                st.host_wait = Some(crate::app::HostWait { id: inc.from, peer: inc.from_name,
+                    stage: "正在验证白名单设备".into(), started: Instant::now(), failed: None });
+                st.answer_reason.clear();
+                st.answer_now = Some((inc.session, true));
+                ctx.request_repaint();
+                return;
+            }
+        }
         st.incoming_trust = false;
         st.incoming_permissions = template.unwrap_or_default();
         st.incoming = Some(IncomingReq {
@@ -1077,7 +1109,7 @@ impl NetTask {
     fn start_host_conn(&mut self, st: &mut State, conn: Conn, codec: u8) {
         let Some(grant) = &st.host_grant else { return; };
         if grant.revoked.load(Ordering::Acquire) || self.active.is_some() || self.device_proof.is_some() { return; }
-        if self.paired_key.is_none() && !st.incoming_trust {
+        if self.paired_key.is_none() && !st.incoming_trust && !self.automatic_approval {
             self.start_verified_host(st, conn, codec);
             return;
         }
@@ -1102,6 +1134,15 @@ impl NetTask {
         let Some(grant) = &st.host_grant else { return; };
         if grant.revoked.load(Ordering::Acquire) || self.host_session != Some(grant.session) || st.host_wait.is_none()
             || self.resume_until.map_or(grant.issued.elapsed() >= Duration::from_secs(40), |until| Instant::now() >= until) { return; }
+        if self.automatic_approval && (self.paired_key.is_none() || received.is_none() || st.is_locked() || st.lock_guide || !self.offer_credential_enabled(st)
+            || crate::store::automatic_grant(&grant.device) != self.paired_key.map(|key| (grant.permissions, key))) {
+            crate::store::audit("白名单授权失效", &grant.device);
+            st.toast("未通过设备验证，已拒绝连接");
+            self.clear_host_offer();
+            st.host_wait = None;
+            st.host_grant = None;
+            return;
+        }
         if let Some(required) = self.paired_key {
             if received != Some(required) || crate::store::device_key(&grant.device) != Some(required) {
                 crate::store::audit("拒绝设备密钥验证失败的连接", &grant.device);
@@ -1113,7 +1154,7 @@ impl NetTask {
         }
         if st.incoming_trust {
             if let Some(key) = received {
-                match crate::store::save_verified_device(&grant.device, grant.permissions, key) {
+                match crate::store::allow_verified_device(&grant.device, grant.permissions, key) {
                     Ok(()) => {
                         self.paired_key = Some(key);
                         crate::store::audit("已保存可信设备权限", &grant.device);
@@ -1123,6 +1164,10 @@ impl NetTask {
             } else {
                 st.toast("对方未证明设备密钥，仅允许本次连接");
             }
+        }
+        if self.automatic_approval {
+            crate::store::audit("白名单验证成功", &grant.device);
+            st.toast("白名单设备已验证，已建立授权通道");
         }
         self.start_verified_host(st, conn, codec);
     }
@@ -1266,7 +1311,7 @@ impl NetTask {
                     switch_relay = !self.resume_used && !viewer.peer_closed.load(Ordering::Acquire);
                 } else if stream_only {
                     if granted == Some(false) {
-                        end_reason = Some("对方未允许 Sunshine 串流，请重新申请并由对方确认");
+                        end_reason = Some("对方未允许远程操作，请重新申请并由对方确认");
                     } else if !ready && opened_at.elapsed() >= if self.connect_lan { CONSENT_TIMEOUT + FIRST_FRAME_TIMEOUT } else { FIRST_FRAME_TIMEOUT } {
                         end_reason = Some("等待串流授权超时，请确认被控端已启动并批准连接");
                     } else if render {
@@ -1411,6 +1456,15 @@ impl NetTask {
         } else { self.request_peer(st); }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn stream_scope(&self, st: &State) -> String {
+        let peer = &st.pending_peer.0;
+        if self.connect_lan { return format!("lan/{peer}"); }
+        let signal = self.signal.as_ref().and_then(|s| s.session_address(st.pending_session))
+            .unwrap_or_else(|| st.status.addr.clone());
+        format!("id/{}/{peer}", signal.to_ascii_lowercase())
+    }
+
     pub fn route_diagnostics(&self) -> String { self.diagnostics.export() }
 
     fn connection_failed(&mut self, st: &mut State, reason: String) {
@@ -1449,6 +1503,7 @@ impl NetTask {
         self.deferred_resume = None;
         self.lan_consent = None;
         self.paired_key = None;
+        self.automatic_approval = false;
         self.device_proof = None;
         self.host_hs_rx = None;
         self.relay_host_rx = None;
@@ -2848,6 +2903,58 @@ mod permission_tests {
             while viewer.alive() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
             assert!(!viewer.alive());
             assert!(viewer.try_recv().is_none());
+        }
+    }
+
+    #[test]
+    fn whitelist_requires_new_signature_and_honors_revocation() {
+        if !isolated_test("net_task::permission_tests::whitelist_requires_new_signature_and_honors_revocation") { return; }
+        let ctx = egui::Context::default();
+        let id = "987654321";
+        let approved = qzoj_proto::permissions::HostPermissions { sunshine_stream: true, ..Default::default() };
+        let seed = [14; 32];
+        let pinned = qzoj_proto::crypto::verified_device_key(&[3; 32], qzoj_proto::crypto::sign_device_challenge(&seed, &[3; 32])).unwrap();
+        let mut st = State::default();
+        st.lock_guide = false;
+        let mut net = NetTask::new();
+        for scenario in ["save", "valid", "wrong", "revoked", "manual"] {
+            let session = new_session_id();
+            let pwd = st.quick_code.clone();
+            let inc = Incoming { session, from: id.into(), from_name: "viewer".into(),
+                from_platform: Platform::Windows, ask_confirm: true, peer_public: None, pwd };
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("test-host-ready"), true));
+            assert!(net.receive_signal_offer(&mut st, inc, &ctx).is_none());
+            if scenario == "save" || scenario == "manual" {
+                assert!(st.incoming.is_some() && st.answer_now.is_none());
+                if scenario == "manual" { break; }
+                st.incoming_permissions = approved;
+                st.incoming_trust = true;
+                pending_accept(&mut st, true);
+            } else {
+                assert!(st.incoming.is_none() && net.automatic_approval);
+                assert_eq!(st.incoming_permissions, approved);
+            }
+            net.pump_answer(&mut st);
+            let (peer,host) = pair();
+            let key = qzoj_proto::crypto::random_secret();
+            peer.enable_e2ee(&key, true);
+            host.enable_e2ee(&key, false);
+            net.start_host_conn(&mut st, host, CODEC_SUNSHINE);
+            assert!(net.active.is_none());
+            let (Kind::Control, body) = peer.recv_timeout(Duration::from_secs(3)).unwrap() else { panic!() };
+            let Control::DeviceChallenge(nonce) = decode(&body).unwrap() else { panic!() };
+            if scenario == "revoked" { crate::store::set_trust(id, None).unwrap(); }
+            let challenge = qzoj_proto::crypto::bound_device_challenge(&nonce, &st.id, session);
+            let signer = if scenario == "wrong" { [22;32] } else { seed };
+            peer.send_raw(Kind::Control, &serialize(&qzoj_proto::crypto::sign_device_challenge(&signer, &challenge))).unwrap();
+            spin_until(|| { net.pump_device_proof(&mut st); net.device_proof.is_none() });
+            if matches!(scenario, "valid" | "save") {
+                assert!(net.active.is_some());
+                assert_eq!(crate::store::automatic_grant(id), Some((approved,pinned)));
+                let (Kind::Control, body) = peer.recv_timeout(Duration::from_secs(3)).unwrap() else { panic!() };
+                assert!(matches!(decode::<Control>(&body), Ok(Control::HostPermissions(p)) if p == approved));
+            } else { assert!(net.active.is_none()); }
+            net.disconnect(&mut st);
         }
     }
 

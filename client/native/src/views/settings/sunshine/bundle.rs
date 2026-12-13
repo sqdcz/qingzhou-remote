@@ -109,16 +109,16 @@ fn start_from(directory: &Path) -> Result<OwnedEngine, String> {
     let already_starting = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     let _startup_guard = unsafe { OwnedHandle::from_raw_handle(raw) };
     if already_starting {
-        return Err("另一个轻舟进程正在启动 Sunshine".into());
+        return Err("另一个轻舟进程正在启动共享服务".into());
     }
     let system_root = std::env::var_os("SystemRoot").ok_or("无法确定 Windows 系统目录")?;
     let listing = Command::new(Path::new(&system_root).join("System32/tasklist.exe"))
         .args(["/FO", "CSV", "/NH", "/FI", "IMAGENAME eq sunshine.exe"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("检查已运行的 Sunshine 失败：{e}"))?;
+        .map_err(|e| format!("检查已运行的共享服务 失败：{e}"))?;
     if !listing.status.success() {
-        return Err("无法确认已有 Sunshine 进程，请在任务管理器中检查".into());
+        return Err("无法确认已有共享服务 进程，请在任务管理器中检查".into());
     }
     if String::from_utf8_lossy(&listing.stdout)
         .lines()
@@ -130,9 +130,9 @@ fn start_from(directory: &Path) -> Result<OwnedEngine, String> {
                 .eq_ignore_ascii_case("sunshine.exe")
         })
     {
-        return Err("本机已有 Sunshine 正在运行，请使用既有引擎完成配置和配对".into());
+        return Err("本机已有共享服务 正在运行，请使用已有服务完成配置和配对".into());
     }
-    spawn_engine(directory).map_err(|e| format!("启动组合包 Sunshine 失败：{e}"))
+    spawn_engine(directory).map_err(|e| format!("启动组合包共享服务 失败：{e}"))
 }
 
 #[cfg(test)]
@@ -179,7 +179,7 @@ mod tests {
         let untouched = existing.try_wait().unwrap().is_none();
         let _ = existing.kill();
         let _ = existing.wait();
-        assert!(untouched && matches!(result, Err(message) if message.contains("已有 Sunshine")));
+        assert!(untouched && matches!(result, Err(message) if message.contains("已有共享服务")));
         let engine = supervise(new_fixture(), lifetime_job().unwrap()).unwrap();
         assert!(engine.exited().unwrap().is_none());
         // Duplicating the wait handle lets the test observe exit after the owner is dropped.

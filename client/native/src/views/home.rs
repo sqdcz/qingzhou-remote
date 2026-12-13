@@ -116,6 +116,8 @@ fn identity_card(ui: &mut Ui, st: &mut State) {
     card_ret(ui, &pal, Margin::same(16), |ui| {
         ui.label(egui::RichText::new("分享本机").size(17.0).strong().color(pal.text));
         local_id(ui, st);
+        #[cfg(windows)]
+        super::settings::sunshine::quick_controls(ui, &pal);
         if st.allows_temporary_password() {
             let mut sel = usize::from(st.mode == IdentityMode::Quick);
             let width = ((ui.available_width() - 4.0) / 2.0).clamp(1.0, 108.0);

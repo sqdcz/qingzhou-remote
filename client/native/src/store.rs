@@ -581,14 +581,32 @@ fn whitelist_path() -> PathBuf { data_dir().join("whitelist.txt") }
 
 use qzoj_proto::permissions::HostPermissions;
 
-type TrustRecord = (HostPermissions, Option<[u8; 32]>);
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TrustRecord {
+    permissions: HostPermissions,
+    key: Option<[u8; 32]>,
+    #[serde(default)]
+    automatic: bool,
+}
+
+impl TrustRecord {
+    fn manual(permissions: HostPermissions, key: Option<[u8; 32]>) -> Self {
+        Self { permissions, key, automatic: false }
+    }
+}
 
 fn trust_list() -> std::collections::BTreeMap<String, TrustRecord> {
     let text = std::fs::read_to_string(whitelist_path()).unwrap_or_default();
     text.lines().filter_map(|line| {
         let (id, grants) = match line.split_once('\t') {
-            Some((id, json)) => (id, serde_json::from_str(json).ok()?),
-            None => (line.trim(), (HostPermissions::default(), None)),
+            Some((id, json)) => {
+                let record = serde_json::from_str::<TrustRecord>(json).or_else(|_| {
+                    serde_json::from_str::<(HostPermissions, Option<[u8; 32]>)>(json)
+                        .map(|(permissions, key)| TrustRecord::manual(permissions, key))
+                }).ok()?;
+                (id, record)
+            }
+            None => (line.trim(), TrustRecord::manual(HostPermissions::default(), None)),
         };
         valid_trust_id(id).then(|| (id.to_owned(), grants))
     }).collect()
@@ -598,19 +616,32 @@ fn valid_trust_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub fn trusted_permissions(id: &str) -> Option<HostPermissions> { trust_list().get(id).map(|r| r.0) }
-pub fn device_key(id: &str) -> Option<[u8; 32]> { trust_list().get(id)?.1 }
+pub fn trusted_permissions(id: &str) -> Option<HostPermissions> { trust_list().get(id).map(|r| r.permissions) }
+pub fn device_key(id: &str) -> Option<[u8; 32]> { trust_list().get(id)?.key }
+pub fn automatic_grant(id: &str) -> Option<(HostPermissions, [u8; 32])> {
+    let list = trust_list();
+    let row = list.get(id)?;
+    if !row.automatic || !row.permissions.sunshine_stream { return None; }
+    Some((row.permissions, row.key?))
+}
+
 pub fn trusted_devices() -> Vec<(String, HostPermissions, bool)> {
-    trust_list().into_iter().map(|(id, (permissions, key))| (id, permissions, key.is_some())).collect()
+    trust_list().into_iter().map(|(id, row)| (id, row.permissions, row.key.is_some())).collect()
 }
 
 pub fn set_trust(id: &str, permissions: Option<HostPermissions>) -> std::io::Result<()> {
     let key = device_key(id);
-    write_trust(id, permissions.map(|p| (p, key)))
+    write_trust(id, permissions.map(|p| TrustRecord::manual(p, key)))
 }
 
 pub fn save_verified_device(id: &str, permissions: HostPermissions, key: [u8; 32]) -> std::io::Result<()> {
-    write_trust(id, Some((permissions, Some(key))))
+    write_trust(id, Some(TrustRecord::manual(permissions, Some(key))))
+}
+
+pub fn allow_verified_device(id: &str, mut permissions: HostPermissions, key: [u8; 32]) -> std::io::Result<()> {
+    if !permissions.sunshine_stream { return Err(std::io::ErrorKind::InvalidInput.into()); }
+    permissions.input = false;
+    write_trust(id, Some(TrustRecord { permissions, key: Some(key), automatic: true }))
 }
 
 fn write_trust(id: &str, permissions: Option<TrustRecord>) -> std::io::Result<()> {
@@ -704,6 +735,7 @@ mod trust_regression {
         set_trust("123456789", Some(allowed)).unwrap();
         save_verified_device("123456789", allowed, [7; 32]).unwrap();
         assert_eq!(device_key("123456789"), Some([7; 32]));
+        assert_eq!(automatic_grant("123456789"), None);
         assert_eq!(trusted_permissions("123456789"), Some(allowed));
         assert_eq!(trusted_permissions("987654321"), None);
         set_trust("123456789", None).unwrap();

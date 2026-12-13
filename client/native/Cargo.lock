@@ -2622,8 +2622,9 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qingzhou-native"
-version = "1.0.1-beta.26"
+version = "1.0.1-beta.27"
 dependencies = [
+ "base64",
  "eframe",
  "egui",
  "hex",
@@ -2637,6 +2638,7 @@ dependencies = [
  "raw-window-handle",
  "ring",
  "rqrr",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -2650,6 +2652,7 @@ dependencies = [
  "windows-sys 0.59.0",
  "winit",
  "wry",
+ "zeroize",
 ]
 
 [[package]]

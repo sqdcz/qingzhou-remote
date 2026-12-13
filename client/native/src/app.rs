@@ -622,6 +622,8 @@ struct Desktop {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        #[cfg(windows)]
+        crate::views::settings::sunshine::restore(&cc.egui_ctx);
         Self::drive(Desktop::new(cc), cc.egui_ctx.clone())
     }
 
@@ -696,11 +698,8 @@ impl Desktop {
 
     fn update_hosting_window(&mut self, _ctx: &egui::Context, hosting: bool) {
         if hosting && !self.was_hosting {
-            // 实际移走窗口，避免它在远端画面中不可见却仍挡住鼠标。
-            #[cfg(windows)]
-            if !crate::tray::minimize_window() {
-                _ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            }
+            // Keep the pairing panel visible for a first connection.
+            _ctx.request_repaint();
             if self.st.lock_on_remote && !self.st.locked && self.st.fixed_pwd_set {
                 self.st.locked = true;
                 self.st.lock_by_remote = true;
@@ -1175,13 +1174,13 @@ mod window_lifecycle_tests {
     }
 
     #[test]
-    fn hosting_minimizes_once_and_does_not_lock_the_controller() {
+    fn hosting_keeps_pairing_visible_and_respects_lock_policy() {
         let ctx = egui::Context::default();
         let state = State { lock_on_remote: true, fixed_pwd_set: true, locked: false, ..State::default() };
         let mut desktop = Desktop::with_state(state, None, crate::net_task::NetTask::new());
         assert!(window_commands(&ctx, |ctx| desktop.update_hosting_window(ctx, false)).is_empty());
         assert!(!desktop.st.locked);
-        assert_eq!(window_commands(&ctx, |ctx| desktop.update_hosting_window(ctx, true)), [ViewportCommand::Minimized(true)]);
+        assert!(window_commands(&ctx, |ctx| desktop.update_hosting_window(ctx, true)).is_empty());
         assert!(desktop.st.lock_by_remote && desktop.st.locked);
         window_commands(&ctx, |ctx| desktop.show_main_window(ctx, "隔离测试"));
         assert!(window_commands(&ctx, |ctx| desktop.update_hosting_window(ctx, true)).is_empty());

@@ -20,12 +20,12 @@ use crate::widgets::{button, draw_icon, text, BtnKind, Icon};
 
 // 高度必须容得下：标题(40) + 身份(40) + ID(20) + 提示条(32) + 信任行(26) + 按钮(30) + 间距。
 // 之前 208 时信任行底 = top+166，按钮顶 = top+160，重叠 6px，视觉上「拒绝」压在信任文字下。
-const DIALOG: Vec2 = Vec2::new(392.0, 308.0);
+const DIALOG: Vec2 = Vec2::new(400.0, 338.0);
 
 pub(super) fn permission_fields(ui: &mut egui::Ui, p: &mut qzoj_proto::permissions::HostPermissions) -> bool {
     ui.horizontal_wrapped(|ui| {
         p.input = false;
-        let mut changed = ui.checkbox(&mut p.sunshine_stream, "Sunshine 串流").changed();
+        let mut changed = ui.checkbox(&mut p.sunshine_stream, "允许远程操作").changed();
         changed |= ui.checkbox(&mut p.clipboard, "剪贴板").changed();
         changed |= ui.checkbox(&mut p.files, "文件").changed();
         changed |= ui.checkbox(&mut p.terminal, "终端").changed();
@@ -136,7 +136,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                 &p,
                 pos2(tip.left() + 10.0, tip.center().y),
                 Align2::LEFT_CENTER,
-                "串流可观看并控制桌面，首次配对还需确认 PIN。",
+                "允许后可查看并控制桌面。只信任自己的设备。",
                 theme::FONT_TINY,
                 pal.warning,
             );
@@ -190,12 +190,18 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                     &p,
                     pos2(box_r.right() + 8.0, trust_r.center().y),
                     Align2::LEFT_CENTER,
-                    "验证设备后保存权限，每次连接仍需确认",
+                    "加入白名单，以后自动批准以上权限",
                     theme::FONT_SMALL,
                     pal.text_secondary,
                 );
             }
 
+            #[cfg(windows)]
+            {
+                let panel = Rect::from_min_size(pos2(lx, rect.bottom() - 102.0), vec2(DIALOG.x - 40.0, 52.0));
+                let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel));
+                super::settings::sunshine::quick_controls(&mut panel_ui, &pal);
+            }
             // 按钮
             let bw = 84.0;
             let by = rect.bottom() - 48.0;
@@ -220,7 +226,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                 if st.incoming_permissions.sunshine_stream {
                     accept = true;
                 } else {
-                    st.toast("请先勾选 Sunshine 串流；不允许连接可点拒绝");
+                    st.toast("请先勾选允许远程操作，或点拒绝");
                 }
             }
         });

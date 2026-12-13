@@ -1,49 +1,129 @@
 //! Sunshine owns the desktop and Moonlight owns input. This view manages the approved route.
-use crate::{app::State, net_task::{Active, NetTask}, views::transfer};
+use crate::{
+    app::State,
+    net_task::{Active, NetTask},
+    views::transfer,
+};
 
 #[cfg(windows)]
-fn launch(ui: &mut egui::Ui, st: &mut State, viewer: &crate::net::session::Viewer, started: std::time::Instant) {
+#[derive(Clone, Default)]
+struct LaunchState {
+    scope: String,
+    attempted: bool,
+    status: String,
+    identity: Option<String>,
+}
+
+#[cfg(windows)]
+fn launch(
+    ui: &mut egui::Ui,
+    st: &mut State,
+    viewer: &crate::net::session::Viewer,
+    session: &crate::app::Session,
+    net: &NetTask,
+) {
+    use crate::moonlight;
+    let started = session.started;
     let mode = st.profiles.streaming().1;
     if qzoj_proto::sunshine_route::locked(mode) {
-        ui.label("指定中继策略禁止外部引擎自行选择地址。请断开后切换到自动选路。");
+        st.stream_launch = None;
+        ui.label("串流无法保证只走指定中继，请断开后切换到自动选路。");
         return;
     }
-    if st.stream_launch.as_ref().is_some_and(|job| job.0 != started) { st.stream_launch = None; }
+    let key = egui::Id::new(("stream-launch", started));
+    let mut state = ui
+        .data(|d| d.get_temp::<LaunchState>(key))
+        .unwrap_or_else(|| LaunchState {
+            scope: net.stream_scope(st),
+            ..LaunchState::default()
+        });
+    if st
+        .stream_launch
+        .as_ref()
+        .is_some_and(|job| job.0 != started)
+    {
+        st.stream_launch = None;
+    }
     if let Some((_, pair, rx)) = &st.stream_launch {
         let result = match rx.try_recv() {
             Ok(result) => result,
-            Err(std::sync::mpsc::TryRecvError::Empty) => { ui.spinner(); ui.label("正在核对 Sunshine 主机并选择线路…"); return; }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ui.spinner();
+                ui.label("正在核对主机并选择线路…");
+                return;
+            }
             Err(_) => Err("线路检查已中断，请重试".into()),
         };
-        let result = result.and_then(|host| if *pair { crate::moonlight::pair(&host) }
-            else { crate::moonlight::stream_saved(&host, st.video_settings, None) });
+        let pair = *pair;
         st.stream_launch = None;
-        st.toast(result.err().unwrap_or_else(|| "已启动 Moonlight，请在其窗口中继续".into()));
-        return;
-    }
-    ui.label("首次连接先配对，在被控机 Sunshine 中确认 PIN。配对后可直接开始串流。");
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        for (label, pair) in [("开始串流", false), ("首次配对", true)] {
-            if ui.button(label).clicked() {
-                let hosts = st.profiles.streaming().0.to_vec();
-                let bridge = viewer.sunshine_starter();
-                let (tx, rx) = std::sync::mpsc::channel();
-                st.stream_launch = Some((started, pair, rx));
-                let repaint = ui.ctx().clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(crate::moonlight::select_target(&hosts, mode, bridge));
-                    repaint.request_repaint();
-                });
-                break;
+        state.attempted = true;
+        state.identity = None;
+        let result = result.and_then(|text| {
+            let target: moonlight::Target =
+                serde_json::from_str(&text).map_err(|_| "无法读取线路信息")?;
+            state.identity = Some(target.identity.clone());
+            moonlight::launch_session(&state.scope, &target, pair, st.video_settings)
+        });
+        state.status = match result {
+            Ok(()) if pair => {
+                "请让对方在共享页面输入配对窗口显示的 PIN。成功后关闭配对窗口，点击“开始串流”。"
+                    .into()
             }
+            Ok(()) => "已启动串流窗口，请在窗口中查看连接结果。".into(),
+            Err(e) => e,
+        };
+    }
+    if !state.status.is_empty() {
+        ui.label(&state.status);
+    }
+    if state.status.starts_with("本机串流端口不可用") {
+        super::settings::sunshine::stop_sharing(ui);
+    }
+    let mut request = (!state.attempted).then_some(false);
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("开始串流").clicked() {
+            request = Some(false);
+        }
+        if ui.button("配对此设备").clicked() {
+            request = Some(true);
         }
     });
-    ui.collapsing("串流参数", |ui| { crate::video_settings::controls(ui, st); });
+    if let Some(identity) = &state.identity {
+        ui.collapsing("核对主机与直连设置", |ui| {
+            ui.label(format!("设备 {} · 主机 {identity}", session.name));
+            ui.small("请先与对方核对主机标识。配对成功后，可为此设备启用已保存地址的优先直连。");
+            if ui.button("已核对，绑定到此设备").clicked() {
+                state.status = moonlight::confirm_host(&state.scope, identity)
+                    .map(|_| "已保存此设备的主机标识。".into())
+                    .unwrap_or_else(|e| e);
+            }
+        });
+    }
+    if let Some(pair) = request {
+        state.attempted = true;
+        let device = state.scope.clone();
+        let hosts = st.profiles.streaming().0.to_vec();
+        let bridge = viewer.sunshine_starter();
+        let (tx, rx) = std::sync::mpsc::channel();
+        st.stream_launch = Some((started, pair, rx));
+        let repaint = ui.ctx().clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(moonlight::select_target(
+                &device, &hosts, mode, pair, bridge,
+            ));
+            repaint.request_repaint();
+        });
+    }
+    ui.data_mut(|d| d.insert_temp(key, state));
+    ui.collapsing("串流参数", |ui| {
+        crate::video_settings::controls(ui, st);
+    });
 }
 
 pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut NetTask) {
-    let Some(session) = st.session.clone() else { return };
+    let Some(session) = st.session.clone() else {
+        return;
+    };
     let ctx = ui.ctx().clone();
     let pal = st.pal();
     let mut disconnect = false;
@@ -57,21 +137,21 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut NetTask) {
             match net.active.as_ref() {
                 Some(Active::Hosting { .. }) => {
                     ui.strong("已允许串流通道");
-                    ui.label("在本机 Sunshine 管理页面确认配对。需要停止独立串流时，请在 Sunshine 中结束会话。");
+                    ui.label("请核对对方设备，在本机共享管理页面确认配对。需要停止串流时，请在管理页面结束会话。");
                     #[cfg(windows)]
                     super::settings::sunshine::show(ui, &pal);
                 }
                 Some(Active::Viewing { viewer, .. }) => {
                     match viewer.host_permissions() {
-                        None => { ui.spinner(); ui.label("正在等待被控端批准串流…"); }
+                        None => { #[cfg(windows)] { st.stream_launch = None; } ui.spinner(); ui.label("正在等待被控端批准串流…"); }
                         Some(p) if p.sunshine_stream => {
                             if let Some(ms) = viewer.rtt_ms() { ui.label(format!("轻舟通道往返延迟 {ms} ms")); }
                             #[cfg(windows)]
-                            launch(ui, st, viewer, session.started);
-                            ui.small("画面和键鼠由 Moonlight 处理。如要结束串流，请先退出 Moonlight 中的会话。");
+                            if !disconnect { launch(ui, st, viewer, &session, net); }
+                            ui.small("断开轻舟通道前，请先在串流窗口中结束会话。");
                             if p.terminal && ui.button("远程终端").clicked() { terminal = true; }
                         }
-                        Some(_) => { ui.label("对端未授权 Sunshine 串流。"); }
+                        Some(_) => { #[cfg(windows)] { st.stream_launch = None; } ui.label("对端未授权串流。"); }
                     }
                 }
                 None => {}
@@ -82,11 +162,17 @@ pub fn show(ui: &mut egui::Ui, st: &mut State, net: &mut NetTask) {
             }
         });
     });
-    if terminal { net.open_terminal(st); }
-    if st.term_open { term_panel(&ctx, st); }
+    if terminal {
+        net.open_terminal(st);
+    }
+    if st.term_open {
+        term_panel(&ctx, st);
+    }
     if disconnect {
         #[cfg(windows)]
-        { st.stream_launch = None; }
+        {
+            st.stream_launch = None;
+        }
         net.disconnect(st);
         st.toast("轻舟通道已断开");
     }
@@ -96,22 +182,40 @@ fn term_panel(ctx: &egui::Context, st: &mut State) {
     let response = egui::Modal::new(egui::Id::new("session-terminal")).show(ctx, |ui| {
         ui.set_width((ctx.screen_rect().width() - 48.0).clamp(1.0, 420.0));
         ui.heading("远程终端");
-        ui.label(if st.term_state.is_empty() { "正在准备终端…" } else { &st.term_state });
+        ui.label(if st.term_state.is_empty() {
+            "正在准备终端…"
+        } else {
+            &st.term_state
+        });
         ui.add_space(8.0);
         if st.term_port > 0 {
             let line = format!("telnet 127.0.0.1 {}", st.term_port);
             ui.horizontal_wrapped(|ui| {
                 ui.monospace(&line);
-                if ui.button("复制命令").clicked() { ctx.copy_text(line); }
+                if ui.button("复制命令").clicked() {
+                    ctx.copy_text(line);
+                }
             });
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(st.term_port > 0, egui::Button::new("打开终端窗口")).clicked() {
+            if ui
+                .add_enabled(st.term_port > 0, egui::Button::new("打开终端窗口"))
+                .clicked()
+            {
                 st.term_launch = true;
             }
-            if ui.button("收起").clicked() { st.term_open = false; }
-            if ui.button(egui::RichText::new("结束终端").color(pal.danger)).clicked() { st.term_close = true; }
+            if ui.button("收起").clicked() {
+                st.term_open = false;
+            }
+            if ui
+                .button(egui::RichText::new("结束终端").color(pal.danger))
+                .clicked()
+            {
+                st.term_close = true;
+            }
         });
     });
-    if response.should_close() { st.term_open = false; }
+    if response.should_close() {
+        st.term_open = false;
+    }
 }

@@ -92,6 +92,26 @@ fn server_info(port: u16) -> io::Result<bool> {
         }))
 }
 
+// Check the local status and management ports without sending an HTTP
+// request to a potentially unrelated process before launch.
+pub(super) fn preflight(directory: &Path) -> Result<(), String> {
+    let (message, port) = config_port(&directory.join("config/sunshine.conf"));
+    let port = port.ok_or(message)?;
+    for candidate in [port, port + 1] {
+        if TcpStream::connect_timeout(
+            &(Ipv4Addr::LOCALHOST, candidate).into(),
+            Duration::from_millis(300),
+        )
+        .is_ok()
+        {
+            return Err(format!(
+                "本机端口 {candidate} 已被占用，轻舟不会接管已有服务。请检测已有安装。"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn inspect(directory: &Path) -> Report {
     let installed = directory.join("sunshine.exe").is_file();
     let (config, port) = config_port(&directory.join("config/sunshine.conf"));
@@ -151,9 +171,11 @@ mod tests {
         server.join().unwrap();
         assert!(result.installed && result.responding);
         assert_eq!(result.port, Some(port));
+        assert!(preflight(&directory).is_err());
         let management_only = inspect(&directory);
         assert!(!management_only.responding && management_only.management_listening);
         drop(management);
+        assert!(preflight(&directory).is_ok());
         assert_eq!(fs::read_to_string(&config).unwrap(), contents);
         fs::write(&config, "port = 65535").unwrap();
         assert_eq!(config_port(&config).1, None);

@@ -246,7 +246,7 @@ impl Profiles {
                     ("信令地址（每行一个）", &mut self.signals),
                     ("中继地址（含端口）", &mut self.relays),
                     (
-                        "Sunshine 候选地址（同一主机，每行一个）",
+                        "直连候选地址（同一主机，每行一个）",
                         &mut self.sunshine,
                     ),
                 ] {
