@@ -148,13 +148,22 @@ fn sunshine_only_handshake_and_tools_without_a_display() {
     );
     #[cfg(windows)]
     {
-        let request = [7; 16];
-        client.send(&Msg::Control(Control::RequestStreamPairing { request, pin: 42 })).unwrap();
-        assert!(matches!(client.recv_timeout(Duration::from_millis(150)), Err(mpsc::RecvTimeoutError::Timeout)));
-        client.send(&Msg::Control(Control::CancelStreamPairing { request })).unwrap();
-        let (kind, bytes) = client.recv_timeout(timeout).unwrap();
-        assert_eq!(kind, Kind::Control);
-        assert!(matches!(decode::<Control>(&bytes), Ok(Control::StreamPairingFailed { request: received }) if received == request));
+        let request_message = |request| Msg::Control(Control::RequestStreamPairing { request, pin: 42 });
+        let expect_failure = |request| {
+            let (kind, bytes) = client.recv_timeout(timeout).unwrap();
+            assert_eq!(kind, Kind::Control);
+            assert!(matches!(decode::<Control>(&bytes), Ok(Control::StreamPairingFailed { request: received }) if received == request));
+        };
+        for request in [[7; 16], [8; 16], [9; 16]] {
+            client.send(&request_message(request)).unwrap();
+            assert!(matches!(client.recv_timeout(Duration::from_millis(150)), Err(mpsc::RecvTimeoutError::Timeout)));
+            client.send(&Msg::Control(Control::CancelStreamPairing { request })).unwrap();
+            expect_failure(request);
+            client.send(&request_message(request)).unwrap();
+            expect_failure(request);
+        }
+        client.send(&request_message([10; 16])).unwrap();
+        expect_failure([10; 16]);
     }
     let viewer = Viewer::start(client, (w, h), codec, Arc::new(AtomicBool::new(false)));
     assert!(viewer.is_stream_only());

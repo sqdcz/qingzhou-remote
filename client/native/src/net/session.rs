@@ -549,7 +549,7 @@ fn route_host_packets(
     #[cfg(windows)]
     let mut pairing = None::<Arc<crate::views::settings::sunshine::PendingPairing>>;
     #[cfg(windows)]
-    let mut pairing_requested = false;
+    let mut pairing_requests = Vec::<[u8; 16]>::new();
     while !stop.load(Ordering::Relaxed) && conn.alive() {
         #[cfg(windows)]
         if let Some(pending) = &pairing {
@@ -584,8 +584,13 @@ fn route_host_packets(
                 Ok(Control::Disconnect) => { peer_closed = true; break; }
                 Ok(Control::Ping(t)) => { let _ = replies.try_send(Msg::Control(Control::Pong(t))); }
                 #[cfg(windows)]
-                Ok(Control::RequestStreamPairing { request, pin }) if permissions.sunshine_stream && !pairing_requested => {
-                    pairing_requested = true;
+                Ok(Control::RequestStreamPairing { request, pin })
+                    if permissions.sunshine_stream
+                        && !bridge_stop.load(Ordering::Acquire)
+                        && pairing.is_none()
+                        && pairing_requests.len() < 3
+                        && !pairing_requests.contains(&request) => {
+                    pairing_requests.push(request);
                     pairing = crate::views::settings::sunshine::request_pairing(conn.outbox(), stop.clone(), bridge_stop.clone(), request, pin);
                 }
                 #[cfg(windows)]
