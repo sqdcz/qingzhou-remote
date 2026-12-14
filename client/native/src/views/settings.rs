@@ -879,13 +879,16 @@ mod layout_tests {
     #[test]
     fn narrow_streaming_shortcuts_and_settings_groups_are_clickable() {
         use crate::app::View;
-        let ctx = egui::Context::default();
-        crate::fonts::install(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 640.0));
         for (shortcut, expected) in [("本机共享设置", "本机共享"), ("地址直连", "主机地址")] {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx);
+            ctx.style_mut(|style| style.animation_time = 0.0);
+            let mut time = 0.0;
             let mut st = State { view: View::Home, ..State::default() };
             let mut frame = |events| {
-                ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                time += 1.0 / 60.0;
+                ctx.run(egui::RawInput { time: Some(time), screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         if st.view == View::Home {
                             super::streaming_home(ui, &mut st);
@@ -913,7 +916,10 @@ mod layout_tests {
                         pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
                     }]);
                 }
-                output = frame(vec![]);
+                // Let the settings route and collapsing panel settle after each click.
+                for _ in 0..16 {
+                    output = frame(vec![]);
+                }
                 find(&output, visible);
             }
         }
