@@ -4,7 +4,7 @@ use qzoj_proto::nodes::NodeConfig;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 
-const EXTERNAL: [&str; 4] = ["Tailscale", "RustDesk", "Osmium", "CrossDesk"];
+const EXTERNAL: [&str; 5] = ["Tailscale", "RustDesk", "Osmium", "CrossDesk", "EasyTier"];
 
 #[derive(Clone)]
 struct Entry {
@@ -25,6 +25,7 @@ pub struct Services {
     entries: Vec<Entry>,
     parallel: bool,
     new_addr: String,
+    easytier_addr: String,
     pub reconnect: bool,
 }
 
@@ -62,7 +63,7 @@ impl Services {
                 entries.push(Entry { key, enabled, open: false });
             }
         }
-        Self { drag: None, entries, parallel: config.parallel, new_addr: String::new(), reconnect: false }
+        Self { drag: None, entries, parallel: config.parallel, new_addr: String::new(), easytier_addr: String::new(), reconnect: false }
     }
 
     fn config(&self) -> NodeConfig {
@@ -147,6 +148,7 @@ pub fn show(ui: &mut Ui, st: &mut State) {
                         ui.add_enabled_ui(enabled, |ui| match key.as_str() {
                             "RustDesk" => super::settings::rustdesk(ui, st),
                             "Tailscale" => tailscale(ui, st),
+                            "EasyTier" => easytier(ui, st),
                             name @ ("CrossDesk" | "Osmium") => {
                                 if ui.button(format!("打开 {name} 节点")).clicked() {
                                     if let Err(error) = crate::provider_host::open(&name.to_ascii_lowercase()) { st.toast(error); }
@@ -220,6 +222,32 @@ fn tailscale(ui: &mut Ui, st: &mut State) {
     if let Some(addr) = add { st.services.new_addr = addr.to_string(); }
 }
 
+fn easytier(ui: &mut Ui, st: &mut State) {
+    ui.label("请在 EasyTier 中加入同一网络，然后输入对方的虚拟 IP 或可解析的主机名。");
+    ui.hyperlink_to("EasyTier 组网指南", "https://easytier.cn/guide/gui/basic.html");
+    ui.horizontal_wrapped(|ui| {
+        ui.add(egui::TextEdit::singleline(&mut st.services.easytier_addr)
+            .hint_text("例如 10.126.126.2，可带端口").desired_width(220.0));
+        let has_address = !st.services.easytier_addr.trim().is_empty();
+        if ui.add_enabled(has_address, egui::Button::new("直连轻舟设备"))
+            .on_hover_text("默认端口 21118。请选择轻舟识别为局域网的虚拟网段（如 10.x），并在被控端启用局域网密码连接。")
+            .clicked() {
+            match super::devices::direct_address(&st.services.easytier_addr) {
+                Some(addr) => super::ask_connect(st, &addr, &addr),
+                None => st.toast("请输入有效的 EasyTier 虚拟 IP 或主机名，可带端口"),
+            }
+        }
+        if ui.add_enabled(has_address, egui::Button::new("加入信令列表"))
+            .on_hover_text("目标需运行轻舟信令服务，默认端口 21116").clicked() {
+            let address = st.services.easytier_addr.clone();
+            match st.services.add(&address) {
+                Ok(()) => st.toast("已加入信令列表，请保存选择与顺序"),
+                Err(error) => st.toast(error),
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +261,7 @@ mod tests {
     fn settings_page_opens_each_enabled_service() {
         let mut state = State::default();
         state.services = Services::restore(&NodeConfig::single(crate::net::DEFAULT_SIGNAL.into()), &Value::Null, None);
+        state.services.easytier_addr = "10.126.126.2".into();
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx);
         ctx.style_mut(|style| style.animation_time = 0.0);
@@ -254,10 +283,14 @@ mod tests {
         click("连接");
         click("服务器与第三方服务");
         for service in EXTERNAL { click(&format!("▸  {service}")); }
+        click("直连轻舟设备");
+        click("加入信令列表");
         let output = frame(vec![]);
         for action in ["登录 Tailscale", "刷新设备", "打开本机 RustDesk", "打开 Osmium 节点", "打开 CrossDesk 节点", "保存选择与顺序"] {
             locate(&output, action);
         }
+        assert_eq!(state.dialog.as_ref().unwrap().id, "10.126.126.2:21118");
+        assert_eq!(state.services.config().nodes, [crate::net::DEFAULT_SIGNAL, "10.126.126.2:21116"]);
     }
 
     #[test]

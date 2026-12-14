@@ -364,7 +364,7 @@ pub(crate) async fn run(cfg: Config, db: Db, settings: Settings) -> Result<(), S
     let addr = crate::net::endpoint(&cfg.listen_host, cfg.relay_port);
     let listener = TcpListener::bind(&addr)
         .await
-        .map_err(|e| format!("社区中继端口 {addr} 绑定失败：{e}"))?;
+        .map_err(|e| crate::net::bind_error("社区中继端口", &addr, cfg.relay_port, "QZOJ_RELAY_PORT", &e))?;
     let worker = Arc::new(Worker::new(db, settings)?);
     log::info(&format!("社区中继 {} 监听 {addr}", worker.id));
     worker.serve(listener).await

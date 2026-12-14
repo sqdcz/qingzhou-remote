@@ -187,7 +187,7 @@ impl Signal {
         let addr = crate::net::endpoint(&self.cfg.listen_host, self.cfg.signal_port);
         let listener = TcpListener::bind(&addr)
             .await
-            .map_err(|e| format!("信令端口 {addr} 绑定失败：{e}"))?;
+            .map_err(|e| crate::net::bind_error("信令端口", &addr, self.cfg.signal_port, "QZOJ_SIGNAL_PORT", &e))?;
         log::info(&format!("信令服务监听 {addr}"));
 
         loop {

@@ -18,6 +18,27 @@ pub(crate) fn endpoint(host: &str, port: u16) -> String {
     }
 }
 
+pub(crate) fn bind_error(service: &str, addr: &str, port: u16, port_var: &str, error: &std::io::Error) -> String {
+    let detail = if cfg!(windows) {
+        match error.raw_os_error() {
+            Some(10013) => "（WSAEACCES：可能是 Windows 排除或保留了此端口、其他程序独占了此端口，或本机安全策略拒绝绑定）",
+            Some(10048) => "（WSAEADDRINUSE：绑定地址或端口已被占用）",
+            _ => "",
+        }
+    } else {
+        ""
+    };
+    let mut message = format!("{service} TCP {addr} 绑定失败：{error}{detail}");
+    if !detail.is_empty() {
+        message.push_str(&format!("。查看占用：Get-NetTCPConnection -LocalPort {port}"));
+        if error.raw_os_error() == Some(10013) {
+            message.push_str("。查看 TCP 排除范围：netsh interface ipv4 show excludedportrange protocol=tcp；IPv6 使用 ipv6");
+        }
+    }
+    message.push_str(&format!("。如需更换监听端口，请设置 {port_var}"));
+    message
+}
+
 /// 根据已接收信令连接的本地目的 IP 选择通告。反向代理入口沿用公网配置。
 pub(crate) fn relay_host<'a>(local: std::net::IpAddr, public: &'a str, tailnet: Option<&'a str>) -> &'a str {
     use std::net::IpAddr;
@@ -31,8 +52,36 @@ pub(crate) fn relay_host<'a>(local: std::net::IpAddr, public: &'a str, tailnet: 
 
 #[cfg(test)]
 mod endpoint_tests {
-    use super::{endpoint, relay_host};
+    use super::{bind_error, endpoint, relay_host};
     use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn bind_error_preserves_endpoint_and_names_port_override() {
+        let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "test error");
+        let message = bind_error("中继端口", "[::]:32117", 32117, "QZOJ_RELAY_PORT", &error);
+        assert!(message.contains("中继端口 TCP [::]:32117"));
+        assert!(message.contains("test error"));
+        assert!(message.contains("QZOJ_RELAY_PORT"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_bind_error_distinguishes_denial_and_port_in_use() {
+        let diagnostic = |code| {
+            let error = std::io::Error::from_raw_os_error(code);
+            bind_error("信令端口", "0.0.0.0:21116", 21116, "QZOJ_SIGNAL_PORT", &error)
+        };
+        let denied = diagnostic(10013);
+        assert!(denied.contains("WSAEACCES"));
+        assert!(denied.contains("10013"));
+        assert!(denied.contains("Get-NetTCPConnection -LocalPort 21116"));
+        assert!(denied.contains("netsh interface ipv4 show excludedportrange protocol=tcp"));
+        let in_use = diagnostic(10048);
+        assert!(in_use.contains("WSAEADDRINUSE"));
+        assert!(in_use.contains("10048"));
+        assert!(in_use.contains("Get-NetTCPConnection -LocalPort 21116"));
+        assert!(!in_use.contains("excludedportrange"));
+    }
 
     #[test]
     fn endpoint_formats_all_supported_hosts() {
