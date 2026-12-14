@@ -206,12 +206,19 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         playbackControls.setVisibility(isHidingOverlays ? View.GONE : View.VISIBLE);
     }
 
-    private void removePlaybackControls() {
-        if (playbackControls != null) {
-            ((FrameLayout) findViewById(android.R.id.content)).removeView(playbackControls);
-            playbackControls = null;
-        }
+    private void hidePlaybackControlsAfterStop() {
         playbackModifiers = 0;
+        View controls = playbackControls;
+        if (controls != null) {
+            // surfaceDestroyed() can run during dispatchWindowVisibilityChanged().
+            // Keep the overlay attached until Android tears down the activity so we
+            // never mutate the parent's child array during that traversal.
+            controls.post(() -> {
+                if (playbackControls == controls && !connected && !isFinishing()) {
+                    controls.setVisibility(View.GONE);
+                }
+            });
+        }
     }
 
     public void sendPlaybackKey(int virtualKey, boolean down) {
@@ -706,7 +713,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 }
 
                 notificationOverlayView.setVisibility(requestedNotificationOverlayVisibility);
-                if (playbackControls != null) {
+                if (connected && playbackControls != null) {
                     playbackControls.setVisibility(View.VISIBLE);
                 }
 
@@ -2313,8 +2320,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     private void stopConnection() {
         if (connecting || connected) {
-            removePlaybackControls();
             connecting = connected = false;
+            hidePlaybackControlsAfterStop();
             updatePipAutoEnter();
 
             controllerHandler.stop();
