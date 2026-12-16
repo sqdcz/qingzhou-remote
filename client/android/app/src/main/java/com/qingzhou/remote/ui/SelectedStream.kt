@@ -148,6 +148,7 @@ internal fun SelectedStream(target: StreamTarget, handle: Long = 0L) = key(targe
             if (running != 0) Text("主机正在串流，仅可继续当前应用。")
             current.apps.forEach { app ->
                 Button(shape = ControlShape, enabled = running == 0 || running == app.appId, onClick = {
+                    selectPlaybackTraffic(handle != 0L && target.address == BRIDGE)
                     registerPlaybackControls()
                     context.startActivity(ServerHelper.createStartIntent(context, app, current.computer, current.clientId)
                         .putExtra(Game.EXTRA_SELECTED_HOST, target.identity))

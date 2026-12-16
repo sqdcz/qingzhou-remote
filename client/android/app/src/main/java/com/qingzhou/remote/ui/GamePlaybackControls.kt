@@ -15,74 +15,216 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Button
+import android.widget.TextView
 import android.widget.ToggleButton
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.limelight.Game
+import com.limelight.nvstream.input.MouseButtonPacket
+import com.qingzhou.remote.Prefs
 import kotlin.math.roundToInt
 
 internal fun registerPlaybackControls() {
     Game.setPlaybackControlsFactory(::GamePlaybackControls)
 }
 
-private class GamePlaybackControls(private val game: Game) : FrameLayout(game) {
+private class GamePlaybackControls(private val game: Game) : FrameLayout(game), Game.PlaybackInput {
     private val input = game.getSystemService(InputMethodManager::class.java)
     private val remote = RemoteKeyboard(game::sendPlaybackKey, game::sendPlaybackText)
     private val editor = PlaybackEditor(game, remote)
+    private val host = game.intent.getStringExtra(Game.EXTRA_SELECTED_HOST).orEmpty()
+    private val prefs = Prefs(game, host)
+    private val speeds = game.getSharedPreferences("playback_mouse_speed", Context.MODE_PRIVATE)
+    private var speed = speeds.getInt(host, StandardSpeedIndex).coerceIn(playbackSpeeds.indices)
+    private var trackpad = prefs.touchpad
     private val handle = action("工具", "展开串流侧栏") { setExpanded(true) }
-    private val rail = ScrollView(game)
+    private val rail = column()
+    private val keyboard = column()
+    private val keys = column()
+    private val modifiers = mutableListOf<Pair<Int, ToggleButton>>()
     private var dialog: AlertDialog? = null
+    private val traffic = caption("")
+    private val trafficUpdate = object : Runnable {
+        override fun run() {
+            if (!isAttachedToWindow || !rail.isShown || windowVisibility != VISIBLE) return
+            val label = playbackTrafficLabel()
+            traffic.text = label
+            traffic.visibility = if (label == null) GONE else VISIBLE
+            postDelayed(this, 1000L)
+        }
+    }
 
     init {
+        beginPlaybackTraffic()
         addView(editor, LayoutParams(1, 1, Gravity.START or Gravity.TOP))
         addView(handle, LayoutParams(dp(52), dp(48), Gravity.END or Gravity.CENTER_VERTICAL))
-        addView(rail, LayoutParams(dp(144), LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL))
+        addView(rail, LayoutParams(dp(192), LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL))
+        addView(keyboard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
         handle.background = background(DockColor)
         rail.background = background(DockColor)
-        rail.isFillViewport = false
-        val content = LinearLayout(game).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+        keyboard.background = background(DockColor)
+        rail.isClickable = true
+        keyboard.isClickable = true
+        keyboard.visibility = GONE
+        rail.addView(row(action("电脑键盘", "打开电脑全键盘", ::openKeyboard),
+            action("收起", "收起串流侧栏") { closePlaybackPanel() }))
+        val content = column()
+        rail.addView(ScrollView(game).apply { addView(content) })
+        traffic.visibility = GONE
+        content.addView(traffic)
+        content.addView(row(action("输入文字", "显示或隐藏手机中文输入法", ::togglePlaybackIme),
+            action("快捷键", "常用快捷键", ::showShortcuts)))
+        content.addView(row(key("Esc", 0x1B), key("Tab", 0x09), key("回车", 0x0D), key("退格", 0x08)))
+        content.addView(row(key("←", 0x25), key("↑", 0x26), key("↓", 0x28), key("→", 0x27)))
+        content.addView(modifierRow())
+        content.addView(row(mouse("左键", MouseButtonPacket.BUTTON_LEFT), mouse("中键", MouseButtonPacket.BUTTON_MIDDLE),
+            mouse("右键", MouseButtonPacket.BUTTON_RIGHT)))
+        content.addView(row(action("上滚", "滚轮向上") { game.scrollPlaybackMouse(1) },
+            action("下滚", "滚轮向下") { game.scrollPlaybackMouse(-1) }))
+        configureMouse(content)
+        content.addView(row(action("画质", "串流画质") { playbackQualityDialog(game, ::showDialog) },
+            action("断开", "断开串流", ::confirmDisconnect)))
+
+        keyboard.addView(row(*playbackModifiers.map { (name, code) -> modifier(name, code) }.toTypedArray(),
+            action("收起", "收起电脑键盘") { closePlaybackPanel() }))
+        keyboard.addView(ScrollView(game).apply { addView(keys) })
+        keys.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+            if (right - left != oldRight - oldLeft) drawKeys(right - left)
         }
-        rail.addView(content)
-        content.addView(row(action("输入文字", "显示手机键盘", ::showKeyboard),
-            action("收起", "收起串流侧栏") { setExpanded(false) }))
-        content.addView(row(key("Esc", "退出键", 0x1B), key("Tab", "制表键", 0x09)))
-        content.addView(row(key("←", "左方向键", 0x25), key("↑", "上方向键", 0x26),
-            key("↓", "下方向键", 0x28), key("→", "右方向键", 0x27)))
-        content.addView(row(modifier("Ctrl", 0x11), modifier("Alt", 0x12)))
-        content.addView(row(modifier("Shift", 0x10), modifier("Win", 0x5B)))
-        content.addView(row(action("快捷键", "常用快捷键", ::showShortcuts),
-            action("画质", "串流画质") { playbackQualityDialog(game, ::showDialog) }))
-        content.addView(row(action("断开", "断开串流", ::confirmDisconnect)))
         setExpanded(false)
         ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
-            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
-            val keyboard = insets.getInsets(WindowInsetsCompat.Type.ime())
-            setPadding(cutout.left, cutout.top, cutout.right, maxOf(cutout.bottom, keyboard.bottom))
+            val safe = insets.getInsets(WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.systemBars())
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            setPadding(safe.left, safe.top, safe.right, maxOf(safe.bottom, ime.bottom))
             insets
         }
     }
 
+    private fun configureMouse(content: LinearLayout) {
+        val mode = action("", "切换触控板或直触") {}
+        val value = action("", "恢复标准鼠标速度") {}
+        val slower = action("−", "降低鼠标速度") {}
+        val faster = action("+", "提高鼠标速度") {}
+        val hint = caption("")
+        fun update() {
+            mode.text = if (trackpad) "触控板  ›" else "直触  ›"
+            hint.text = if (trackpad) "滑动移动 · 按住再滑拖拽\n轻点左键 · 长按右键"
+                else "点按定位 · 滑动拖拽\n长按右键 · 速度仅影响鼠标"
+            value.text = "${playbackSpeeds[speed]}×"
+            slower.isEnabled = speed > 0
+            faster.isEnabled = speed < playbackSpeeds.lastIndex
+            slower.alpha = if (slower.isEnabled) 1f else 0.35f
+            faster.alpha = if (faster.isEnabled) 1f else 0.35f
+            game.configurePlaybackMouse(trackpad, playbackSpeeds[speed])
+        }
+        mode.setOnClickListener {
+            trackpad = !trackpad
+            prefs.touchpad = trackpad
+            update()
+        }
+        fun changeSpeed(index: Int) {
+            speed = index.coerceIn(playbackSpeeds.indices)
+            speeds.edit().putInt(host, speed).apply()
+            update()
+        }
+        slower.setOnClickListener { changeSpeed(speed - 1) }
+        faster.setOnClickListener { changeSpeed(speed + 1) }
+        value.setOnClickListener { changeSpeed(StandardSpeedIndex) }
+        content.addView(row(caption("操作方式"), mode))
+        content.addView(hint)
+        content.addView(caption("鼠标速度 · 点倍率复位"))
+        content.addView(row(slower, value, faster))
+        update()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        keyboard.layoutParams = keyboard.layoutParams.apply {
+            height = (h * 0.64f).roundToInt().coerceIn(dp(144), dp(420)).coerceAtMost(h)
+        }
+    }
+
+    private fun drawKeys(width: Int) {
+        val columns = (width / dp(54)).coerceIn(2, 12)
+        keys.removeAllViews()
+        playbackKeyGroups.forEach { (title, group) ->
+            keys.addView(caption(title))
+            group.chunked(columns).forEach { chunk ->
+                val buttons = chunk.map { (label, code) -> key(label, code) }
+                keys.addView(row(*(buttons + List(columns - chunk.size) { View(game) }).toTypedArray()))
+            }
+        }
+    }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        removeCallbacks(trafficUpdate)
+        if (isVisible && rail.visibility == VISIBLE) trafficUpdate.run()
+    }
+
     override fun onDetachedFromWindow() {
+        removeCallbacks(trafficUpdate)
         dialog?.dismiss()
-        editor.ime.release()
+        releasePlaybackInput()
         super.onDetachedFromWindow()
     }
 
-    private fun setExpanded(expanded: Boolean) {
-        handle.visibility = if (expanded) View.GONE else View.VISIBLE
-        rail.visibility = if (expanded) View.VISIBLE else View.GONE
+    override fun releasePlaybackInput() {
+        editor.ime.release()
+        modifiers.forEach { it.second.isChecked = false }
+        remote.modifiers = emptySet()
     }
 
-    private fun showKeyboard() {
+    private fun setExpanded(expanded: Boolean) {
+        handle.visibility = if (expanded) GONE else VISIBLE
+        rail.visibility = if (expanded) VISIBLE else GONE
+        removeCallbacks(trafficUpdate)
+        if (expanded) trafficUpdate.run() else releasePlaybackInput()
+    }
+
+    private fun hideIme() {
+        if (editor.hasFocus()) {
+            input?.hideSoftInputFromWindow(editor.windowToken, 0)
+            game.restorePlaybackFocus()
+        }
+    }
+
+    private fun openKeyboard() {
+        hideIme()
+        setExpanded(false)
+        handle.visibility = GONE
+        keyboard.visibility = VISIBLE
+    }
+
+    override fun closePlaybackPanel(): Boolean {
+        when {
+            keyboard.visibility == VISIBLE -> {
+                keyboard.visibility = GONE
+                releasePlaybackInput()
+                setExpanded(true)
+            }
+            rail.visibility == VISIBLE -> {
+                hideIme()
+                setExpanded(false)
+            }
+            else -> return false
+        }
+        return true
+    }
+
+    override fun togglePlaybackIme() {
+        if (keyboard.visibility == VISIBLE) closePlaybackPanel()
         if (input?.isActive(editor) == true &&
             ViewCompat.getRootWindowInsets(this)?.isVisible(WindowInsetsCompat.Type.ime()) == true) {
-            input.hideSoftInputFromWindow(editor.windowToken, 0)
-            game.restorePlaybackFocus()
+            hideIme()
         } else {
             editor.requestFocus()
-            editor.post { if (editor.hasFocus()) input?.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT) }
+            editor.post {
+                if (isAttachedToWindow && hasWindowFocus() && editor.hasFocus()) {
+                    input?.restartInput(editor)
+                    input?.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
         }
     }
 
@@ -103,14 +245,33 @@ private class GamePlaybackControls(private val game: Game) : FrameLayout(game) {
 
     private fun showDialog(next: AlertDialog) {
         dialog?.dismiss()
-        input?.hideSoftInputFromWindow(editor.windowToken, 0)
-        game.restorePlaybackFocus()
+        hideIme()
         dialog = next
         next.setOnDismissListener { if (dialog === next) dialog = null }
         next.show()
     }
 
-    private fun key(label: String, description: String, code: Int) = action(label, description) { remote.tap(code) }
+    private fun key(label: String, code: Int) = action(label, when (label) {
+        "←" -> "左方向键"
+        "↑" -> "上方向键"
+        "↓" -> "下方向键"
+        "→" -> "右方向键"
+        else -> label
+    }) { remote.tap(code) }
+
+    private fun mouse(label: String, button: Byte) = action(label, "鼠标$label") { game.clickPlaybackMouse(button) }
+
+    private fun column() = LinearLayout(game).apply { orientation = LinearLayout.VERTICAL }
+
+    private fun caption(label: String) = TextView(game).apply {
+        text = label
+        gravity = Gravity.CENTER
+        textSize = 12f
+        setTextColor(0xFFBDD2E9.toInt())
+        setPadding(dp(4), dp(6), dp(4), dp(6))
+    }
+
+    private fun modifierRow() = row(*playbackModifiers.map { (name, code) -> modifier(name, code) }.toTypedArray())
 
     private fun action(label: String, description: String, onClick: () -> Unit) = Button(game, null, android.R.attr.borderlessButtonStyle).apply {
         text = label
@@ -139,6 +300,7 @@ private class GamePlaybackControls(private val game: Game) : FrameLayout(game) {
         minWidth = 0
         background = background(DockColor)
         isFocusable = false
+        modifiers.add(code to this)
         setOnCheckedChangeListener { _, enabled ->
             remote.modifiers = if (enabled) remote.modifiers + code else remote.modifiers - code
             background = background(if (enabled) SelectedColor else DockColor)

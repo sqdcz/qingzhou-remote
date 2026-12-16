@@ -8,6 +8,7 @@ import com.limelight.binding.input.KeyboardTranslator;
 import com.limelight.binding.input.capture.InputCaptureManager;
 import com.limelight.binding.input.capture.InputCaptureProvider;
 import com.limelight.binding.input.touch.AbsoluteTouchContext;
+import com.limelight.binding.input.touch.PlaybackTouchContext;
 import com.limelight.binding.input.touch.RelativeTouchContext;
 import com.limelight.binding.input.driver.UsbDriverService;
 import com.limelight.binding.input.evdev.EvdevListener;
@@ -139,6 +140,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private StreamView streamView;
     private View playbackControls;
     private int playbackModifiers;
+    private boolean embeddedPlayback;
+    private float playbackSpeed = 1f;
+    private float pendingMouseX, pendingMouseY;
     private long lastAbsTouchUpTime = 0;
     private long lastAbsTouchDownTime = 0;
     private float lastAbsTouchUpX, lastAbsTouchUpY;
@@ -187,6 +191,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     // The embedding app supplies its controls without a dependency on its UI toolkit.
     public interface PlaybackControlsFactory {
         View create(Game game);
+    }
+
+    public interface PlaybackInput {
+        void releasePlaybackInput();
+        void togglePlaybackIme();
+        boolean closePlaybackPanel();
     }
 
     private static PlaybackControlsFactory playbackControlsFactory;
@@ -247,6 +257,69 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
     }
 
+    private void releasePlaybackInput() {
+        if (!(playbackControls instanceof PlaybackInput)) return;
+        ((PlaybackInput) playbackControls).releasePlaybackInput();
+        for (TouchContext context : touchContextMap) context.cancelTouch();
+        pendingMouseX = pendingMouseY = 0;
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (playbackControls instanceof PlaybackInput &&
+                ((PlaybackInput) playbackControls).closePlaybackPanel()) return;
+        super.onBackPressed();
+    }
+
+    public void clickPlaybackMouse(byte button) {
+        if (!connected || playbackControls == null || button < MouseButtonPacket.BUTTON_LEFT ||
+                button > MouseButtonPacket.BUTTON_RIGHT) return;
+        conn.sendMouseButtonDown(button);
+        conn.sendMouseButtonUp(button);
+    }
+
+    public void scrollPlaybackMouse(int direction) {
+        if (connected && playbackControls != null) conn.sendMouseScroll((byte) Integer.signum(direction));
+    }
+
+    public void configurePlaybackMouse(boolean trackpad, float speed) {
+        // Called during creation of the controls as well as when changing modes live.
+        if (!connected || !embeddedPlayback || !(speed >= 0.5f && speed <= 2f)) return;
+        prefConfig.touchscreenTrackpad = trackpad;
+        playbackSpeed = speed;
+        pendingMouseX = pendingMouseY = 0;
+        int slop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
+        for (int i = 0; i < touchContextMap.length; i++) {
+            touchContextMap[i].cancelTouch();
+            touchContextMap[i] = new PlaybackTouchContext(i, playbackPointer, slop, trackpad, prefConfig.width, speed);
+        }
+    }
+
+    private final PlaybackTouchContext.Output playbackPointer = new PlaybackTouchContext.Output() {
+        @Override public int width() { return streamView.getWidth(); }
+
+        @Override public void position(int x, int y) {
+            int width = streamView.getWidth(), height = streamView.getHeight();
+            if (!connected || width <= 0 || height <= 0) return;
+            conn.sendMousePosition((short) Math.max(0, Math.min(width, x)), (short) Math.max(0, Math.min(height, y)),
+                    (short) width, (short) height);
+        }
+
+        @Override public void move(short dx, short dy) {
+            if (connected) conn.sendMouseMove(dx, dy);
+        }
+
+        @Override public void button(byte button, boolean down) {
+            if (!connected) return;
+            if (down) conn.sendMouseButtonDown(button);
+            else conn.sendMouseButtonUp(button);
+        }
+
+        @Override public void scroll(short amount) {
+            if (connected) conn.sendMouseHighResScroll(amount);
+        }
+    };
+
     public void restorePlaybackFocus() {
         streamView.requestFocus();
     }
@@ -289,6 +362,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
         // Read the stream preferences
         prefConfig = PreferenceConfiguration.readPreferences(this);
+        embeddedPlayback = getIntent().getStringExtra(EXTRA_SELECTED_HOST) != null;
+        if (embeddedPlayback) {
+            // Diagnostics belong in the sidebar. Keep connection errors and approval dialogs.
+            prefConfig.enablePerfOverlay = false;
+            prefConfig.enableLatencyToast = false;
+        }
         tombstonePrefs = Game.this.getSharedPreferences("DecoderTombstone", 0);
 
         // Enter landscape unless we're on a square screen
@@ -357,7 +436,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
         // Warn the user if they're on a metered connection
         ConnectivityManager connMgr = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-        if (connMgr.isActiveNetworkMetered()) {
+        if (!embeddedPlayback && connMgr.isActiveNetworkMetered()) {
             displayTransientMessage(getResources().getString(R.string.conn_metered));
         }
 
@@ -682,6 +761,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (isInPictureInPictureMode()) {
                 isHidingOverlays = true;
+                releasePlaybackInput();
 
                 if (virtualController != null) {
                     virtualController.hide();
@@ -832,6 +912,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) releasePlaybackInput();
 
         // We can't guarantee the state of modifiers keys which may have
         // lifted while focus was not on us. Clear the modifier state.
@@ -1165,6 +1246,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     protected void onPause() {
+        releasePlaybackInput();
         if (isFinishing()) {
             // Stop any further input device notifications before we lose focus (and pointer capture)
             if (controllerHandler != null) {
@@ -1590,6 +1672,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void toggleKeyboard() {
+        if (playbackControls instanceof PlaybackInput) {
+            ((PlaybackInput) playbackControls).togglePlaybackIme();
+            return;
+        }
         LimeLog.info("Toggling keyboard overlay");
         InputMethodManager inputManager = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
         inputManager.toggleSoftInput(0, 0);
@@ -1937,8 +2023,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 // significantly different than before.
                 if (inputCaptureProvider.eventHasRelativeMouseAxes(event)) {
                     // Send the deltas straight from the motion event
-                    short deltaX = (short)inputCaptureProvider.getRelativeAxisX(event);
-                    short deltaY = (short)inputCaptureProvider.getRelativeAxisY(event);
+                    pendingMouseX += inputCaptureProvider.getRelativeAxisX(event) * playbackSpeed;
+                    pendingMouseY += inputCaptureProvider.getRelativeAxisY(event) * playbackSpeed;
+                    short deltaX = (short) pendingMouseX;
+                    short deltaY = (short) pendingMouseY;
+                    pendingMouseX -= deltaX;
+                    pendingMouseY -= deltaY;
 
                     if (deltaX != 0 || deltaY != 0) {
                         if (prefConfig.absoluteMouseMode) {
@@ -2320,6 +2410,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     private void stopConnection() {
         if (connecting || connected) {
+            releasePlaybackInput();
             connecting = connected = false;
             hidePlaybackControlsAfterStop();
             updatePipAutoEnter();
@@ -2467,6 +2558,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void connectionStatusUpdate(final int connectionStatus) {
+        if (embeddedPlayback) return;
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
@@ -2759,6 +2851,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void onPerfUpdate(final String text) {
+        if (embeddedPlayback) return;
         runOnUiThread(new Runnable() {
             @Override
             public void run() {

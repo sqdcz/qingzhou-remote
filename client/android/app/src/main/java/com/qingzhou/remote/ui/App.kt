@@ -187,16 +187,13 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
                         if (route != null) Prefs(ctx, target).lastRoute = route.toString()
                     }
                 }
-                is Event.Online -> notify("已连上服务器 · ${e.server}")
-                is Event.Offline -> if (e.retry > 0) notify("服务器断开：${e.reason}（${e.retry} 秒后重试）")
+                is Event.Online, is Event.Offline -> Unit // Connection status is already shown inline.
                 is Event.Failed -> if (progress.stages.isEmpty()) notify(e.reason.streamMessage())
                 is Event.Ended -> {
                     notify(e.reason.streamMessage())
                 }
                 is Event.IncomingRejected -> notify("${e.from} 想连你，手机版暂不支持被控")
-                is Event.FileBegin -> notify(
-                    if (e.dir == "up") "正在发送 ${e.name}" else "正在接收 ${e.name}"
-                )
+                is Event.FileBegin -> Unit
                 is Event.FileDone -> {
                     if (e.dir == "up") {
                         notify("已发送 ${e.name}")
@@ -228,7 +225,7 @@ private fun Root(invitation: String?, clearInvitation: () -> Unit) {
                     }
                 }
                 is Event.FileFailed -> notify("文件传输失败：${e.reason}")
-                is Event.Clipboard -> notify("对方剪贴板：${e.text.take(40)}")
+                is Event.Clipboard -> Unit
                 else -> {}
             }
         }
