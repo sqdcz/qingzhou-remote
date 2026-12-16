@@ -216,6 +216,9 @@ fn main() -> eframe::Result<()> {
 
     // Publish the activation window before graphics, fonts and app state are initialized.
     crate::tray::init();
+    // Only the primary desktop instance may restore sharing. Start before window creation.
+    #[cfg(windows)]
+    let attach_sharing = views::settings::sunshine::prepare();
     crate::app::log_line("单实例锁通过，初始化协议…");
     // 协议类型注册表要在任何编解码之前就位
     qzoj_proto::register_all();
@@ -235,7 +238,11 @@ fn main() -> eframe::Result<()> {
     let result = eframe::run_native(
         "轻舟远程",
         opts,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+        Box::new(move |cc| {
+            #[cfg(windows)]
+            attach_sharing(&cc.egui_ctx);
+            Ok(Box::new(app::App::new(cc)))
+        }),
     );
     crate::tray::shutdown();
     if let Err(e) = &result {

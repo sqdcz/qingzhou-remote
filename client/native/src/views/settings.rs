@@ -824,7 +824,7 @@ fn security(ui: &mut Ui, st: &mut State) {
                     ui.painter(),
                     pos2(ui.cursor().min.x + 4.0, ui.cursor().min.y + 10.0),
                     egui::Align2::LEFT_TOP,
-                    "首次接受连接时，可勾选「以后自动批准」。",
+                    "首次连接时可选「同意远控并记住」。",
                     theme::FONT_SMALL,
                     pal.text_tertiary,
                 );

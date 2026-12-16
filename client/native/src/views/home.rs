@@ -117,7 +117,7 @@ fn identity_card(ui: &mut Ui, st: &mut State) {
         ui.label(egui::RichText::new("分享本机").size(17.0).strong().color(pal.text));
         local_id(ui, st);
         #[cfg(windows)]
-        super::settings::sunshine::quick_controls(ui, &pal);
+        super::settings::sunshine::home_controls(ui, &pal);
         if st.allows_temporary_password() {
             temporary_password(ui, st);
         } else if st.allows_fixed_password() {

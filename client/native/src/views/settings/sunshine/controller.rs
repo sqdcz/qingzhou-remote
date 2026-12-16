@@ -1,6 +1,9 @@
 //! One owner per application context. The worker never holds the UI context,
 //! so dropping it disconnects the channel and releases only our own job.
-use super::{bundle, management, probe};
+use super::{
+    bundle, management, probe,
+    startup::{Phase, TIMEOUT},
+};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -8,13 +11,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Default)]
 pub(super) struct Status {
     pub enabled: bool,
-    pub busy: bool,
+    pub phase: Phase,
     pub running: bool,
     pub message: String,
     pub form: Option<Arc<Mutex<management::Form>>>,
@@ -23,6 +26,31 @@ pub(super) struct Status {
 }
 
 impl Status {
+    fn publish(&self, shared: &Mutex<Self>, stopped: bool) {
+        let mut current = shared.lock().unwrap();
+        // An in-flight start or health check may never overwrite a queued stop.
+        if current.phase != Phase::Stopping || stopped {
+            *current = self.clone();
+        }
+    }
+
+    fn fail(&mut self, error: String) {
+        self.stop_pairing();
+        self.form = None;
+        self.report = None;
+        self.running = false;
+        if self.phase.expired(Instant::now()) {
+            self.phase = Phase::TimedOut;
+            self.message = format!(
+                "共享服务在 {} 秒内未就绪，已停止本次启动。请检查共享服务日志后重试。",
+                TIMEOUT.as_secs()
+            );
+        } else {
+            self.phase = Phase::Failed;
+            self.message = error;
+        }
+    }
+
     fn stop_pairing(&mut self) {
         if let Some(alive) = self.pairing.take() {
             alive.store(false, Ordering::Release);
@@ -93,42 +121,44 @@ fn remember(path: &Path, enabled: bool) -> io::Result<()> {
 }
 
 impl Controller {
+    pub(super) fn create() -> Self {
+        let (commands, rx) = mpsc::channel();
+        let status = Arc::new(Mutex::new(Status::default()));
+        // UI tests must never read the user profile or start desktop sharing.
+        if cfg!(test) {
+            return Self { commands, status };
+        }
+        status.lock().unwrap().phase = Phase::Reading;
+        let shared = status.clone();
+        let result = std::thread::Builder::new()
+            .name("sunshine-controller".into())
+            .spawn(move || {
+                if let Err(error) = run(rx, &shared) {
+                    *shared.lock().unwrap() = Status {
+                        phase: Phase::InitFailed,
+                        message: format!("无法读取共享设置，未启动：{error}"),
+                        ..Status::default()
+                    };
+                }
+            });
+        if let Err(error) = result {
+            *status.lock().unwrap() = Status {
+                phase: Phase::InitFailed,
+                message: format!("无法启动控制器：{error}"),
+                ..Status::default()
+            };
+        }
+        Self { commands, status }
+    }
+
+    pub(super) fn attach(self, ctx: &egui::Context) {
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new("sunshine-controller"), self));
+    }
+
     pub(super) fn get(ctx: &egui::Context) -> Self {
         ctx.data_mut(|data| {
-            let id = egui::Id::new("sunshine-controller");
-            if let Some(controller) = data.get_temp::<Self>(id) {
-                return controller;
-            }
-            let (commands, rx) = mpsc::channel();
-            let status = Arc::new(Mutex::new(Status {
-                busy: true,
-                ..Status::default()
-            }));
-            // UI tests must never read the user profile or start desktop sharing.
-            if cfg!(test) {
-                status.lock().unwrap().busy = false;
-                return Self { commands, status };
-            }
-            let shared = status.clone();
-            let result = std::thread::Builder::new()
-                .name("sunshine-controller".into())
-                .spawn(move || {
-                    if let Err(error) = run(rx, &shared) {
-                        *shared.lock().unwrap() = Status {
-                            message: format!("无法初始化共享设置：{error}"),
-                            ..Status::default()
-                        };
-                    }
-                });
-            if let Err(error) = result {
-                *status.lock().unwrap() = Status {
-                    message: format!("无法启动控制器：{error}"),
-                    ..Status::default()
-                };
-            }
-            let controller = Self { commands, status };
-            data.insert_temp(id, controller.clone());
-            controller
+            data.get_temp_mut_or_insert_with(egui::Id::new("sunshine-controller"), Self::create)
+                .clone()
         })
     }
 
@@ -138,27 +168,49 @@ impl Controller {
 
     pub(super) fn set(&self, enabled: bool) {
         let mut status = self.status.lock().unwrap();
-        if !status.busy && self.commands.send(enabled).is_ok() {
-            if !enabled {
-                status.stop_pairing();
-            }
-            status.busy = true;
-            status.message = if enabled {
-                "正在检查并启动…"
+        if status.phase.can_set(enabled) && self.commands.send(enabled).is_ok() {
+            status.message.clear();
+            if enabled {
+                status.phase = Phase::Checking(Instant::now());
             } else {
-                "正在关闭…"
+                status.stop_pairing();
+                status.phase = Phase::Stopping;
             }
-            .into();
         }
     }
 }
 
-fn start(directory: &Path) -> Result<bundle::OwnedEngine, String> {
+fn start(
+    directory: &Path,
+    status: &mut Status,
+    shared: &Mutex<Status>,
+) -> Result<(bundle::OwnedEngine, bool), String> {
+    let started = shared
+        .lock()
+        .unwrap()
+        .phase
+        .started()
+        .unwrap_or_else(Instant::now);
+    status.message.clear();
+    status.phase = Phase::Checking(started);
+    status.publish(shared, false);
     if !directory.join("sunshine.exe").is_file() {
         return Err("未找到共享服务，请使用带共享服务的组合包。".into());
     }
+    let safe_pairing_logs = management::safe_pairing_logs(directory);
     probe::preflight(directory)?;
-    bundle::start()
+    status.phase = Phase::Launching(started);
+    status.publish(shared, false);
+    bundle::start(|| {
+        if shared.lock().unwrap().phase == Phase::Stopping {
+            return Err("已取消启动".into());
+        }
+        if started.elapsed() >= TIMEOUT {
+            return Err("启动超时".into());
+        }
+        Ok(())
+    })
+    .map(|child| (child, safe_pairing_logs))
 }
 
 fn run(rx: mpsc::Receiver<bool>, shared: &Mutex<Status>) -> io::Result<()> {
@@ -166,18 +218,11 @@ fn run(rx: mpsc::Receiver<bool>, shared: &Mutex<Status>) -> io::Result<()> {
     let path = preference(&directory)?;
     let mut engine = None;
     let mut safe_pairing_logs = false;
-    let mut status = Status::default();
-    let mut command = match opted_in(&path) {
-        Ok(true) => {
-            status.enabled = true;
-            Some(true)
-        }
-        Ok(false) => None,
-        Err(e) => {
-            status.message = format!("读取上次共享设置失败，未启动：{e}");
-            None
-        }
+    let mut status = Status {
+        enabled: opted_in(&path)?,
+        ..Status::default()
     };
+    let mut command = status.enabled.then_some(true);
     loop {
         if let Some(enable) = command {
             if !enable {
@@ -189,17 +234,21 @@ fn run(rx: mpsc::Receiver<bool>, shared: &Mutex<Status>) -> io::Result<()> {
                     status.message = format!("进程已停止，取消下次启动失败，请重试关闭：{e}");
                 }
             } else if engine.is_none() {
-                safe_pairing_logs = management::safe_pairing_logs(&directory);
-                match start(&directory) {
-                    Ok(child) => {
+                match start(&directory, &mut status, shared) {
+                    Ok((child, safe_logs)) if shared.lock().unwrap().phase != Phase::Stopping => {
+                        safe_pairing_logs = safe_logs;
                         if status.enabled || remember(&path, true).is_ok() {
                             engine = Some(child);
                             status.enabled = true;
+                            status.running = true;
+                            status.phase = Phase::Waiting(status.phase.started().unwrap());
+                            status.publish(shared, false);
                         } else {
-                            status.message = "保存共享设置失败，已停止共享服务。".into();
+                            status.fail("保存共享设置失败，已停止共享服务。".into());
                         }
                     }
-                    Err(e) => status.message = e,
+                    Ok(_) => {}
+                    Err(e) => status.fail(e),
                 }
             }
         }
@@ -207,12 +256,20 @@ fn run(rx: mpsc::Receiver<bool>, shared: &Mutex<Status>) -> io::Result<()> {
         if let Some(child) = &engine {
             let report = probe::inspect(&directory);
             match child.exited() {
+                Ok(None) if status.phase.expired(Instant::now()) => {
+                    engine = None;
+                    status.fail("启动超时".into());
+                }
                 Ok(None) => {
                     status.message = if report.responding {
+                        status.phase = Phase::Idle;
                         interval = Duration::from_secs(3);
                         "共享服务已就绪"
+                    } else if status.phase.started().is_some() {
+                        interval = Duration::from_millis(250);
+                        "共享进程已启动，正在确认串流服务是否可用…"
                     } else {
-                        "共享进程运行中，等待串流服务响应…"
+                        "串流服务暂时无响应，正在复查。若仍未恢复，请关闭后重新开启。"
                     }
                     .into();
                     if let Some(form) = &status.form {
@@ -233,34 +290,23 @@ fn run(rx: mpsc::Receiver<bool>, shared: &Mutex<Status>) -> io::Result<()> {
                     status.report = Some(Arc::new(report));
                 }
                 Ok(Some(code)) => {
-                    status.stop_pairing();
                     engine = None;
-                    status.form = None;
-                    status.report = None;
-                    status.message = if code.success()
-                        && !directory.join("config/sunshine.log").exists()
+                    let error = if code.success() && !directory.join("config/sunshine.log").exists()
                     {
                         "共享服务在生成日志前退出，请确认组合包完整、目录可写且配置有效，再重试启动。".into()
                     } else {
                         format!("共享服务已退出（{code}），请检查共享服务日志后重试启动。")
                     };
+                    status.fail(error);
                 }
                 Err(e) => {
-                    status.stop_pairing();
-                    status.form = None;
-                    status.report = None;
-                    status.message = format!("无法检查进程状态：{e}");
+                    engine = None;
+                    status.fail(format!("无法检查进程状态，已停止共享：{e}"));
                 }
             }
         }
         status.running = engine.is_some();
-        {
-            let mut current = shared.lock().unwrap();
-            // A stop queued during a health check must remain pending.
-            if command.is_some() || !current.busy || !status.running {
-                *current = status.clone();
-            }
-        }
+        status.publish(shared, command == Some(false));
         command = if engine.is_some() {
             match rx.recv_timeout(interval) {
                 Ok(value) => Some(value),
@@ -285,7 +331,65 @@ mod tests {
         let controller = Controller::get(&egui::Context::default());
         controller.set(true);
         let state = controller.snapshot();
-        assert!(!state.enabled && !state.running && !state.busy);
+        assert!(!state.enabled && !state.running && !state.phase.busy());
+    }
+
+    #[test]
+    fn window_reuses_the_controller_prepared_before_creation() {
+        let ctx = egui::Context::default();
+        let prepared = Controller::create();
+        let shared = prepared.status.clone();
+        prepared.attach(&ctx);
+        assert!(Arc::ptr_eq(&shared, &Controller::get(&ctx).status));
+        assert!(Arc::ptr_eq(&shared, &Controller::get(&ctx).status));
+    }
+
+    #[test]
+    fn timeout_preserves_preference_and_allows_an_explicit_retry() {
+        let mut state = Status {
+            enabled: true,
+            running: true,
+            phase: Phase::Waiting(Instant::now() - TIMEOUT),
+            ..Default::default()
+        };
+        state.fail("late".into());
+        assert_eq!(state.phase, Phase::TimedOut);
+        assert!(state.enabled && !state.running && state.message.contains("重试"));
+        let (commands, rx) = mpsc::channel();
+        let controller = Controller {
+            commands,
+            status: Arc::new(Mutex::new(state)),
+        };
+        controller.set(true);
+        assert!(rx.try_recv().unwrap());
+        assert!(matches!(controller.snapshot().phase, Phase::Checking(_)));
+        assert!(controller.snapshot().message.is_empty());
+    }
+
+    #[test]
+    fn stop_during_launch_wins_over_late_results() {
+        let (commands, rx) = mpsc::channel();
+        let controller = Controller {
+            commands,
+            status: Arc::new(Mutex::new(Status {
+                enabled: true,
+                phase: Phase::Launching(Instant::now()),
+                ..Default::default()
+            })),
+        };
+        controller.set(false);
+        assert!(!rx.try_recv().unwrap());
+        let stale = Status {
+            enabled: true,
+            running: true,
+            ..Default::default()
+        };
+        stale.publish(&controller.status, false);
+        assert_eq!(controller.snapshot().phase, Phase::Stopping);
+        controller.set(true);
+        assert!(rx.try_recv().is_err());
+        Status::default().publish(&controller.status, true);
+        assert!(!controller.snapshot().enabled);
     }
 
     #[test]

@@ -72,9 +72,42 @@ fn supervise(mut child: Child, job: OwnedHandle) -> io::Result<OwnedEngine> {
     })
 }
 
+// Both Windows helpers can stall. Keep cancellation and the same startup deadline
+// in effect before spawning the host, and reap only the helper we created.
+fn checked_output(
+    command: &mut Command,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<std::process::Output, String> {
+    check()?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("无法启动检查程序：{e}"))?;
+    loop {
+        let pending = child
+            .try_wait()
+            .map_err(|e| e.to_string())
+            .and_then(|state| {
+                check()?;
+                Ok(state.is_none())
+            });
+        match pending {
+            Ok(true) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Ok(false) => return child.wait_with_output().map_err(|e| e.to_string()),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    }
+}
+
 // The pinned Windows engine derives appdata from GetModuleFileNameW and then
 // uses narrow paths. A directory junction keeps the same config, keys and assets.
-fn launch_path(directory: &Path) -> Result<PathBuf, String> {
+fn launch_path(
+    directory: &Path,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<PathBuf, String> {
     use std::fs;
     use std::os::windows::fs::MetadataExt;
     let failure = "无法为共享服务创建安全的兼容路径，请将组合包完整解压到可写的英文目录后重试。";
@@ -96,17 +129,20 @@ fn launch_path(directory: &Path) -> Result<PathBuf, String> {
         // Keep paths out of the command text. Quoted environment expansion with
         // delayed expansion disabled preserves spaces, percent signs and ampersands.
         let system = std::env::var_os("SystemRoot").ok_or(failure)?;
-        let ok = Command::new(Path::new(&system).join("System32").join("cmd.exe"))
-            .env("QZ_LINK", &alias)
-            .env("QZ_TARGET", directory)
-            .raw_arg(r#"/d /v:off /c mklink /J "%QZ_LINK%" "%QZ_TARGET%""#)
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|_| failure)?
-            .success();
+        let ok = checked_output(
+            Command::new(Path::new(&system).join("System32").join("cmd.exe"))
+                .env("QZ_LINK", &alias)
+                .env("QZ_TARGET", directory)
+                .raw_arg(r#"/d /v:off /c mklink /J "%QZ_LINK%" "%QZ_TARGET%""#)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+            check,
+        )
+        .map_err(|_| failure)?
+        .status
+        .success();
         if !ok {
             return Err(failure.into());
         }
@@ -132,12 +168,16 @@ fn spawn_engine(directory: &Path) -> io::Result<OwnedEngine> {
     supervise(child, job)
 }
 
-pub(super) fn start() -> Result<OwnedEngine, String> {
+pub(super) fn start(check: impl Fn() -> Result<(), String>) -> Result<OwnedEngine, String> {
+    check()?;
     let directory = directory().map_err(|e| e.to_string())?;
-    start_from(&directory)
+    start_from(&directory, &check)
 }
 
-fn start_from(directory: &Path) -> Result<OwnedEngine, String> {
+fn start_from(
+    directory: &Path,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<OwnedEngine, String> {
     // Serialize the check-and-spawn interval across multiple Qingzhou windows/processes.
     use windows_sys::Win32::{
         Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
@@ -160,11 +200,15 @@ fn start_from(directory: &Path) -> Result<OwnedEngine, String> {
         return Err("另一个轻舟进程正在启动共享服务".into());
     }
     let system_root = std::env::var_os("SystemRoot").ok_or("无法确定 Windows 系统目录")?;
-    let listing = Command::new(Path::new(&system_root).join("System32/tasklist.exe"))
-        .args(["/FO", "CSV", "/NH", "/FI", "IMAGENAME eq sunshine.exe"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("检查已运行的共享服务 失败：{e}"))?;
+    let listing = checked_output(
+        Command::new(Path::new(&system_root).join("System32/tasklist.exe"))
+            .args(["/FO", "CSV", "/NH", "/FI", "IMAGENAME eq sunshine.exe"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+        check,
+    )?;
     if !listing.status.success() {
         return Err("无法确认已有共享服务 进程，请在任务管理器中检查".into());
     }
@@ -180,7 +224,8 @@ fn start_from(directory: &Path) -> Result<OwnedEngine, String> {
     {
         return Err("本机已有共享服务 正在运行，请使用已有服务完成配置和配对".into());
     }
-    let launch = launch_path(directory)?;
+    let launch = launch_path(directory, check)?;
+    check()?;
     spawn_engine(&launch).map_err(|e| format!("启动组合包共享服务 失败：{e}"))
 }
 
@@ -224,7 +269,7 @@ mod tests {
                 .unwrap()
         };
         let mut existing = new_fixture();
-        let result = start_from(&temp);
+        let result = start_from(&temp, &|| Ok(()));
         let untouched = existing.try_wait().unwrap().is_none();
         let _ = existing.kill();
         let _ = existing.wait();

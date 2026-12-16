@@ -621,8 +621,6 @@ struct Desktop {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        #[cfg(windows)]
-        crate::views::settings::sunshine::restore(&cc.egui_ctx);
         Self::drive(Desktop::new(cc), cc.egui_ctx.clone())
     }
 
@@ -861,7 +859,7 @@ impl Desktop {
                 }
                 crate::tray::TrayAction::Help => {
                     self.show_main_window(ctx, "托盘帮助");
-                    self.st.toast("帮助：输入对方 ID 和一次性密码连接；被控端需点「接受」。");
+                    self.st.toast("帮助：输入对方 ID 和有效密码连接。首次可选仅本次或同意远控并记住。");
                 }
                 crate::tray::TrayAction::Update => {
                     self.show_main_window(ctx, "托盘更新");

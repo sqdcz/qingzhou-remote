@@ -18,9 +18,8 @@ use crate::app::State;
 use crate::theme;
 use crate::widgets::{button, draw_icon, text, BtnKind, Icon};
 
-// 高度必须容得下：标题(40) + 身份(40) + ID(20) + 提示条(32) + 信任行(26) + 按钮(30) + 间距。
-// 之前 208 时信任行底 = top+166，按钮顶 = top+160，重叠 6px，视觉上「拒绝」压在信任文字下。
-const DIALOG: Vec2 = Vec2::new(400.0, 338.0);
+// Leave space for startup progress and the three consent actions.
+const DIALOG: Vec2 = Vec2::new(400.0, 380.0);
 
 pub(super) fn trust_label(id: &str) -> String {
     match id.strip_prefix("lan-") {
@@ -30,9 +29,13 @@ pub(super) fn trust_label(id: &str) -> String {
 }
 
 pub(super) fn permission_fields(ui: &mut egui::Ui, p: &mut qzoj_proto::permissions::HostPermissions) -> bool {
+    permission_choices(ui, p, true)
+}
+
+fn permission_choices(ui: &mut egui::Ui, p: &mut qzoj_proto::permissions::HostPermissions, show_stream: bool) -> bool {
     ui.horizontal_wrapped(|ui| {
         p.input = false;
-        let mut changed = ui.checkbox(&mut p.sunshine_stream, "允许远程操作").changed();
+        let mut changed = show_stream && ui.checkbox(&mut p.sunshine_stream, "允许远程操作").changed();
         changed |= ui.checkbox(&mut p.clipboard, "剪贴板").changed();
         changed |= ui.checkbox(&mut p.files, "文件").changed();
         changed |= ui.checkbox(&mut p.terminal, "终端").changed();
@@ -63,9 +66,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
 
     let mut accept = false;
     let mut reject = false;
-    // 从 State 读，点击后写回 State —— 这样对勾能保住，
-    // 等用户点「接受」时（另一个帧）才拿得到正确的值。
-    let mut trust = st.incoming_trust;
+    let mut remember = false;
 
     egui::Area::new(egui::Id::new("incoming-area"))
         .order(egui::Order::Foreground)
@@ -102,7 +103,7 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                 &p,
                 pos2(lx + 28.0, rect.top() + 30.0),
                 Align2::LEFT_CENTER,
-                "请求连接本机串流",
+                "请求远程控制",
                 theme::FONT_TITLE - 5.0,
                 pal.text,
             );
@@ -143,69 +144,30 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                 &p,
                 pos2(tip.left() + 10.0, tip.center().y),
                 Align2::LEFT_CENTER,
-                "允许后可查看并控制桌面。只信任自己的设备。",
+                "同意后可查看并控制桌面。额外权限按需勾选。",
                 theme::FONT_TINY,
                 pal.warning,
             );
 
             let choices = Rect::from_min_size(pos2(lx, tip.bottom() + 6.0), vec2(DIALOG.x - 40.0, 52.0));
             let mut fields = ui.new_child(egui::UiBuilder::new().max_rect(choices));
-            permission_fields(&mut fields, &mut st.incoming_permissions);
+            permission_choices(&mut fields, &mut st.incoming_permissions, false);
 
             if req.can_trust {
-                // 信任这台设备
-                //
-                // 不再用 egui 原生 Checkbox：它自己带一套间距和行高，
-                // 塞在 18px 高的子区域里会被裁掉一半，点上去像"点不动"。
-                // 现在整行（方框 + 文字）都是热区，点哪儿都能切换。
-                let trust_r = Rect::from_min_size(
-                    pos2(lx, choices.bottom() + 8.0),
-                    vec2(DIALOG.x - 40.0, 26.0),
-                );
-                let tresp = ui.interact(trust_r, ui.id().with("trust-toggle"), Sense::click());
-                if tresp.clicked() {
-                    trust = !trust;
-                    // 立刻写回 State：否则下一帧又被局部变量重置成 false，
-                    // 用户看到的对勾会闪一下就消失，点「接受」时信任也存不上。
-                    st.incoming_trust = trust;
-                }
-                if tresp.hovered() {
-                    p.rect_filled(trust_r, CornerRadius::same(5), pal.bg_hover);
-                }
-                let box_r = Rect::from_center_size(
-                    pos2(trust_r.left() + 9.0, trust_r.center().y),
-                    Vec2::splat(16.0),
-                );
-                p.rect_filled(
-                    box_r,
-                    CornerRadius::same(4),
-                    if trust { pal.brand } else { pal.card },
-                );
-                p.rect_stroke(
-                    box_r,
-                    CornerRadius::same(4),
-                    Stroke::new(
-                        1.0,
-                        if trust { pal.brand } else { pal.border_strong },
-                    ),
-                    egui::StrokeKind::Inside,
-                );
-                if trust {
-                    draw_icon(&p, box_r.shrink(3.5), Icon::Check, Color32::WHITE, 1.8);
-                }
-                text(
-                    &p,
-                    pos2(box_r.right() + 8.0, trust_r.center().y),
-                    Align2::LEFT_CENTER,
-                    if st.incoming_same_account { "同账号设备 · 记住本次授权，下次自动验证" } else { "加入白名单，以后自动批准以上权限" },
-                    theme::FONT_SMALL,
-                    pal.text_secondary,
-                );
+                let label = if st.incoming_same_account {
+                    "同账号设备：记住后，验证通过将自动接入并允许串流配对。"
+                } else {
+                    "记住后，此设备验证通过将自动接入并允许串流配对。"
+                };
+                text(&p, pos2(lx, choices.bottom() + 13.0), Align2::LEFT_CENTER,
+                    label, theme::FONT_TINY, pal.text_secondary);
+                text(&p, pos2(lx, choices.bottom() + 30.0), Align2::LEFT_CENTER,
+                    "仅信任自己的设备。可在安全设置和共享设置中分别撤销。",
+                    theme::FONT_TINY, pal.text_tertiary);
             }
-
             #[cfg(windows)]
             {
-                let panel = Rect::from_min_size(pos2(lx, rect.bottom() - 102.0), vec2(DIALOG.x - 40.0, 52.0));
+                let panel = Rect::from_min_size(pos2(lx, rect.bottom() - 142.0), vec2(DIALOG.x - 40.0, 76.0));
                 let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel));
                 super::settings::sunshine::quick_controls(&mut panel_ui, &pal);
             }
@@ -223,7 +185,8 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
                 reject = true;
             }
 
-            let ok_r = Rect::from_min_size(pos2(rect.right() - 20.0 - bw, by), vec2(bw, 30.0));
+            let ok_width = if req.can_trust { 152.0 } else { 116.0 };
+            let ok_r = Rect::from_min_size(pos2(rect.right() - 20.0 - ok_width, by), vec2(ok_width, 30.0));
             let mut c2 = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(ok_r)
@@ -236,23 +199,30 @@ pub fn show(ctx: &egui::Context, st: &mut State) {
             if let Err(reason) = &readiness {
                 text(&p, pos2(lx, by - 11.0), Align2::LEFT_CENTER, reason, theme::FONT_TINY, pal.warning);
             }
-            if c2.add_enabled_ui(readiness.is_ok(), |ui| button(ui, &pal, "接受", BtnKind::Primary, vec2(bw, 30.0)).clicked()).inner {
-                if st.incoming_permissions.sunshine_stream {
+            let ready = readiness.is_ok() && req.pwd_ok && !req.remaining().is_zero();
+            if req.can_trust {
+                let once = Rect::from_min_size(pos2(lx + 96.0, by), vec2(96.0, 30.0));
+                let mut one = ui.new_child(egui::UiBuilder::new().max_rect(once));
+                if one.add_enabled_ui(ready, |ui| button(ui, &pal, "仅本次", BtnKind::Ghost, once.size()).clicked()).inner {
                     accept = true;
-                } else {
-                    st.toast("请先勾选允许远程操作，或点拒绝");
                 }
+            }
+            let caption = if req.can_trust { "同意远控并记住" } else { "仅本次远控" };
+            if c2.add_enabled_ui(ready, |ui| button(ui, &pal, caption, BtnKind::Primary, ok_r.size()).clicked()).inner {
+                remember = req.can_trust;
+                accept = true;
             }
         });
 
     if accept {
-
+        st.incoming_trust = remember;
+        st.incoming_permissions.sunshine_stream = true;
         // pending_accept 内部会 take 掉 st.incoming，这里不要再提前清空，
         // 否则会话号丢失，Answer 永远发不出去。
         crate::net_task::pending_accept(st, true);
     }
     if reject {
         crate::net_task::pending_accept(st, false);
-        st.toast("已拒绝对方的连接请求");
+
     }
 }

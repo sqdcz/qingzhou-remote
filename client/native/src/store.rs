@@ -587,13 +587,16 @@ struct TrustRecord {
     key: Option<[u8; 32]>,
     #[serde(default)]
     automatic: bool,
+    // Older approvals covered the channel only, not persistent player pairing.
+    #[serde(default)]
+    stream_pairing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account_scope: Option<String>,
 }
 
 impl TrustRecord {
     fn manual(permissions: HostPermissions, key: Option<[u8; 32]>) -> Self {
-        Self { permissions, key, automatic: false, account_scope: None }
+        Self { permissions, key, automatic: false, stream_pairing: false, account_scope: None }
     }
 }
 
@@ -631,6 +634,14 @@ pub fn scoped_grant(id: &str, account: Option<&str>) -> Option<(HostPermissions,
     Some((row.permissions, row.key?))
 }
 
+pub fn permits_stream_pairing(id: &str, permissions: HostPermissions, key: [u8; 32], account: Option<&str>) -> bool {
+    trust_list().get(id).is_some_and(|record| {
+        record.automatic && record.stream_pairing && permissions.sunshine_stream
+            && record.permissions == permissions && record.key == Some(key)
+            && record.account_scope.as_deref() == account
+    })
+}
+
 pub fn trusted_devices() -> Vec<(String, HostPermissions, bool)> {
     trust_list().into_iter().map(|(id, row)| (id, row.permissions, row.key.is_some())).collect()
 }
@@ -649,7 +660,7 @@ pub fn account_bound(id: &str) -> bool { trust_list().get(id).is_some_and(|r| r.
 pub fn allow_verified_device(id: &str, mut permissions: HostPermissions, key: [u8; 32], account_scope: Option<String>) -> std::io::Result<()> {
     if !permissions.sunshine_stream { return Err(std::io::ErrorKind::InvalidInput.into()); }
     permissions.input = false;
-    write_trust(id, Some(TrustRecord { permissions, key: Some(key), automatic: true, account_scope }))
+    write_trust(id, Some(TrustRecord { permissions, key: Some(key), automatic: true, stream_pairing: true, account_scope }))
 }
 
 fn write_trust(id: &str, permissions: Option<TrustRecord>) -> std::io::Result<()> {
@@ -746,6 +757,19 @@ mod trust_regression {
         assert_eq!(automatic_grant("123456789"), None);
         assert_eq!(trusted_permissions("123456789"), Some(allowed));
         assert_eq!(trusted_permissions("987654321"), None);
+        let remote = HostPermissions { sunshine_stream: true, ..Default::default() };
+        let device = "123456789";
+        let legacy = serde_json::json!({"permissions": remote, "key": vec![7u8;32], "automatic": true});
+        std::fs::write(whitelist_path(), format!("{device}\t{legacy}\n")).unwrap();
+        assert_eq!(automatic_grant(device), Some((remote, [7;32])));
+        assert!(!permits_stream_pairing(device, remote, [7;32], None));
+        allow_verified_device(device, remote, [7;32], Some("owner".into())).unwrap();
+        assert!(permits_stream_pairing(device, remote, [7;32], Some("owner")));
+        assert!(!permits_stream_pairing(device, remote, [7;32], None));
+        assert!(!permits_stream_pairing(device, remote, [8;32], Some("owner")));
+        assert!(!permits_stream_pairing(device, allowed, [7;32], Some("owner")));
+        set_trust(device, Some(remote)).unwrap();
+        assert!(!permits_stream_pairing(device, remote, [7;32], None));
         set_trust("123456789", None).unwrap();
         assert_eq!(trusted_permissions("123456789"), None);
         assert_eq!(device_key("123456789"), None);

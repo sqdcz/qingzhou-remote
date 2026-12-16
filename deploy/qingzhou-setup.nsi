@@ -6,7 +6,7 @@
 !include "${PAYLOAD_DIR}\suite.nsh"
 
 !define APP_NAME "轻舟远程"
-!define APP_VERSION "1.0.1-beta.30"
+!define APP_VERSION "1.0.1-beta.31"
 !define APP_PUBLISHER "轻舟远程开源社区"
 !define APP_EXE "qingzhou-native.exe"
 !define ICON_SOURCE "..\client\native\res\qz.ico"

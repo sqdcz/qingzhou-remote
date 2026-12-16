@@ -9,6 +9,8 @@ use std::{
 use qzoj_proto::{endpoint, sunshine_route};
 
 mod pair_helper;
+mod playback;
+pub(crate) use playback::controls as playback_controls;
 
 #[derive(Clone, Default)]
 struct Settings {
@@ -175,7 +177,7 @@ fn session_profile(device: &str, identity: &str, pairing: bool) -> Result<PathBu
         return Ok(local);
     }
     Err(
-        "尚未找到与此主机匹配的配对记录。请点击“配对此设备”，核对设备后让对方输入窗口中的 PIN。"
+        "尚未找到与此主机匹配的配对记录。请核对设备后请求电脑确认，或选择手动 PIN 配对。"
             .into(),
     )
 }
@@ -285,6 +287,7 @@ struct Running {
     shown: bool,
     focus_on_show: bool,
     sidebar_open: bool,
+    bridge: bool,
     video: Option<VideoSettings>,
 }
 
@@ -507,6 +510,14 @@ impl Player {
         self.running.as_ref()?.video
     }
 
+    pub(crate) fn uses_bridge(&self) -> bool {
+        self.running.as_ref().is_some_and(|run| run.bridge)
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.running.as_ref().map(|run| run.launched.elapsed()).unwrap_or_default()
+    }
+
     pub(crate) fn present_controls(&mut self) {
         self.presented = true;
     }
@@ -697,6 +708,7 @@ fn launch(
     let mut command = engine_command(executable, profile, host, stream)?;
     if !pairing {
         windowed(&mut command);
+        playback::configure(&mut command);
     }
     let mut process = command
         .spawn()
@@ -720,6 +732,7 @@ fn launch(
         shown: false,
         focus_on_show: true,
         sidebar_open: true,
+        bridge: started.is_some() && host == sunshine_route::BRIDGE,
         video,
     });
 
@@ -1012,6 +1025,7 @@ pub(crate) fn settings(
         kbps,
         fps
     ));
+    ui.collapsing("键盘、鼠标与性能统计", playback_controls);
     ui.collapsing("应用与安装位置", |ui| {
         ui.label("串流应用名称");
         ui.text_edit_singleline(&mut state.app);
@@ -1160,6 +1174,7 @@ mod tests {
                 shown: false,
                 focus_on_show: true,
                 sidebar_open: true,
+                bridge: true,
                 video: None,
             }),
             ..Default::default()

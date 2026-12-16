@@ -732,8 +732,14 @@ impl NetTask {
         self.pump_candidate_wait(st);
         self.pump_nat();
         self.pump_listener(st);
+        #[cfg(windows)]
+        let new_lan_offer = st.incoming.is_none();
         self.pump_host_handshake(st);
         self.maybe_approve_lan(st, ctx);
+        #[cfg(windows)]
+        if new_lan_offer && self.lan_consent.is_some() && st.incoming.is_some() {
+            crate::tray::show_consent_request();
+        }
         self.pump_device_proof(st);
         self.pump_connect_attempt(st);
         self.pump_relay_host(st);
@@ -1140,8 +1146,6 @@ impl NetTask {
                     st.incoming = Some(IncomingReq { session: auth.session, from: id, from_name: auth.viewer_name,
                         platform: "局域网".into(), can_trust: key.is_some(), at: Instant::now(),
                         consent_timeout: CONSENT_TIMEOUT, pwd_ok: true });
-                    #[cfg(windows)]
-                    crate::tray::show_consent_request();
                 }
             }
             Err(e) => {
@@ -1235,7 +1239,6 @@ impl NetTask {
         }
         if self.automatic_approval {
             crate::store::audit("白名单验证成功", &device);
-            st.toast("白名单设备已验证，已建立授权通道");
         }
         self.start_verified_host(st, conn, codec);
     }
@@ -1413,6 +1416,18 @@ impl NetTask {
                 }
             }
             Active::Hosting { host, stop } => {
+                #[cfg(windows)]
+                crate::views::settings::sunshine::service_approved_pairing(ctx, stop, || {
+                    let Some(grant) = &st.host_grant else { return false };
+                    let Some(key) = self.lan_verified_key.or(self.paired_key) else { return false };
+                    if !(self.automatic_approval || st.incoming_trust)
+                        || self.host_session != Some(grant.session) || !Arc::ptr_eq(stop, &grant.stop)
+                        || grant.revoked.load(Ordering::Acquire) || stop.load(Ordering::Acquire)
+                        || st.is_locked() || st.lock_guide { return false; }
+                    let scope = self.account_match.as_ref().map(|(scope,_)| scope.as_str());
+                    if scope.is_some() && account_scope(st).as_deref() != scope { return false; }
+                    crate::store::permits_stream_pairing(&grant.device, grant.permissions, key, scope)
+                });
                 if let Some(error) = host.take_input_error() {
                     let message = format!("远程输入失败：{error}");
                     crate::app::log_line(&message);
@@ -3199,7 +3214,6 @@ pub fn pending_accept(st: &mut State, accept: bool) {
             &format!("{} ({})", req.from_name, req.from),
         );
         if accept {
-            st.toast("已接受，正在建立画面");
             // 记下等待状态：从现在起到数据通道真正建起来（start_host_conn），
             // 界面要一直显示「谁在接入、走到哪一步了」，不能看着像没事。
             st.host_wait = Some(crate::app::HostWait {

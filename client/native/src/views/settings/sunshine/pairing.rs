@@ -77,6 +77,7 @@ fn send(outbox: &Outbox, message: Control) -> Result<(), String> {
 impl Pending {
     fn active(&self) -> bool {
         self.phase.load(Ordering::Acquire) != DONE
+            && !self.bridge_stop.load(Ordering::Acquire)
             && !self.session_stop.load(Ordering::Acquire)
             && Instant::now() < self.deadline
     }
@@ -187,6 +188,41 @@ fn run(
     Err(())
 }
 
+fn start_pairing(pending: &Arc<Pending>, status: &Status) {
+    let (Some(form), Some(sharing)) = (&status.form, &status.pairing) else { return };
+    if !pending.active() || !sharing.load(Ordering::Acquire) { return; }
+    let Some(pin) = pending.pin.lock().unwrap().take() else { return };
+    let credentials = form.lock().unwrap().pairing_credentials();
+    let request = pending.clone();
+    let sharing = sharing.clone();
+    let task = thread::Builder::new()
+        .name("sunshine-pairing".into())
+        .spawn(move || {
+            let result = management::pairing_manager(credentials)
+                .map_err(|_| ())
+                .and_then(|manager| run(&request, manager, pin, &sharing));
+            request.finish(result.is_ok());
+        });
+    if task.is_err() { pending.abort(); }
+}
+
+// This is called from the session pump even when the settings panel is closed.
+// A pending request from another connection must never inherit this grant.
+pub(crate) fn service_approved_pairing(
+    ctx: &egui::Context,
+    session: &Arc<AtomicBool>,
+    approved: impl FnOnce() -> bool,
+) {
+    let Some(pending) = PENDING.lock().unwrap().upgrade() else { return };
+    if !Arc::ptr_eq(&pending.session_stop, session) || !pending.active()
+        || pending.bridge_stop.load(Ordering::Acquire)
+        || pending.pin.lock().unwrap().is_none() || !approved() { return; }
+    let status = super::controller::Controller::get(ctx).snapshot();
+    if super::check_status(&status).is_ok() {
+        start_pairing(&pending, &status);
+    }
+}
+
 pub(super) fn show(ui: &mut egui::Ui, status: &Status) {
     let pending = PENDING.lock().unwrap().upgrade();
     let Some(pending) = pending.filter(|request| request.active()) else {
@@ -199,25 +235,9 @@ pub(super) fn show(ui: &mut egui::Ui, status: &Status) {
         let started = pending.pin.lock().unwrap().is_none();
         if started {
             ui.label("正在配对…");
-        } else if let (Some(form), Some(sharing)) = (&status.form, &status.pairing) {
+        } else if status.form.is_some() && status.pairing.is_some() {
             if ui.button("允许本次配对").clicked() {
-                let pin = pending.pin.lock().unwrap().take();
-                if let Some(pin) = pin {
-                    let credentials = form.lock().unwrap().pairing_credentials();
-                    let request = pending.clone();
-                    let sharing = sharing.clone();
-                    let task = thread::Builder::new()
-                        .name("sunshine-pairing".into())
-                        .spawn(move || {
-                            let result = management::pairing_manager(credentials)
-                                .map_err(|_| ())
-                                .and_then(|manager| run(&request, manager, pin, &sharing));
-                            request.finish(result.is_ok());
-                        });
-                    if task.is_err() {
-                        pending.abort();
-                    }
-                }
+                start_pairing(&pending, status);
             }
         } else {
             ui.label("本机管理服务不支持自动配对。可使用手动配对。");
