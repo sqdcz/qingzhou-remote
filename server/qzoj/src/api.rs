@@ -34,7 +34,7 @@ pub async fn run(cfg: Config, db: Db) -> Result<(), String> {
     let addr = crate::net::endpoint(&cfg.listen_host, cfg.api_port);
     let listener = TcpListener::bind(&addr)
         .await
-        .map_err(|e| format!("管理接口端口 {addr} 绑定失败：{e}"))?;
+        .map_err(|e| crate::net::bind_error("管理接口端口", &addr, cfg.api_port, "QZOJ_API_PORT", &e))?;
     log::info(&format!("管理后台 http://{addr}"));
 
     let ctx = Arc::new(Ctx {

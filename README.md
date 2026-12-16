@@ -5,7 +5,7 @@
 轻量、简洁、开源可自托管的远程桌面工具。目标是覆盖 Windows / macOS / Linux / Android / iOS / Web，
 默认 P2P 直连，直连不通时走中继，界面保持简洁，安装包与内存占用尽量小。
 
-首次使用可直接输入局域网主机，或导入自己的连接配置。Sunshine 提供串流主机，Moonlight 负责配对、解码和实际串流窗口。[串流使用说明](docs/Sunshine与Moonlight.md) · [节点配置和邀请](docs/节点配置格式.md)
+首次使用可直接输入局域网主机，或导入自己的连接配置。Sunshine 提供串流主机，Moonlight 负责配对、解码和实际串流窗口。[串流使用说明](docs/Sunshine与Moonlight.md) · [节点配置和邀请](docs/节点配置格式.md) · [MCP 远端共享目录](integrations/mcp/README.md)
 
 ## 当前阶段
 

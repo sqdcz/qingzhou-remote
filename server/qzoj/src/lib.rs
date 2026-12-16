@@ -205,11 +205,11 @@ pub fn run(role_arg: &str) -> Result<(), String> {
 pub fn spawn_embedded() {
     use std::net::TcpListener;
 
-    // 信令端口被占用说明已有服务端在跑，不再重复起
-    let port: u16 = std::env::var("QZOJ_SIGNAL_PORT")
-        .ok().and_then(|v| v.parse().ok()).unwrap_or(21116);
-    if TcpListener::bind(("127.0.0.1", port)).is_err() {
-        log::info("内置服务端：检测到已有服务端在运行，跳过");
+    let cfg = Config::from_env();
+    let addr = net::endpoint(&cfg.listen_host, cfg.signal_port);
+    if let Err(e) = TcpListener::bind(&*addr) {
+        let detail = net::bind_error("信令端口", &addr, cfg.signal_port, "QZOJ_SIGNAL_PORT", &e);
+        log::warn(&format!("内置服务端未启动：{detail}"));
         return;
     }
 

@@ -51,7 +51,7 @@ impl Relay {
         let addr = crate::net::endpoint(&self.cfg.listen_host, self.cfg.relay_port);
         let listener = TcpListener::bind(&addr)
             .await
-            .map_err(|e| format!("中继端口 {addr} 绑定失败：{e}"))?;
+            .map_err(|e| crate::net::bind_error("中继端口", &addr, self.cfg.relay_port, "QZOJ_RELAY_PORT", &e))?;
         log::info(&format!("中继服务监听 {addr}"));
         self.serve(listener).await
     }

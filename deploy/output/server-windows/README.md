@@ -16,8 +16,9 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
 .\install-server.ps1
 ```
 
-脚本会装到 `C:\qingzhou`，注册成 Windows 服务 `qingzhou-server`（开机自启、崩溃自动重启），
-放行防火墙，并打印管理后台地址和登录令牌。
+脚本将文件装到 `C:\qingzhou`。默认方式通过旧版 SCM 包装程序注册服务，`Start-Service` 可能超时。默认保留防火墙设置。
+
+若信令端口报告 `10013`，可先用 `Get-NetTCPConnection -State Listen -LocalPort 21116` 检查占用，再用 `netsh interface ipv4 show excludedportrange protocol=tcp` 检查保留范围。换到经检查可用的端口后，运行 `.\install-server.ps1 -NoService -SignalPort 32116`，再运行 `C:\qingzhou\run.cmd`。客户端信令地址填写 `服务器IP:32116`。
 
 ## 先手动试一下（不装服务）
 
