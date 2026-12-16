@@ -87,10 +87,11 @@ private class GamePlaybackControls(private val game: Game) : FrameLayout(game), 
 
         keyboard.addView(row(*playbackModifiers.map { (name, code) -> modifier(name, code) }.toTypedArray(),
             action("收起", "收起电脑键盘") { closePlaybackPanel() }))
-        keyboard.addView(ScrollView(game).apply { addView(keys) })
-        keys.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
-            if (right - left != oldRight - oldLeft) drawKeys(right - left)
-        }
+        // The empty scroll content cannot supply its own initial width or height.
+        keyboard.addView(ScrollView(game).apply {
+            isFillViewport = true
+            addView(keys, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        }, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         setExpanded(false)
         ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
             val safe = insets.getInsets(WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.systemBars())
@@ -137,15 +138,23 @@ private class GamePlaybackControls(private val game: Game) : FrameLayout(game), 
         update()
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        keyboard.layoutParams = keyboard.layoutParams.apply {
-            height = (h * 0.64f).roundToInt().coerceIn(dp(144), dp(420)).coerceAtMost(h)
+    private var keyboardColumns = 0
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (keyboard.visibility == VISIBLE) {
+            val available = (MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom).coerceAtLeast(0)
+            keyboard.layoutParams.height = (available * 0.64f).roundToInt()
+                .coerceIn(dp(144), dp(420)).coerceAtMost(available)
+            val width = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+            drawKeys(width)
         }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 
     private fun drawKeys(width: Int) {
         val columns = (width / dp(54)).coerceIn(2, 12)
+        if (columns == keyboardColumns) return
+        keyboardColumns = columns
         keys.removeAllViews()
         playbackKeyGroups.forEach { (title, group) ->
             keys.addView(caption(title))
@@ -193,6 +202,7 @@ private class GamePlaybackControls(private val game: Game) : FrameLayout(game), 
         hideIme()
         setExpanded(false)
         handle.visibility = GONE
+        drawKeys(width - paddingLeft - paddingRight)
         keyboard.visibility = VISIBLE
     }
 
