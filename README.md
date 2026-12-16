@@ -45,7 +45,7 @@
 | `QingzhouRemote-Server-Linux-arm64.zip` | Linux ARM64 | 树莓派/鲲鹏/倚天 |
 | `QingzhouRemote-Server-Windows.zip` | Windows | 服务端 + PowerShell 脚本 |
 
-下载：[最新 Release](https://github.com/sqdcz/qingzhou-remote/releases/latest)。
+下载：[beta.31 客户端预览版](https://github.com/sqdcz/qingzhou-remote/releases/tag/v1.0.1-beta.31) · [稳定版](https://github.com/sqdcz/qingzhou-remote/releases/latest)。
 
 正式版和预览版也可从[官网更新中心](https://xn--eprp19h.xn--0iv.gay/#updates)下载。新客户端首次启动默认使用官方信令 `xn--eprp19h.xn--0iv.gay:21116`，已有显式配置继续保留。节点设置可恢复官方服务器，局域网可直接使用已发现设备或手工地址。管理员发布新版本或升级 Linux 服务端见[软件更新](docs/软件更新.md)。
 附件名用英文是因为 GitHub 会把中文转义成 `-`，看不出是什么；仓库内文档与界面仍是中文。
